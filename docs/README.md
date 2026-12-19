@@ -1,0 +1,73 @@
+# NeuralForge.cpp 开发文档
+
+初次使用请先阅读[项目首页](../README.md)，按快速开始中的命令构建项目并运行 XOR 训练。这里记录组件的接口约定、设计依据和验证方法。
+
+## 阅读索引
+
+| 文档 | 解决的问题 |
+| --- | --- |
+| [架构分层](architecture/overview.md) | 各层负责什么，依赖如何组织，按什么顺序实现 |
+| [数据布局](architecture/data-layout.md) | 行列、batch、广播、归约和梯度形状如何约定 |
+| [代码规范](development/coding-standards.md) | 泛型、header-only、命名、所有权与接口规则 |
+| [错误处理](development/error-handling.md) | expected、optional、断言的边界，以及构造失败的待决事项 |
+| [测试与优化](development/testing-and-performance.md) | 如何验证正确性，何时开始性能优化 |
+| [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
+| [矩阵算子](components/matrix-ops.md) | 表达式、矩阵乘法、偏置广播与归约的形状和数值契约 |
+| [Storage 与引擎设计草案](components/storage.md) | CPU/GPU 统一存储、引擎访问边界、共享视图和跨设备复制例子 |
+| [Tensor 与 CPU 引擎原型](components/tensor.md) | 可执行的布局与存储组合、共享视图、克隆、上下文复制及错误边界 |
+| [参数初始化](components/initializer.md) | 按层宽创建模型、选择初始化分布、复现随机序列和分配梯度 |
+| [Sequential 与 XOR 训练](components/sequential.md) | 组合网络层、管理训练缓存、按参数顺序收集梯度和手算首步更新 |
+
+## 当前实现范围
+
+目前已实现：
+
+- `Matrix<T>` 的构造、复制、移动、形状查询、元素与行访问、span、fill、swap、reshape 和检查访问。
+- 逐元素加减乘表达式、延迟求值和已有输出赋值。
+- 即时加减、转置、矩阵乘法、列向量偏置广播，以及保留维度的两个轴求和。
+- F16 存储和转换；矩阵乘法与求和使用 float 累加，double 保持 double 精度。
+- Shape 和 TensorLayout，包括步长、地址范围校验、轴置换、切片、广播与 reshape_view。
+- DeviceInfo、CRTP Allocation 和 CpuAllocation 工厂，包括类型明确的上下文归属和共享资源生命周期。
+- [初始化器](../include/neuralforge/nn/initializer.h) 支持常量、均匀分布、正态分布和 He、Xavier 系列策略。
+- [Linear 全连接层](../include/neuralforge/nn/linear.h) 可按输入和输出宽度初始化，通过 CpuEngine 执行前向与反向计算，返回输入、权重和偏置的梯度。
+- [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活，[MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。
+- [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
+- [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
+- [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear 和 ReLU，支持按尺寸初始化或复用已有层。[XOR 示例](../examples/xor_training.cpp) 演示全批量训练和推理。
+
+上述功能均有测试，仿射前后向公式已有多样本有限差分验证。[Storage 公共头文件](../include/neuralforge/engine/storage.h) 和 [Tensor 公共头文件](../include/neuralforge/engine/tensor.h) 均参与独立编译检查。CPU 存储例子和 [Tensor 绑定例子](../examples/tensor_binding_example.cpp) 随常规测试运行。[CPU 引擎原型](../examples/tensor_engine_design.h) 展示同步宿主读写、共享视图、独立克隆和 CPU 上下文间复制。
+
+Storage 与引擎草案统一设计 CPU/GPU 契约。[完整引擎调用草图](../examples/storage_engine_design.cpp) 仍只编译而不链接。GPU 后端尚未实现。
+
+## 运行设计例子
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DNEURALFORGE_BUILD_EXAMPLES=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/storage_crtp_example
+./build/tensor_binding_example
+./build/tensor_engine_example
+./build/mse_regression
+./build/xor_training
+```
+
+`BUILD_TESTING` 默认开启，`NEURALFORGE_BUILD_EXAMPLES` 默认关闭。任一选项开启都会构建 Storage、Tensor 绑定、MSE 回归和 XOR 训练示例。开启示例选项还会构建 `tensor_engine_example` 并编译 CPU/GPU 接口草图。输出与接口边界见 [Tensor 设计](components/tensor.md)。
+
+文档中的“当前”描述已有代码；“规划”描述后续开发约定；“待决”表示尚未确定。规划接口名称用于讨论，不能视为已经可调用的 API。
+
+当前构建采用 C++26；库头文件使用 `.h` 扩展名，不使用 C++ Modules。
+
+## 参考来源
+
+项目分层与计算引擎设计参考了 [neuralnet-cpp-dev/neuralnet.cpp](https://github.com/neuralnet-cpp-dev/neuralnet.cpp)。下表记录参考版本 `384c58b` 中的文件路径。构建 NeuralForge.cpp 无需下载该仓库。
+
+| 参考内容 | 上游仓库中的路径 |
+| --- | --- |
+| 架构分层 | `docs/introduction/01-architecture.md` |
+| 开发规范 | `docs/development/10-development-standards.md` |
+| 计算引擎指南 | `docs/development/01-compute-engine-development.md` |
+| 分层规则 | `AGENTS.md` |
+| Matrix 实现 | `include/neuralnet.cpp/algebra_matrix.hpp` |
+
+参考版本的 Matrix 使用精度模板和 `unique_ptr` 数组。NeuralForge.cpp 使用 `Matrix<T>`，将数据容器与计算算法分开，具体接口见 [Matrix 设计](components/matrix.md)。

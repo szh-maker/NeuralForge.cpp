@@ -1,0 +1,173 @@
+# Tensor 与 CPU 引擎原型
+
+[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
+
+`generate<T>(shape, generator)` 先通过 `zeros<T>` 分配连续张量，再按行主序逐元素调用同一生成器。标量调用一次，空张量或分配失败时不调用。引擎不复制生成器，生成器和类型转换抛出的异常直接向上传播。[参数初始化器](initializer.md) 通过这个接口生成权重，无需额外的宿主数组。
+
+### 公共引擎的宿主读写
+
+`from_host<T>(shape, values)` 先检查元素数，再同步复制到新建的连续 Tensor。调用返回后，宿主数组可以修改或销毁。`reshape_view` 保留逻辑元素顺序，`transpose_view` 交换二维张量的两个轴。`slice_view(input, axis, start, count, step)` 沿指定轴选取 `count` 个元素，负步长表示反向读取。`broadcast_view(input, target)` 从右侧对齐各轴，扩展轴的步长为零。这些视图都共享原 Tensor 的存储，各自持有布局。
+
+`read` 按逻辑行主序复制元素，连续布局整段复制，非连续布局按步长读取。`write` 要求连续布局，写入连续行切片只更新原 Tensor 的对应行。对非空广播视图写入时，若某个轴长度大于一且步长为零，多个逻辑位置会指向同一元素，`write` 返回 `EngineErrorCode::overlapping_write` 并保留原值。两个操作都要求缓冲区长度等于 `shape.numel()`。标量传一个元素，零元素形状传空 span。长度或上下文校验失败时，目标保留原值。相应的[公共接口测试](../../tests/cpu_engine_test.cpp) 随默认测试运行。
+
+### 原地清零与累加
+
+`cpu.zero_inplace(dst)` 清零目标区间，`cpu.add_inplace(dst, src)` 将同形源张量逐元素加到目标上。`cpu.add_scaled_inplace(dst, src, alpha)` 对满足 `TrainingValue` 的类型执行 `dst += alpha * src`。缩放因子与乘加运算使用 `accumulator_t<T>`，因此 `f16` 在 `float` 中完成乘加后才写回，`double` 保持双精度。
+
+所有张量须属于当前上下文，目标必须连续。两种加法都要求源和目标同形。源视图非连续或与目标错位重叠时，引擎先按逻辑顺序复制源值。连续区间完全重合或互不相交时可以直接累加。校验或复制失败时，目标保持原值。
+
+### 深拷贝与二维矩阵乘法
+
+`cpu.check_matrix(input)` 检查张量是否有效、是否属于当前上下文、秩是否为二。它接受非连续视图，检查过程不分配张量。
+
+`source.clone(input)` 在源 CPU 上下文创建独立副本。`target.copy_from(source, input)` 由源引擎读取输入，在目标 CPU 上下文分配副本。两者都保留输入形状，按逻辑行主序将元素复制到偏移为零的连续存储。复制后可以分别修改源张量和副本。
+
+`cpu.matmul(left, right)` 接受当前上下文中形状为 `{M, K}` 和 `{K, N}` 的同类型二维张量，返回独立、连续的 `{M, N}` 张量。秩不为二时返回 `layout_error` 并保留 `LayoutError::rank_mismatch`，内维不匹配时返回 `shape_mismatch`。当 `K == 0` 时结果全零。当 `M == 0` 或 `N == 0` 时直接返回对应形状的空张量。常规乘积将两个输入按逻辑顺序各复制到一个临时 Matrix，调用已有矩阵乘法，再把结果复制回输出 Tensor。
+
+### 列偏置加法
+
+`cpu.add_column_bias(input, bias)` 接受当前上下文中的两个同类型二维张量，形状为 `{M, N} + {M, 1} → {M, N}`。每列代表一个样本，每一行的所有样本使用同一个偏置值，即 `output(r, c) = input(r, c) + bias(r, 0)`。计算按各自的逻辑布局读取输入和偏置，将结果写入独立的连续存储。空批次 `{M, 0}` 仍要求偏置形状为 `{M, 1}`，校验通过后返回形状为 `{M, 0}` 的结果。
+
+### 沿列轴求和
+
+`cpu.sum_columns(input)` 将二维张量 `{M, N}` 的每一行分别求和，返回独立、连续的 `{M, 1}` 张量。转置、切片和广播都按逻辑列读取。输入为 `{M, 0}` 时，每行结果为零。`f16` 输入用 `float` 累加，最后转回 `f16`。
+
+## 从公共 Storage 开始实现 Tensor
+
+[Tensor 公共头文件](../../include/neuralforge/engine/tensor.h) 定义了使用公共 Storage 的 Tensor。[绑定示例](../../examples/tensor_binding_example.cpp) 直接使用该头文件，示例引擎借用调用方持有的 CPU 上下文。启用 `BUILD_TESTING` 后，CTest 会运行这个例子。
+
+1. 用 `neuralforge::Storage<T> storage_` 和 `TensorLayout layout_` 表示一个 Tensor。形状通过 `layout_.shape()` 查询，设备通过 `storage_.device()` 查询。保留私有构造函数，接受已经校验的一对存储和布局。
+2. 实现复制、移动和交换。复制构造默认生成即可，布局会复制自己的元数据，Storage 会增加 allocation 的共享持有者。赋值采用按值传参再交换两个成员。这样即使复制布局时分配失败，目标仍持有原来那一对存储和布局。移动后的源对象用 `storage_.valid()` 判定为无效。
+3. 公共引擎通过私有的 `CpuEngine::make_tensor` 绑定存储和布局。新张量使用本引擎刚分配的存储，视图复用已经通过 `check_access` 的源张量存储。两条路径都在绑定时调用 `layout.validate_storage(storage.size())`，失败时保留原始布局错误。
+
+例如，采用类外定义时，私有构造函数与赋值操作可以写成下面这样。
+
+```cpp
+template<typename T>
+Tensor<T>::Tensor(Storage<T> storage, TensorLayout layout) noexcept
+    : storage_(std::move(storage)), layout_(std::move(layout)) {}
+
+template<typename T>
+Tensor<T>& Tensor<T>::operator=(Tensor other) noexcept {
+    storage_.swap(other.storage_);
+    layout_.swap(other.layout_);
+    return *this;
+}
+```
+
+下面三种布局都使用同一份容量为 2 的 float 存储，步长和偏移以元素为单位。
+
+| 布局 | shape | strides | offset | 实际访问的存储位置（逻辑行主序） | 绑定结果 |
+| --- | --- | --- | --- | --- | --- |
+| 原列向量 | `{2,1}` | `{1,1}` | 0 | `0,1` | 成功 |
+| 沿列广播 | `{2,3}` | `{1,0}` | 0 | `0,0,0,1,1,1` | 成功，6 个逻辑元素共享 2 个存储位置 |
+| 起点右移一位的列向量 | `{2,1}` | `{1,1}` | 1 | `1,2` | `LayoutError::storage_too_small` |
+
+[组合例子](../../examples/tensor_binding_example.cpp) 通过 `make_tensor` 包装列向量，创建广播视图并复制、移动该视图。将底层第二个值从 20 改为 42 后，`read_at` 通过 Tensor 读回两行。例子还检查越界布局、错误上下文、移动后的对象和零元素 Tensor。启用示例后运行 `./build/tensor_binding_example`。
+
+```text
+capacity=2, logical elements=6
+10 10 10
+42 42 42
+shifted column: storage_too_small
+```
+
+## 对象与访问边界
+
+`Tensor<T>` 只有两个成员：`Storage<T>` 和 `TensorLayout`。Storage 共享 allocation，布局独立持有形状、步长和偏移。Tensor 没有公开默认构造、元素指针、span 或可修改布局，只有 `valid()`、`device()` 和借用的只读 `layout()`。后两者要求 valid；不能从临时 Tensor 取得布局引用。
+
+只有 CpuEngine 可以组合这两个成员，且每次组合都调用 `layout.validate_storage(storage.size())`。普通复制复用已经合法的组合；复制赋值先构造完整副本再交换两个成员，避免布局分配失败时只替换存储。移动后源 Tensor 为 invalid，自复制、自移动保留原资源。
+
+CPU 数据访问路径为：
+
+```text
+engine.read / write
+    → 检查 Tensor 和引擎有效性
+    → 检查 Storage 所属 CpuContext
+    → 核对宿主缓冲区元素数，空传输在此返回
+    → 写入时检查布局是否允许写入
+    → 从 Storage 取得具体 CpuAllocation
+    → 在引擎内部借用 span，按布局访问
+```
+
+`detail::CpuAllocation::span()` 是后端资源接口，资源销毁后借用失效。const allocation 只提供只读 span。Storage 和 Tensor 均不向上层转发该接口；Layer 等组件仍须通过引擎操作数据。
+
+## 引擎身份与生命周期
+
+`CpuEngine::create()` 返回 `EngineResult<CpuEngine>`，每次成功调用创建独立上下文。复制引擎共享上下文；移动后源引擎为 invalid，操作返回 `invalid_engine`。引擎没有公开默认构造或可重置的上下文句柄。
+
+两个引擎均显示 CPU 0，不表示可以直接互用 Tensor。同一上下文的引擎副本可以读写原 Tensor；独立创建的引擎必须用 `target.copy_from(source, input)` 复制资源。复制引擎是共享执行身份，复制 Tensor 是共享数据；这两种复制均不创建新的元素数组。
+
+allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更久，并安全析构；继续计算仍需持有同上下文的引擎。当前未提供从 Tensor 重新创建引擎的接口。
+
+## 原型已实现接口
+
+接口均同步完成。`CpuValue` 接受无 const/volatile 修饰的 C++ 算术类型以及 `f16`，用于这些类型的存储和复制；这不承诺整数训练或任意 C++ 对象的后端支持。
+
+| 操作 | 存储、布局与错误语义 |
+| --- | --- |
+| `zeros<T>(shape)` | 新建连续布局和 allocation，元素初始化为 `T{}`；先检查字节数及有符号地址范围 |
+| `from_host<T>(shape, span)` | 宿主数量必须等于 numel；复制到独立连续存储，返回后不再借用宿主输入 |
+| `transpose_view(input)` | 二维轴交换；非二维保留 `LayoutError::rank_mismatch` |
+| `reshape_view(input, shape)` | 保持逻辑地址序列；不能表达时保留 `reshape_not_viewable` |
+| `slice_view(input, axis, start, count, step)` | 与 TensorLayout 切片规则一致，支持反向和间隔读取 |
+| `broadcast_view(input, shape)` | 右对齐广播，扩展轴步长为零，不新增元素缓冲 |
+| `read(input, destination)` | 按逻辑行主序读取，支持任意维数、offset、负步长和零步长；数量须相等 |
+| `write(output, values)` | 覆盖连续布局所指元素，可有非零 offset；保留 allocation 身份 |
+| `clone(input)` | 要求当前上下文；新建独立 allocation，输出形状不变，offset 为零、布局连续 |
+| `copy_from(source_engine, input)` | 源引擎校验及读取，目标引擎分配独立连续存储；同上下文也深拷贝 |
+| `where_positive(condition, values)` | 条件为正时保留对应值，非正时输出正零，条件为 NaN 时传播该 NaN。返回独立的同形连续张量 |
+| `squared_distance(a, b, divisor = 1)` | 计算平方差之和除以 `divisor`，返回 `accumulator_t<T>`。空和为零，除数为零时返回 `empty_reduction` |
+| `scaled_difference(a, b, scale)` | 计算 `scale * (a - b)`，返回同形、独立的连续张量，保留空矩阵的形状 |
+
+`where_positive` 和两个差值算子要求输入为同一引擎上下文中形状相同的二维矩阵，元素类型满足 `TrainingValue`。转置、反向切片和显式广播视图都按逻辑坐标读取。`where_positive` 允许两个输入共享存储，条件非正时会屏蔽对应值中的 NaN 和无穷大。`scaled_difference` 在 `accumulator_t<T>` 中完成减法和缩放，写回时才转换为 `T`。
+
+[MSELoss](../../include/neuralforge/nn/mse_loss.h) 将逻辑元素数作为 `squared_distance` 的除数。CPU 在至少 `double` 的精度下计算平方差并累加，完成平均后才转成返回类型。对可能使中间平方和溢出的极大差值，先计算 `(diff / divisor) * diff`，单独累加后与其余项合并。空张量的均值和梯度都返回 `empty_reduction`。
+
+CPU 间复制直接将源布局的逻辑元素打包到目标 allocation，不需要额外的中间 vector。GPU 传输路径仍待实现；宿主暂存或设备直连的选择不改变复制独立性和逻辑顺序的契约。
+
+标量 rank 为零、numel 为一；零元素 Tensor 保留完整形状且 valid。空 read/write 接受空 span，不访问元素或计算空指针偏移。包含零长度轴的广播没有重复写入，空 write 可以成功。
+
+## 写入和失败边界
+
+共享别名没有写时复制，write 成功后所有别名都能观察到修改。连续行切片允许直接写回原 Tensor 的对应行；转置、反向或有间隔的非连续输出暂返回 `unsupported_layout`。非空广播中，长度大于一且步长为零的轴返回 `overlapping_write`；单例轴的零步长不会造成重复地址。
+
+原型不提供任意 `as_strided` 构造，也不声称实现了通用重叠检测。需要修改非连续视图的独立副本时，先 clone，再 write；这不会写回原 Tensor。
+
+公共引擎访问已有 Tensor 时，`check_access` 依次检查张量有效性、引擎有效性和上下文归属。布局只读，存储容量固定，读写与计算可以直接复用绑定时的地址范围校验结果。即使传输长度为零，访问移动后的张量也会返回 `invalid_tensor`。所有检查都在修改元素之前完成，校验失败时调用方输出和共享存储保持原样。未来 GPU 执行失败后的部分写入仍按 [统一草案](storage.md) 处理。
+
+原型使用局部 `EngineErrorCode` 和 `EngineError`。布局错误保留原始 `LayoutError`；布局分配失败映射到 `allocation_failure` 并保留原因。工厂拦截的分配失败也返回 `allocation_failure`。普通 Tensor 复制仍可因复制元数据抛出 `bad_alloc`，不能把值复制声明为不抛异常。
+
+调用方构造 Shape 的失败由 `Shape::create()` 直接报告；引擎接受的已经是合法 Shape，因此本原型不重复定义 Shape 错误字段。完整 CPU/GPU 引擎的统一错误类型仍待收敛。
+
+## 可运行例子
+
+[tensor_engine_example.cpp](../../examples/tensor_engine_example.cpp) 检查每一步结果，再输出数据：
+
+```text
+shared transpose: 1 4 2 5 3 6
+independent clone: 10 40 20 50 30 60
+second CPU context: 1 4 2 5 3 6
+reversed columns: 3 2 1 6 5 4
+broadcast bias: 10 10 10 20 20 20
+Tensor CPU example passed: views, clone, explicit transfer and validation.
+```
+
+前两行对应原始 `{2,3}` 矩阵的转置视图和修改前快照。第三行是两个真实 CPU 上下文之间复制的结果；第四行反向遍历每一行的列；第五行将 `{2,1}` 的 bias 广播为 `{2,3}`。例子还确认广播写入与错误上下文读取被拒绝。
+
+在项目根目录运行：
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DNEURALFORGE_BUILD_EXAMPLES=ON
+cmake --build build
+./build/tensor_engine_example
+ctest --test-dir build --output-on-failure
+```
+
+## 验收与下一步
+
+[契约检查](../../tests/tensor_engine_design_test.cpp) 覆盖共享写入、独立布局元数据、clone 独立性、跨上下文往返、相同上下文深拷贝、组合视图、非零 offset 写入、标量、空张量、移动和自赋值、失败前校验、字节及地址溢出、double 精度和 F16 原始位保留。现有 Allocation 测试继续验证最后一个所有者释放资源与上下文。内存耗尽尚未通过故障注入验证；当前也没有 GPU 实测。
+
+后续可为矩阵乘法增加直接读取 Tensor 布局的内核，减少临时 Matrix 的分配和复制。确定 GPU 后端后，再按相同的视图与复制契约验证其 allocation、同步和传输。
+
+[完整接口草图](../../examples/storage_engine_design.cpp) 中的仿射公式仍只做编译检查。公共 CPU 引擎已支持 [Linear 前向与反向计算](matrix-ops.md#仿射计算的组合)。[Sequential 与 XOR 训练](sequential.md) 展示如何用各层手写的反向传播完成训练循环。通用自动微分仍属后续工作。

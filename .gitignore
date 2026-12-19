@@ -1,0 +1,37 @@
+# Out-of-source builds
+/build/
+/build-*/
+/cmake-build-*/
+/out/build/
+
+# CMake and Ninja files generated in the source tree
+/CMakeCache.txt
+/CMakeFiles/
+/CMakeUserPresets.json
+/CTestTestfile.cmake
+/DartConfiguration.tcl
+/Testing/
+/cmake_install.cmake
+/compile_commands.json
+/build.ninja
+/.ninja_*
+/header_check_*.cpp
+
+# Compiled objects and debug symbols
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.dSYM/
+
+# Local editor, OS and environment settings
+.vscode/
+.idea/
+.cache/
+.DS_Store
+.env
+.env.*
+!.env.example
