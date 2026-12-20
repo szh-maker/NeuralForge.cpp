@@ -4,6 +4,19 @@
 /cmake-build-*/
 /out/build/
 
+# Local datasets. Keep the index and each dataset's setup instructions.
+/datasets/**
+!/datasets/*/
+!/datasets/README.md
+!/datasets/*/README.md
+
+# Local model exports and Python interop test artifacts
+*.safetensors
+*.onnx
+*.nfw
+__pycache__/
+.venv/
+
 # CMake and Ninja files generated in the source tree
 /CMakeCache.txt
 /CMakeFiles/

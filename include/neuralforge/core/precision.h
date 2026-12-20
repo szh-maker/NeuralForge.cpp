@@ -12,6 +12,11 @@ template<typename T>
 concept TrainingValue = std::same_as<T, std::remove_cv_t<T>> &&
                         (std::floating_point<T> || std::same_as<T, f16>);
 
+// 标签可以与训练数据同类型，也可用整数保存类别索引。
+template<typename Target, typename T>
+concept TrainingTarget = TrainingValue<T> && (std::same_as<Target, T> ||
+    (std::integral<Target> && std::same_as<Target, std::remove_cv_t<Target>> && !std::same_as<Target, bool>));
+
 // 默认保持元素类型，避免降低 double 精度；其他数值类型可以增加特化。
 template<typename T>
 struct numeric_traits {

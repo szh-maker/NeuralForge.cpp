@@ -1,6 +1,6 @@
 # Tensor 与 CPU 引擎原型
 
-[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
+[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
 
 `generate<T>(shape, generator)` 先通过 `zeros<T>` 分配连续张量，再按行主序逐元素调用同一生成器。标量调用一次，空张量或分配失败时不调用。引擎不复制生成器，生成器和类型转换抛出的异常直接向上传播。[参数初始化器](initializer.md) 通过这个接口生成权重，无需额外的宿主数组。
 
@@ -10,11 +10,15 @@
 
 `read` 按逻辑行主序复制元素，连续布局整段复制，非连续布局按步长读取。`write` 要求连续布局，写入连续行切片只更新原 Tensor 的对应行。对非空广播视图写入时，若某个轴长度大于一且步长为零，多个逻辑位置会指向同一元素，`write` 返回 `EngineErrorCode::overlapping_write` 并保留原值。两个操作都要求缓冲区长度等于 `shape.numel()`。标量传一个元素，零元素形状传空 span。长度或上下文校验失败时，目标保留原值。相应的[公共接口测试](../../tests/cpu_engine_test.cpp) 随默认测试运行。
 
+`check_write_layout(layout)` 只检查布局是否允许直接写入，便于调用方在分配缓冲前拒绝广播和非连续目标。`write_many<T>(outputs, values)` 依次取出每个目标需要的元素，要求 `values` 的总长度恰好等于所有目标的元素数之和。它在第一次写入前校验全部目标的上下文、布局、总长度和重叠区间。若多个目标共享存储，重叠部分的待写数据须逐位相同，否则返回 `overlapping_write`。所有错误均保留原值。[加载权重](serialization.md) 使用这一接口一次写回整个模型。
+
 ### 原地清零与累加
 
 `cpu.zero_inplace(dst)` 清零目标区间，`cpu.add_inplace(dst, src)` 将同形源张量逐元素加到目标上。`cpu.add_scaled_inplace(dst, src, alpha)` 对满足 `TrainingValue` 的类型执行 `dst += alpha * src`。缩放因子与乘加运算使用 `accumulator_t<T>`，因此 `f16` 在 `float` 中完成乘加后才写回，`double` 保持双精度。
 
 所有张量须属于当前上下文，目标必须连续。两种加法都要求源和目标同形。源视图非连续或与目标错位重叠时，引擎先按逻辑顺序复制源值。连续区间完全重合或互不相交时可以直接累加。校验或复制失败时，目标保持原值。
+
+对除 `bool` 外的整数，`add_inplace` 在写入前检查所有元素。只要有一个和超出元素类型的表示范围，就返回 `arithmetic_overflow`，整个目标张量保持原值。这也适用于用 `std::size_t` 累加混淆矩阵的场景。
 
 ### 深拷贝与二维矩阵乘法
 
@@ -23,6 +27,19 @@
 `source.clone(input)` 在源 CPU 上下文创建独立副本。`target.copy_from(source, input)` 由源引擎读取输入，在目标 CPU 上下文分配副本。两者都保留输入形状，按逻辑行主序将元素复制到偏移为零的连续存储。复制后可以分别修改源张量和副本。
 
 `cpu.matmul(left, right)` 接受当前上下文中形状为 `{M, K}` 和 `{K, N}` 的同类型二维张量，返回独立、连续的 `{M, N}` 张量。秩不为二时返回 `layout_error` 并保留 `LayoutError::rank_mismatch`，内维不匹配时返回 `shape_mismatch`。当 `K == 0` 时结果全零。当 `M == 0` 或 `N == 0` 时直接返回对应形状的空张量。常规乘积将两个输入按逻辑顺序各复制到一个临时 Matrix，调用已有矩阵乘法，再把结果复制回输出 Tensor。
+
+### 按索引复制列
+
+`cpu.gather_columns(input, indices)` 接收形状为 `[M, N]` 的矩阵和长度为 `K` 的 `std::span<const std::size_t>`，返回独立连续的 `[M, K]` 张量。第 `j` 列取自输入的第 `indices[j]` 列，索引从零开始，可以乱序或重复。转置、反向切片和广播都以视图的逻辑列为准。
+
+例如，按 `{2, 0, 2}` 取列后，输入的第 2 列会出现在输出的首列和末列。
+
+```text
+1 2 3 4       3 1 3
+5 6 7 8   →   7 5 7
+```
+
+空索引返回 `[M, 0]`。引擎在分配输出前检查所有索引，即使 `M = 0`，索引也必须小于 `N`。越界返回 `EngineErrorCode::layout_error`，并保留 `LayoutError::index_out_of_bounds`。
 
 ### 列偏置加法
 
@@ -34,7 +51,7 @@
 
 ## 从公共 Storage 开始实现 Tensor
 
-[Tensor 公共头文件](../../include/neuralforge/engine/tensor.h) 定义了使用公共 Storage 的 Tensor。[绑定示例](../../examples/tensor_binding_example.cpp) 直接使用该头文件，示例引擎借用调用方持有的 CPU 上下文。启用 `BUILD_TESTING` 后，CTest 会运行这个例子。
+[Tensor 公共头文件](../../include/neuralforge/engine/tensor.h) 定义了使用公共 Storage 的 Tensor。[绑定示例](../../examples/tensor_binding_example.cpp) 通过 `CpuEngine::create()` 创建引擎，使用公开接口验证共享存储和布局。启用 `BUILD_TESTING` 后，CTest 会运行这个例子。
 
 1. 用 `neuralforge::Storage<T> storage_` 和 `TensorLayout layout_` 表示一个 Tensor。形状通过 `layout_.shape()` 查询，设备通过 `storage_.device()` 查询。保留私有构造函数，接受已经校验的一对存储和布局。
 2. 实现复制、移动和交换。复制构造默认生成即可，布局会复制自己的元数据，Storage 会增加 allocation 的共享持有者。赋值采用按值传参再交换两个成员。这样即使复制布局时分配失败，目标仍持有原来那一对存储和布局。移动后的源对象用 `storage_.valid()` 判定为无效。
@@ -63,7 +80,7 @@ Tensor<T>& Tensor<T>::operator=(Tensor other) noexcept {
 | 沿列广播 | `{2,3}` | `{1,0}` | 0 | `0,0,0,1,1,1` | 成功，6 个逻辑元素共享 2 个存储位置 |
 | 起点右移一位的列向量 | `{2,1}` | `{1,1}` | 1 | `1,2` | `LayoutError::storage_too_small` |
 
-[组合例子](../../examples/tensor_binding_example.cpp) 通过 `make_tensor` 包装列向量，创建广播视图并复制、移动该视图。将底层第二个值从 20 改为 42 后，`read_at` 通过 Tensor 读回两行。例子还检查越界布局、错误上下文、移动后的对象和零元素 Tensor。启用示例后运行 `./build/tensor_binding_example`。
+[组合例子](../../examples/tensor_binding_example.cpp) 通过 `from_host` 创建列向量，再创建广播视图并复制、移动该视图。用 `write` 将原列向量的第二个值从 20 改为 42 后，`read` 从广播视图读回两行。例子还通过 `validate_storage` 检查越界布局，并验证错误上下文、移动后的对象和零元素 Tensor。启用示例后运行 `./build/tensor_binding_example`。
 
 ```text
 capacity=2, logical elements=6
@@ -116,13 +133,24 @@ allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更�
 | `write(output, values)` | 覆盖连续布局所指元素，可有非零 offset；保留 allocation 身份 |
 | `clone(input)` | 要求当前上下文；新建独立 allocation，输出形状不变，offset 为零、布局连续 |
 | `copy_from(source_engine, input)` | 源引擎校验及读取，目标引擎分配独立连续存储；同上下文也深拷贝 |
+| `argmax_columns(scores)` | 按列取最大值的首个行号，返回形状为 `[1, batch]` 的连续 `Tensor<std::size_t>` |
+| `count_correct(scores, target)` | 比较每列的预测类别和真实类别，返回 `std::size_t` 正确数。无需分配混淆矩阵 |
+| `confusion_matrix(scores, target)` | 返回独立的 `[classes, classes]` 计数矩阵，行是真实类别，列是预测类别。标签与边界规则见[分类评估](classification-metrics.md) |
 | `where_positive(condition, values)` | 条件为正时保留对应值，非正时输出正零，条件为 NaN 时传播该 NaN。返回独立的同形连续张量 |
+| `normalized_exp_columns(input)` | 逐列减去最大值后计算归一化指数。输入须为二维矩阵，零行返回 `empty_reduction`，零列保留形状 |
+| `normalized_exp_columns_backward(input, dy)` | 使用原始输入和同形上游梯度计算 [Softmax 输入梯度](softmax.md)。两个算子均支持非连续视图，结果为独立的同形连续张量 |
+| `negative_log_softmax_sum(input, target, divisor = 1)` | 直接从得分计算按目标概率加权的负对数概率之和，再除以 `divisor`。整数类别索引等价于独热标签 |
+| `normalized_exp_difference(input, target, divisor = 1)` | 逐列计算 `(sum(target) * softmax(input) - target) / divisor`，返回与输入同形的独立连续张量 |
 | `squared_distance(a, b, divisor = 1)` | 计算平方差之和除以 `divisor`，返回 `accumulator_t<T>`。空和为零，除数为零时返回 `empty_reduction` |
 | `scaled_difference(a, b, scale)` | 计算 `scale * (a - b)`，返回同形、独立的连续张量，保留空矩阵的形状 |
 
 `where_positive` 和两个差值算子要求输入为同一引擎上下文中形状相同的二维矩阵，元素类型满足 `TrainingValue`。转置、反向切片和显式广播视图都按逻辑坐标读取。`where_positive` 允许两个输入共享存储，条件非正时会屏蔽对应值中的 NaN 和无穷大。`scaled_difference` 在 `accumulator_t<T>` 中完成减法和缩放，写回时才转换为 `T`。
 
+[CrossEntropyLoss](cross-entropy-loss.md) 将样本数传给两个交叉熵算子的 `divisor`。两个算子都支持非连续视图，要求类别数、样本数和除数均大于零。前向计算无需分配概率矩阵，反向和 Softmax 复用同一套逐列归一化计算。
+
 [MSELoss](../../include/neuralforge/nn/mse_loss.h) 将逻辑元素数作为 `squared_distance` 的除数。CPU 在至少 `double` 的精度下计算平方差并累加，完成平均后才转成返回类型。对可能使中间平方和溢出的极大差值，先计算 `(diff / divisor) * diff`，单独累加后与其余项合并。空张量的均值和梯度都返回 `empty_reduction`。
+
+反向传播调用 `scaled_difference` 计算 `scale * (x - y)`。如果两个有限输入直接相减会溢出，CPU 分别缩放后再相减，保留缩放后仍可表示的梯度。
 
 CPU 间复制直接将源布局的逻辑元素打包到目标 allocation，不需要额外的中间 vector。GPU 传输路径仍待实现；宿主暂存或设备直连的选择不改变复制独立性和逻辑顺序的契约。
 

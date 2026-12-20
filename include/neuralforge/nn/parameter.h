@@ -23,13 +23,11 @@ public:
     Parameter& operator=(Parameter other) noexcept;
 
     template<typename Engine>
-    [[nodiscard]] static EngineResult<Parameter> from_host(
-        const Engine& engine, const Shape& shape, std::span<const T> data);
+    [[nodiscard]] static EngineResult<Parameter> from_host(const Engine& engine, const Shape& shape, std::span<const T> data);
 
     // 按策略创建参数值，并分配独立的零梯度。
     template<typename Engine, Initializer Policy>
-    [[nodiscard]] static EngineResult<Parameter> initialize(
-        const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng = default_initializer_rng());
+    [[nodiscard]] static EngineResult<Parameter> initialize(const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng = default_initializer_rng());
 
     // 绑定已有矩阵的存储，更新要求参数值连续。每次调用创建新的梯度缓冲。
     template<typename Engine>
@@ -50,8 +48,7 @@ public:
 
     // 原地执行 value += scale * direction，保留已累加的梯度。
     template<typename Engine>
-    [[nodiscard]] EngineResult<void> apply_update(
-        const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale);
+    [[nodiscard]] EngineResult<void> apply_update(const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale);
 
 private:
     Parameter(Tensor<T> value, Tensor<T> grad) noexcept;
@@ -76,8 +73,7 @@ Parameter<T>& Parameter<T>::operator=(Parameter other) noexcept {
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<Parameter<T>> Parameter<T>::from_host(
-    const Engine& engine, const Shape& shape, std::span<const T> data) {
+EngineResult<Parameter<T>> Parameter<T>::from_host(const Engine& engine, const Shape& shape, std::span<const T> data) {
     auto value = engine.template from_host<T>(shape, data);
     if (!value) {
         return std::unexpected(value.error());
@@ -88,8 +84,7 @@ EngineResult<Parameter<T>> Parameter<T>::from_host(
 
 template<TrainingValue T>
 template<typename Engine, Initializer Policy>
-EngineResult<Parameter<T>> Parameter<T>::initialize(
-    const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng) {
+EngineResult<Parameter<T>> Parameter<T>::initialize(const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng) {
     auto value = neuralforge::initialize<T>(engine, shape, policy, rng);
     if (!value) {
         return std::unexpected(value.error());
@@ -148,8 +143,7 @@ EngineResult<void> Parameter<T>::zero_grad(const Engine& engine) {
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<void> Parameter<T>::apply_update(
-    const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale) {
+EngineResult<void> Parameter<T>::apply_update(const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale) {
     return engine.add_scaled_inplace(value_, direction, scale);
 }
 

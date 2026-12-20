@@ -142,8 +142,7 @@ public:
     }
 
     template<CpuValue T>
-    [[nodiscard]] EngineResult<Tensor<T>> from_host(
-        const Shape& shape, std::span<const T> values) const {
+    [[nodiscard]] EngineResult<Tensor<T>> from_host(const Shape& shape, std::span<const T> values) const {
         if (!valid()) {
             return std::unexpected(EngineError{EngineErrorCode::invalid_engine});
         }
@@ -167,8 +166,7 @@ public:
     }
 
     template<CpuValue T>
-    [[nodiscard]] EngineResult<Tensor<T>> reshape_view(
-        const Tensor<T>& input, const Shape& shape) const {
+    [[nodiscard]] EngineResult<Tensor<T>> reshape_view(const Tensor<T>& input, const Shape& shape) const {
         return transform_view(input, [&](const TensorLayout& layout) { return layout.reshape_view(shape); });
     }
 
@@ -182,8 +180,7 @@ public:
     }
 
     template<CpuValue T>
-    [[nodiscard]] EngineResult<Tensor<T>> broadcast_view(
-        const Tensor<T>& input, const Shape& shape) const {
+    [[nodiscard]] EngineResult<Tensor<T>> broadcast_view(const Tensor<T>& input, const Shape& shape) const {
         return transform_view(input, [&](const TensorLayout& layout) { return layout.broadcast_to(shape); });
     }
 
@@ -241,8 +238,7 @@ public:
     // This prototype implements CPU-to-CPU transfers between real contexts.
     // The source engine validates and reads its own resource; no GPU is simulated.
     template<CpuValue T>
-    [[nodiscard]] EngineResult<Tensor<T>> copy_from(
-        const CpuEngine& source_engine, const Tensor<T>& input) const {
+    [[nodiscard]] EngineResult<Tensor<T>> copy_from(const CpuEngine& source_engine, const Tensor<T>& input) const {
         if (auto status = source_engine.validate(input); !status) {
             return std::unexpected(status.error());
         }

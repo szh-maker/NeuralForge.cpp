@@ -17,6 +17,10 @@
 | [Tensor 与 CPU 引擎原型](components/tensor.md) | 可执行的布局与存储组合、共享视图、克隆、上下文复制及错误边界 |
 | [参数初始化](components/initializer.md) | 按层宽创建模型、选择初始化分布、复现随机序列和分配梯度 |
 | [Sequential 与 XOR 训练](components/sequential.md) | 组合网络层、管理训练缓存、按参数顺序收集梯度和手算首步更新 |
+| [交叉熵与三分类训练](components/cross-entropy-loss.md) | 选择标签类型、计算多分类损失与梯度、用 Softmax 输出概率 |
+| [分类评估](components/classification-metrics.md) | 从得分取出预测类别、合并多个批次的准确率、解读混淆矩阵 |
+| [MNIST 数据加载和训练](components/mnist.md) | 从 IDX 文件加载手写数字，训练分类器并重新加载模型评估 |
+| [模型交换与权重文件](components/serialization.md) | 保存 Safetensors 权重、导入导出 ONNX、读取旧版 NFW 文件 |
 
 ## 当前实现范围
 
@@ -30,10 +34,15 @@
 - DeviceInfo、CRTP Allocation 和 CpuAllocation 工厂，包括类型明确的上下文归属和共享资源生命周期。
 - [初始化器](../include/neuralforge/nn/initializer.h) 支持常量、均匀分布、正态分布和 He、Xavier 系列策略。
 - [Linear 全连接层](../include/neuralforge/nn/linear.h) 可按输入和输出宽度初始化，通过 CpuEngine 执行前向与反向计算，返回输入、权重和偏置的梯度。
-- [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活，[MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。
+- [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活。[Softmax](components/softmax.md) 逐列计算类别概率和输入梯度。
+- [MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。[CrossEntropyLoss](../include/neuralforge/nn/cross_entropy_loss.h) 接收原始分类得分和类别索引或概率标签，按样本数取平均。
+- [Accuracy](../include/neuralforge/metrics/accuracy.h) 支持单批和跨批准确率。CPU 引擎可按列取最大得分的类别编号，统计正确数与混淆矩阵。
 - [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
 - [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
-- [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear 和 ReLU，支持按尺寸初始化或复用已有层。[XOR 示例](../examples/xor_training.cpp) 演示全批量训练和推理。
+- [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear、ReLU 和 Softmax，支持按尺寸初始化或复用已有层。
+- [Safetensors](../include/neuralforge/io/safetensors.h) 按名称保存和恢复已有模型的参数。[ONNX](../include/neuralforge/io/onnx.h) 可以从支持的推理图重建 Sequential。
+- [TensorDataset](../include/neuralforge/data/tensor_dataset.h) 按列配对输入和标签，支持连续子集视图、按索引复制样本、顺序分批和[随机分批](../include/neuralforge/data/shuffle.h)。[XOR 示例](../examples/xor_training.cpp) 使用同一训练循环执行全批量和小批量训练。
+- [train_test_split](../include/neuralforge/data/split.h) 按指定测试样本数随机划分数据集。[线性回归示例](../examples/mse_regression.cpp) 在训练结束后单独评估测试集。
 
 上述功能均有测试，仿射前后向公式已有多样本有限差分验证。[Storage 公共头文件](../include/neuralforge/engine/storage.h) 和 [Tensor 公共头文件](../include/neuralforge/engine/tensor.h) 均参与独立编译检查。CPU 存储例子和 [Tensor 绑定例子](../examples/tensor_binding_example.cpp) 随常规测试运行。[CPU 引擎原型](../examples/tensor_engine_design.h) 展示同步宿主读写、共享视图、独立克隆和 CPU 上下文间复制。
 
@@ -49,10 +58,11 @@ ctest --test-dir build --output-on-failure
 ./build/tensor_binding_example
 ./build/tensor_engine_example
 ./build/mse_regression
+./build/mse_regression --split
 ./build/xor_training
 ```
 
-`BUILD_TESTING` 默认开启，`NEURALFORGE_BUILD_EXAMPLES` 默认关闭。任一选项开启都会构建 Storage、Tensor 绑定、MSE 回归和 XOR 训练示例。开启示例选项还会构建 `tensor_engine_example` 并编译 CPU/GPU 接口草图。输出与接口边界见 [Tensor 设计](components/tensor.md)。
+顶层构建默认开启 `BUILD_TESTING`，关闭 `NEURALFORGE_BUILD_EXAMPLES`。任一选项开启都会构建 Storage、Tensor 绑定、MSE 回归、XOR、三分类和 MNIST 示例。MNIST 训练需要[准备本地数据](../datasets/mnist/README.md)，常规测试使用临时生成的 IDX 文件。开启示例选项还会构建 `tensor_engine_example` 并编译 CPU/GPU 接口草图。输出与接口边界见 [Tensor 设计](components/tensor.md)。
 
 文档中的“当前”描述已有代码；“规划”描述后续开发约定；“待决”表示尚未确定。规划接口名称用于讨论，不能视为已经可调用的 API。
 

@@ -19,7 +19,14 @@ enum class EngineErrorCode {
     overlapping_write,
     shape_mismatch,
     empty_reduction,
-    invalid_argument
+    invalid_argument,
+    io_error,
+    invalid_format,
+    unsupported_version,
+    type_mismatch,
+    unsupported_operator,
+    unsupported_model,
+    arithmetic_overflow
 };
 
 struct EngineError {

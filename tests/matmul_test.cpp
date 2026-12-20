@@ -1,10 +1,12 @@
 #include <neuralforge/ops/matrix_ops.h>
-#include <neuralforge/core/f16.h>
 
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+
+#include <neuralforge/core/f16.h>
+#include <neuralforge/core/matrix.h>
 
 namespace {
 
@@ -13,8 +15,7 @@ using neuralforge::MatrixError;
 using neuralforge::f16;
 using neuralforge::ops::matmul;
 
-void check(bool condition, const char* message)
-{
+void check(bool condition, const char* message) {
     if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", message);
         std::exit(EXIT_FAILURE);
@@ -22,20 +23,20 @@ void check(bool condition, const char* message)
 }
 
 template<typename T>
-void test_shapes_and_values()
-{
+void test_shapes_and_values() {
     Matrix<T> a(2, 3);
     Matrix<T> b(3, 2);
+    constexpr T values[] = {1, 2, 3, 4, 5, 6};
     for (std::size_t i = 0; i < a.size(); ++i) {
-        a.span()[i] = static_cast<T>(i + 1);
-        b.span()[i] = static_cast<T>(i + 1);
+        a.span()[i] = values[i];
+        b.span()[i] = values[i];
     }
     auto result = matmul(a, b);
     check(result.has_value(), "rectangular multiplication succeeds");
     check(result->rows() == 2 && result->cols() == 2, "rectangular output shape");
-    const int expected[] = {22, 28, 49, 64};
+    constexpr T expected[] = {22, 28, 49, 64};
     for (std::size_t i = 0; i < result->size(); ++i) {
-        check(result->span()[i] == static_cast<T>(expected[i]), "rectangular product values");
+        check(result->span()[i] == expected[i], "rectangular product values");
     }
 
     auto mismatch = matmul(a, a);
@@ -66,8 +67,7 @@ void test_shapes_and_values()
           "output byte count overflow is rejected");
 }
 
-void test_f16_accumulation()
-{
+void test_f16_accumulation() {
     Matrix<f16> a(1, 3);
     a(0, 0) = 2048.0f;
     a(0, 1) = 1.0f;
@@ -90,8 +90,7 @@ void test_f16_accumulation()
           "completed dot product is rounded back to F16 with ties to even");
 }
 
-void test_double_precision()
-{
+void test_double_precision() {
     Matrix<double> a(1, 3);
     a(0, 0) = 16777216.0;
     a(0, 1) = 1.0;
@@ -103,8 +102,7 @@ void test_double_precision()
 
 } // namespace
 
-int main()
-{
+int main() {
     test_shapes_and_values<float>();
     test_shapes_and_values<double>();
     test_shapes_and_values<int>();

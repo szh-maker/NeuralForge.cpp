@@ -1,11 +1,14 @@
 #include <neuralforge/ops/matrix_ops.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
+
+#include <neuralforge/core/f16.h>
+#include <neuralforge/core/matrix.h>
 
 namespace {
 
@@ -31,19 +34,19 @@ void check_zeros(const Matrix<T>& input) {
 template<typename T>
 void test_values() {
     Matrix<T> input(2, 3);
-    const int values[] = {1, -2, 3, 4, 5, -6};
+    constexpr T values[] = {1, -2, 3, 4, 5, -6};
     for (std::size_t i = 0; i < input.size(); ++i) {
-        input.span()[i] = static_cast<T>(values[i]);
+        input.span()[i] = values[i];
     }
     Matrix<T> bias(2, 1);
     bias(0, 0) = T{10};
     bias(1, 0) = T{-2};
     auto output = add_column_bias(input, bias);
     check(output && output->rows() == 2 && output->cols() == 3, "broadcast shape");
-    const int expected[] = {11, 8, 13, 2, 3, -8};
+    constexpr T expected[] = {11, 8, 13, 2, 3, -8};
     for (std::size_t i = 0; i < input.size(); ++i) {
-        check(output->span()[i] == static_cast<T>(expected[i]), "broadcast values");
-        check(input.span()[i] == static_cast<T>(values[i]), "broadcast preserves input");
+        check(output->span()[i] == expected[i], "broadcast values");
+        check(input.span()[i] == values[i], "broadcast preserves input");
     }
     check(bias(0, 0) == T{10} && bias(1, 0) == T{-2}, "broadcast preserves bias");
     (*output)(0, 0) = T{};
@@ -141,8 +144,7 @@ void test_precision(T large) {
 }
 
 // Verify the planned Linear formulas together with a scalar objective L = sum(Y * G).
-double objective(const Matrix<double>& w, const Matrix<double>& x,
-                 const Matrix<double>& b, const Matrix<double>& g) {
+double objective(const Matrix<double>& w, const Matrix<double>& x, const Matrix<double>& b, const Matrix<double>& g) {
     auto product = matmul(w, x);
     check(product.has_value(), "affine product");
     auto y = add_column_bias(*product, b);

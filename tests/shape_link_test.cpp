@@ -1,7 +1,6 @@
 #include <neuralforge/core/shape.h>
 
 #include <cstdlib>
-#include <utility>
 
 namespace shape_test {
 

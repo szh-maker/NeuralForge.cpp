@@ -67,6 +67,9 @@ private:
     Storage() noexcept = default;
     Storage(Handle Handle, size_type count, DeviceInfo device) noexcept;
 
+    // CpuEngine 完成上下文检查后才能访问该句柄。
+    [[nodiscard]] const CpuHandle& cpu_handle() const noexcept;
+
     Handle handle_;
     size_type size_{0};
     DeviceInfo device_{DeviceKind::cpu, 0};
@@ -135,6 +138,11 @@ template<typename T>
 [[nodiscard]] bool Storage<T>::belongs_to(const detail::GpuContext &context) const noexcept {
     const auto* owner = std::get_if<GpuHandle>(&handle_);
     return owner && (*owner)->belongs_to(context);
+}
+
+template<typename T>
+auto Storage<T>::cpu_handle() const noexcept -> const CpuHandle& {
+    return std::get<CpuHandle>(handle_);
 }
 
 template<typename T>

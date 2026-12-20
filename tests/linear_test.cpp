@@ -56,8 +56,7 @@ Shape shape(std::size_t rows, std::size_t cols) {
 }
 
 template<typename T, std::size_t N>
-void check_values(const CpuEngine& cpu, const Tensor<T>& tensor,
-                  const std::array<T, N>& expected, const char* message) {
+void check_values(const CpuEngine& cpu, const Tensor<T>& tensor, const std::array<T, N>& expected, const char* message) {
     std::array<T, N> actual{};
     check(cpu.read(tensor, actual) && actual == expected, message);
 }

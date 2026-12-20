@@ -77,8 +77,9 @@ void test_distributions(const CpuEngine& cpu) {
             squares += delta * delta;
             peak = std::max(peak, std::abs(delta));
         }
-        const double bias = sum / values.size();
-        const double observed = squares / values.size() - bias * bias;
+        const double count = static_cast<double>(values.size());
+        const double bias = sum / count;
+        const double observed = squares / count - bias * bias;
         check(std::abs(bias) < 0.03 * std::sqrt(variance) && std::abs(observed / variance - 1.) < 0.05, name);
         check(uniform ? peak <= std::sqrt(3. * variance) : peak > 3. * std::sqrt(variance), name);
     };

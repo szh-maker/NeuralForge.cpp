@@ -23,8 +23,7 @@ namespace detail {
 
 // 算子在构造输出前报告尺寸错误。空输入的乘积或归约仍可能有非空输出。
 template<typename T>
-[[nodiscard]] constexpr std::expected<void, MatrixError> check_matrix_output_size(
-    std::size_t rows, std::size_t cols) noexcept {
+[[nodiscard]] constexpr std::expected<void, MatrixError> check_matrix_output_size(std::size_t rows, std::size_t cols) noexcept {
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(T);
     if (cols != 0 && rows > max_elements / cols) {
         return std::unexpected(MatrixError::size_overflow);

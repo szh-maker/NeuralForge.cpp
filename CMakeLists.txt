@@ -13,15 +13,33 @@ target_include_directories(neuralforge INTERFACE
 )
 target_compile_features(neuralforge INTERFACE cxx_std_26)
 
-set(neuralforge_headers
-        core/matrix core/f16 core/precision core/shape core/tensor_layout core/device core/allocation
-        engine/storage engine/tensor engine/engine_result engine/cpu_engine ops/matrix_ops ops/matrix_expr
-        nn/initializer nn/linear nn/parameter nn/relu optim/sgd model/sequential)
+# A parent project's BUILD_TESTING controls its own tests.
+set(neuralforge_build_tests OFF)
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+    set(neuralforge_build_tests "${BUILD_TESTING}")
+endif()
+option(NEURALFORGE_BUILD_EXAMPLES "Build executable design prototypes and check interface sketches" OFF)
+include(cmake/ModelIO.cmake)
 
-# Reconfigure when the separately implemented MSELoss header is added or removed.
-file(GLOB mse_loss_header CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/neuralforge/nn/mse_loss.h")
-if(mse_loss_header)
-    list(APPEND neuralforge_headers nn/mse_loss)
+if(NOT PROJECT_IS_TOP_LEVEL AND NOT NEURALFORGE_BUILD_EXAMPLES)
+    return()
+endif()
+
+set(neuralforge_headers
+    core/matrix core/f16 core/precision core/shape core/tensor_layout core/device core/allocation
+    engine/storage engine/tensor engine/engine_result engine/cpu_engine ops/matrix_ops ops/matrix_expr
+    nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/mse_loss nn/cross_entropy_loss
+    optim/sgd metrics/accuracy model/sequential
+    data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result)
+set(neuralforge_components neuralforge::neuralforge)
+if(NEURALFORGE_ENABLE_SAFETENSORS)
+    list(APPEND neuralforge_headers model/serialization io/safetensors)
+    list(APPEND neuralforge_components neuralforge::safetensors)
+endif()
+if(NEURALFORGE_ENABLE_ONNX)
+    list(APPEND neuralforge_headers io/onnx)
+    list(APPEND neuralforge_components neuralforge::onnx)
 endif()
 
 # Compile each public header independently and provide clangd commands.
@@ -32,103 +50,88 @@ foreach(header IN LISTS neuralforge_headers)
     file(GENERATE OUTPUT "${source}" CONTENT "#include <neuralforge/${header}.h>\n")
     target_sources(neuralforge_header_check PRIVATE "${source}")
 endforeach()
-target_link_libraries(neuralforge_header_check PRIVATE neuralforge::neuralforge)
+target_link_libraries(neuralforge_header_check PRIVATE ${neuralforge_components})
 
-include(CTest)
-option(NEURALFORGE_BUILD_EXAMPLES "Build executable design prototypes and check interface sketches" OFF)
-
-if(BUILD_TESTING OR NEURALFORGE_BUILD_EXAMPLES)
+if(neuralforge_build_tests OR NEURALFORGE_BUILD_EXAMPLES)
     add_executable(storage_crtp_example examples/storage_crtp_example.cpp)
     target_link_libraries(storage_crtp_example PRIVATE neuralforge::neuralforge)
 
     add_executable(tensor_binding_example examples/tensor_binding_example.cpp)
     target_link_libraries(tensor_binding_example PRIVATE neuralforge::neuralforge)
 
-    if(mse_loss_header)
-        add_executable(mse_regression examples/mse_regression.cpp)
-        target_link_libraries(mse_regression PRIVATE neuralforge::neuralforge)
+    add_executable(multiclass_training examples/multiclass_training.cpp)
+    target_link_libraries(multiclass_training PRIVATE neuralforge::neuralforge)
 
-        add_executable(xor_training examples/xor_training.cpp)
-        target_link_libraries(xor_training PRIVATE neuralforge::neuralforge)
-    endif()
+    add_executable(mnist_training examples/mnist_training.cpp)
+    target_link_libraries(mnist_training PRIVATE ${neuralforge_components})
+
+    add_executable(mse_regression examples/mse_regression.cpp)
+    target_link_libraries(mse_regression PRIVATE neuralforge::neuralforge)
+
+    add_executable(xor_training examples/xor_training.cpp)
+    target_link_libraries(xor_training PRIVATE ${neuralforge_components})
 endif()
 
-if(BUILD_TESTING)
-    add_test(NAME storage_crtp_example COMMAND storage_crtp_example)
-    add_test(NAME tensor_binding_example COMMAND tensor_binding_example)
+if(neuralforge_build_tests)
+    function(neuralforge_add_test name)
+        add_executable(${name} tests/${name}.cpp ${ARGN})
+        target_link_libraries(${name} PRIVATE neuralforge::neuralforge)
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
 
-    add_executable(cpu_engine_test tests/cpu_engine_test.cpp)
-    target_link_libraries(cpu_engine_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME cpu_engine_test COMMAND cpu_engine_test)
+    neuralforge_add_test(allocation_test)
+    neuralforge_add_test(shape_test tests/shape_link_test.cpp)
+    neuralforge_add_test(tensor_layout_test tests/tensor_layout_link_test.cpp)
+    neuralforge_add_test(matrix_test)
+    neuralforge_add_test(matrix_expr_test)
+    neuralforge_add_test(matmul_test)
+    neuralforge_add_test(matrix_ops_test)
+    neuralforge_add_test(f16_test)
+    neuralforge_add_test(cpu_engine_test)
+    neuralforge_add_test(initializer_test)
+    neuralforge_add_test(initialized_layers_test)
+    neuralforge_add_test(linear_test)
+    neuralforge_add_test(relu_test)
+    neuralforge_add_test(softmax_test)
+    neuralforge_add_test(mse_loss_test)
+    neuralforge_add_test(cross_entropy_loss_test)
+    neuralforge_add_test(classification_metrics_test)
+    neuralforge_add_test(parameter_test)
+    neuralforge_add_test(sgd_test)
+    neuralforge_add_test(sequential_test)
+    neuralforge_add_test(batch_test)
+    neuralforge_add_test(tensor_dataset_test)
+    neuralforge_add_test(mnist_test)
+    neuralforge_add_test(shuffle_test)
+    neuralforge_add_test(split_test)
 
-    add_executable(initializer_test tests/initializer_test.cpp)
-    target_link_libraries(initializer_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME initializer_test COMMAND initializer_test)
-
-    add_executable(initialized_layers_test tests/initialized_layers_test.cpp)
-    target_link_libraries(initialized_layers_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME initialized_layers_test COMMAND initialized_layers_test)
-
-    add_executable(linear_test tests/linear_test.cpp)
-    target_link_libraries(linear_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME linear_test COMMAND linear_test)
-
-    add_executable(relu_test tests/relu_test.cpp)
-    target_link_libraries(relu_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME relu_test COMMAND relu_test)
-
-    add_executable(sequential_test tests/sequential_test.cpp)
-    target_link_libraries(sequential_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME sequential_test COMMAND sequential_test)
-
-    if(mse_loss_header)
-        add_executable(mse_loss_test tests/mse_loss_test.cpp)
-        target_link_libraries(mse_loss_test PRIVATE neuralforge::neuralforge)
-        add_test(NAME mse_loss_test COMMAND mse_loss_test)
-        add_test(NAME mse_regression COMMAND mse_regression)
-        add_test(NAME xor_training COMMAND xor_training)
+    if(NEURALFORGE_ENABLE_SAFETENSORS)
+        neuralforge_add_test(serialization_test)
+        target_link_libraries(serialization_test PRIVATE neuralforge::safetensors)
+        neuralforge_add_test(safetensors_test)
+        target_link_libraries(safetensors_test PRIVATE neuralforge::safetensors)
     endif()
 
-    add_executable(parameter_test tests/parameter_test.cpp)
-    target_link_libraries(parameter_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME parameter_test COMMAND parameter_test)
+    if(NEURALFORGE_ENABLE_ONNX)
+        neuralforge_add_test(onnx_test)
+        target_link_libraries(onnx_test PRIVATE neuralforge::onnx)
+    endif()
 
-    add_executable(sgd_test tests/sgd_test.cpp)
-    target_link_libraries(sgd_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME sgd_test COMMAND sgd_test)
+    add_test(NAME storage_crtp_example COMMAND storage_crtp_example)
+    add_test(NAME tensor_binding_example COMMAND tensor_binding_example)
+    add_test(NAME multiclass_training COMMAND multiclass_training)
+    add_test(NAME mse_regression COMMAND mse_regression)
+    add_test(NAME mse_regression_split COMMAND mse_regression --split)
+    add_test(NAME xor_training COMMAND xor_training)
+    add_test(NAME xor_training_mini_batch COMMAND xor_training 5489 2)
+    add_test(NAME xor_training_tail_batch COMMAND xor_training 5489 3)
+    add_test(NAME xor_training_shuffle COMMAND xor_training 5489 2 --shuffle 42)
 
-    add_executable(allocation_test tests/allocation_test.cpp)
-    target_link_libraries(allocation_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME allocation_test COMMAND allocation_test)
-
-    add_executable(tensor_layout_test tests/tensor_layout_test.cpp tests/tensor_layout_link_test.cpp)
-    target_link_libraries(tensor_layout_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME tensor_layout_test COMMAND tensor_layout_test)
-
-    add_executable(shape_test tests/shape_test.cpp tests/shape_link_test.cpp)
-    target_link_libraries(shape_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME shape_test COMMAND shape_test)
-
-    add_executable(matrix_test tests/matrix_test.cpp)
-    target_link_libraries(matrix_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME matrix_test COMMAND matrix_test)
-
-    add_executable(matrix_expr_test tests/matrix_expr_test.cpp)
-    target_link_libraries(matrix_expr_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME matrix_expr_test COMMAND matrix_expr_test)
-
-    add_executable(matmul_test tests/matmul_test.cpp)
-    target_link_libraries(matmul_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME matmul_test COMMAND matmul_test)
-
-    add_executable(matrix_ops_test tests/matrix_ops_test.cpp)
-    target_link_libraries(matrix_ops_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME matrix_ops_test COMMAND matrix_ops_test)
-
-    add_executable(f16_test tests/f16_test.cpp
-        include/neuralforge/core/f16.h)
-    target_link_libraries(f16_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME f16_test COMMAND f16_test)
+    if(NEURALFORGE_TEST_INTEROP)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME model_interop COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/model_interop.py" "$<TARGET_FILE:xor_training>")
+    endif()
 endif()
 
 if(NEURALFORGE_BUILD_EXAMPLES)
@@ -139,11 +142,9 @@ if(NEURALFORGE_BUILD_EXAMPLES)
     add_library(storage_engine_design_check OBJECT examples/storage_engine_design.cpp)
     target_link_libraries(storage_engine_design_check PRIVATE neuralforge::neuralforge)
 
-    if(BUILD_TESTING)
-        add_executable(tensor_engine_design_test tests/tensor_engine_design_test.cpp)
+    if(neuralforge_build_tests)
+        neuralforge_add_test(tensor_engine_design_test)
         target_include_directories(tensor_engine_design_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples")
-        target_link_libraries(tensor_engine_design_test PRIVATE neuralforge::neuralforge)
-        add_test(NAME tensor_engine_design_test COMMAND tensor_engine_design_test)
         add_test(NAME tensor_engine_example COMMAND tensor_engine_example)
     endif()
 endif()

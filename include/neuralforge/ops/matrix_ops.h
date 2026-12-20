@@ -66,8 +66,7 @@ template<typename T>
 // 显式列向量广播：(M, N) + (M, 1) -> (M, N)。
 // 返回独立存储；包括 N == 0 时，bias 也必须是 (M, 1)。
 template<typename T>
-[[nodiscard]] std::expected<Matrix<T>, MatrixError> add_column_bias(
-    const Matrix<T>& input, const Matrix<T>& bias) {
+[[nodiscard]] std::expected<Matrix<T>, MatrixError> add_column_bias(const Matrix<T>& input, const Matrix<T>& bias) {
     if (bias.rows() != input.rows() || bias.cols() != 1) {
         return std::unexpected(MatrixError::shape_mismatch);
     }

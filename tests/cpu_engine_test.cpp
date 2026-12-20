@@ -70,6 +70,86 @@ void test_scalar_and_empty_transfers(const neuralforge::CpuEngine& cpu) {
           "view creation validates the tensor before transforming its layout");
 }
 
+void test_write_many(const neuralforge::CpuEngine& cpu) {
+    using neuralforge::EngineErrorCode;
+    using neuralforge::Shape;
+    const auto shape = Shape::create({4, 2});
+    check(shape.has_value(), "create batch write shape");
+    const auto matrix = cpu.zeros<int>(*shape);
+    const auto scalar = cpu.zeros<int>(Shape{});
+    check(matrix && scalar, "create batch write targets");
+    const auto head = cpu.slice_view(*matrix, 0, 0, 1);
+    const auto middle = cpu.slice_view(*matrix, 0, 1, 2);
+    const auto tail = cpu.slice_view(*matrix, 0, 2, 2);
+    const auto empty = cpu.slice_view(*matrix, 0, 4, 0);
+    check(head && middle && tail && empty, "create offset batch write targets");
+
+    std::array disjoint{*tail, *empty, *scalar, *head};
+    std::array<int, 8> values{};
+    std::array<int, 1> single{};
+    check(cpu.write_many<int>({}, {}) && cpu.write_many<int>({&disjoint[1], 1}, {}),
+          "empty target lists and zero-element writes succeed");
+    check(cpu.write_many<int>(disjoint, std::array{5, 6, 7, 8, 9, 1, 2})
+          && cpu.read(*matrix, values) && values == std::array{1, 2, 0, 0, 5, 6, 7, 8}
+          && cpu.read(*scalar, single) && single[0] == 9,
+          "write in target order across disjoint slices, an empty slice and a separate scalar");
+
+    std::array overlaps{*tail, *head, *middle};
+    const std::array expected{11, 12, 13, 14, 15, 16, 17, 18};
+    check(cpu.write_many<int>(overlaps, std::array{15, 16, 17, 18, 11, 12, 13, 14, 15, 16})
+          && cpu.read(*matrix, values) && values == expected, "accept matching partial overlaps");
+    const auto conflict = cpu.write_many<int>(overlaps, std::array{25, 26, 27, 28, 21, 22, 23, 24, 25, 99});
+    check(!conflict && conflict.error().code == EngineErrorCode::overlapping_write
+          && cpu.read(*matrix, values) && values == expected, "a conflict at the last element cancels the whole write");
+}
+
+void test_write_many_bits(const neuralforge::CpuEngine& cpu) {
+    using neuralforge::f16;
+    const auto scalar = cpu.zeros<f16>(neuralforge::Shape{});
+    check(scalar.has_value(), "create shared half precision target");
+    std::array aliases{*scalar, *scalar};
+    const auto nan = f16::from_bits(0x7e13);
+    std::array<f16, 1> result{};
+    check(cpu.write_many<f16>(aliases, std::array{nan, nan}) && cpu.read(*scalar, result)
+          && result[0].bits() == nan.bits(), "identical NaN payloads agree across aliases");
+    const auto conflict = cpu.write_many<f16>(aliases, std::array{f16{0.f}, f16{-0.f}});
+    check(!conflict && conflict.error().code == neuralforge::EngineErrorCode::overlapping_write
+          && cpu.read(*scalar, result) && result[0].bits() == nan.bits(), "opposite signed zeros conflict");
+}
+
+void test_write_many_errors(const neuralforge::CpuEngine& cpu, const neuralforge::CpuEngine& other) {
+    using neuralforge::EngineErrorCode;
+    using neuralforge::Shape;
+    const auto shape = Shape::create({2, 2});
+    const auto huge = Shape::create({std::numeric_limits<std::size_t>::max()});
+    check(shape && huge, "create batch write validation shapes");
+    const auto first = cpu.zeros<int>(Shape{});
+    const auto matrix = cpu.zeros<int>(*shape);
+    const auto foreign = other.zeros<int>(*shape);
+    check(first && matrix && foreign, "create batch write validation targets");
+    const auto transpose = cpu.transpose_view(*matrix);
+    const auto broadcast = cpu.broadcast_view(*first, *shape);
+    const auto oversized = cpu.broadcast_view(*first, *huge);
+    auto empty = other.slice_view(*foreign, 0, 2, 0);
+    check(transpose && broadcast && oversized && empty, "create batch write validation views");
+
+    const auto reject = [&](const auto& last, const auto& values, EngineErrorCode code) {
+        std::array targets{*first, last};
+        const auto status = cpu.write_many<int>(targets, values);
+        std::array<int, 1> before{};
+        check(!status && status.error().code == code && cpu.read(*first, before) && before[0] == 0,
+              "batch write failure preserves earlier targets");
+    };
+    const std::array data{1, 2, 3, 4, 5};
+    reject(*foreign, data, EngineErrorCode::device_mismatch);
+    reject(*empty, std::array{1}, EngineErrorCode::device_mismatch);
+    reject(*transpose, data, EngineErrorCode::unsupported_layout);
+    reject(*broadcast, data, EngineErrorCode::overlapping_write);
+    reject(*matrix, std::array{1, 2}, EngineErrorCode::element_count_mismatch);
+    reject(*first, data, EngineErrorCode::element_count_mismatch);
+    reject(*oversized, data, EngineErrorCode::size_overflow);
+}
+
 void test_generate(const neuralforge::CpuEngine& cpu) {
     using neuralforge::Shape;
     struct Counter {
@@ -206,6 +286,85 @@ void test_broadcast_view(const neuralforge::CpuEngine& cpu) {
           "broadcast write reports overlapping addresses");
     std::array<int, 2> original{};
     check(cpu.read(*input, original) && original == initial, "rejected broadcast write preserves both values");
+}
+
+void test_gather_columns(const neuralforge::CpuEngine& cpu) {
+    using neuralforge::Shape;
+    const auto matrix = Shape::create({2, 4});
+    const auto batch = Shape::create({2, 3});
+    check(matrix && batch, "create gather shapes");
+    const std::array values{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto input = cpu.from_host<int>(*matrix, values);
+    check(input.has_value(), "create gather input");
+
+    constexpr std::array<std::size_t, 3> indices{2, 0, 2};
+    const auto gathered = cpu.gather_columns(*input, indices);
+    std::array<int, 6> out{};
+    check(gathered && gathered->layout().shape() == *batch && gathered->layout().is_contiguous()
+          && cpu.read(*gathered, out) && out == std::array{3, 1, 3, 7, 5, 7},
+          "gather preserves the order and multiplicity of columns in each row");
+
+    const auto reversed = cpu.slice_view(*input, 1, 3, 4, -1);
+    const auto column = cpu.slice_view(*input, 1, 1, 1);
+    check(reversed && column, "create strided gather inputs");
+    const auto flipped = cpu.gather_columns(*reversed, indices);
+    check(flipped && cpu.read(*flipped, out) && out == std::array{2, 4, 2, 6, 8, 6},
+          "gather follows the offset and negative column stride");
+    const auto expanded = cpu.broadcast_view(*column, *matrix);
+    check(expanded.has_value(), "broadcast a single column for gather");
+    const auto repeated = cpu.gather_columns(*expanded, indices);
+    check(repeated && repeated->layout().is_contiguous() && cpu.read(*repeated, out)
+          && out == std::array{2, 2, 2, 6, 6, 6}, "gather reads logical columns of a broadcast");
+
+    auto identity = cpu.gather_columns(*input, std::array<std::size_t, 4>{0, 1, 2, 3});
+    std::array<int, 8> original{};
+    check(identity && cpu.zero_inplace(*identity) && cpu.read(*input, original) && original == values,
+          "even an identity gather owns independent storage");
+}
+
+void test_gather_columns_boundaries(const neuralforge::CpuEngine& cpu, const neuralforge::CpuEngine& other) {
+    using neuralforge::EngineErrorCode;
+    using neuralforge::LayoutError;
+    using neuralforge::Shape;
+    const auto matrix = Shape::create({2, 3});
+    const auto no_columns = Shape::create({2, 0});
+    const auto no_rows = Shape::create({0, 3});
+    check(matrix && no_columns && no_rows, "create empty gather shapes");
+    const auto input = cpu.zeros<double>(*matrix);
+    const auto scalar = cpu.zeros<double>(Shape{});
+    check(input && scalar, "create gather boundary inputs");
+    const auto empty = cpu.gather_columns(*input, {});
+    check(empty && empty->layout().shape() == *no_columns && cpu.read(*empty, {}),
+          "an empty gather preserves the row count");
+    const auto rows = cpu.transpose_view(*empty);
+    check(rows.has_value(), "create a zero-row gather input");
+    const auto valid = cpu.gather_columns(*rows, std::array<std::size_t, 3>{1, 0, 1});
+    check(valid && valid->layout().shape() == *no_rows && cpu.read(*valid, {}),
+          "a zero-row gather preserves the number of selected columns");
+
+    const auto reject_index = [&](const auto& source, std::size_t index) {
+        const auto result = cpu.gather_columns(source, std::array<std::size_t, 2>{0, index});
+        check(!result && result.error().code == EngineErrorCode::layout_error
+              && result.error().layout == LayoutError::index_out_of_bounds, "reject invalid gather indices");
+    };
+    reject_index(*input, 3);
+    reject_index(*rows, 2);
+    reject_index(*empty, 0);
+    const auto foreign = other.gather_columns(*input, {});
+    check(!foreign && foreign.error().code == EngineErrorCode::device_mismatch, "check context before empty gather");
+    const auto rank = cpu.gather_columns(*scalar, {});
+    check(!rank && rank.error().code == EngineErrorCode::layout_error
+          && rank.error().layout == LayoutError::rank_mismatch, "check rank before empty gather");
+
+    const auto huge = Shape::create({std::numeric_limits<std::size_t>::max() / 2 + 1, 1});
+    check(huge.has_value(), "create oversized gather shape");
+    const auto broadcast = cpu.broadcast_view(*scalar, *huge);
+    check(broadcast.has_value(), "represent a large logical column with one scalar");
+    const auto bytes = cpu.gather_columns(*broadcast, std::array<std::size_t, 1>{0});
+    const auto elements = cpu.gather_columns(*broadcast, std::array<std::size_t, 2>{0, 0});
+    check(!bytes && bytes.error().code == EngineErrorCode::size_overflow
+          && !elements && elements.error().code == EngineErrorCode::size_overflow,
+          "reject output byte count and element count overflow before copying columns");
 }
 
 void test_matmul(const neuralforge::CpuEngine& cpu) {
@@ -496,6 +655,41 @@ void test_inplace_views(const neuralforge::CpuEngine& cpu) {
           && values == std::array{1.f, 2.f, 0.f, 0.f, 0.f, 0.f}, "zero only the selected rows");
 }
 
+void test_integer_addition(const neuralforge::CpuEngine& cpu) {
+    const auto shape = neuralforge::Shape::create({3});
+    check(shape.has_value(), "integer addition shape");
+    const auto reject = [&]<typename T>(std::array<T, 3> before, std::array<T, 3> delta) {
+        auto dst = cpu.from_host<T>(*shape, before);
+        auto src = cpu.from_host<T>(*shape, delta);
+        check(dst && src, "integer addition operands");
+        const auto alias = *dst;
+        const auto status = cpu.add_inplace(*dst, *src);
+        std::array<T, 3> after{};
+        check(!status && status.error().code == neuralforge::EngineErrorCode::arithmetic_overflow &&
+              cpu.read(alias, after) && after == before, "overflow leaves every destination element intact");
+    };
+    constexpr auto lo = std::numeric_limits<int>::min();
+    constexpr auto hi = std::numeric_limits<int>::max();
+    reject(std::array{1, 2, hi}, std::array{1, 2, 1});
+    reject(std::array{1, 2, lo}, std::array{1, 2, -1});
+    reject(std::array<signed char, 3>{1, 2, std::numeric_limits<signed char>::max()}, std::array<signed char, 3>{1, 2, 1});
+    reject(std::array<std::size_t, 3>{1, 2, std::numeric_limits<std::size_t>::max()}, std::array<std::size_t, 3>{1, 2, 1});
+
+    const std::array original{1, 2, hi};
+    auto values = cpu.from_host<int>(*shape, original);
+    check(values.has_value(), "self addition input");
+    const auto self = cpu.add_inplace(*values, *values);
+    std::array<int, 3> result{};
+    check(!self && self.error().code == neuralforge::EngineErrorCode::arithmetic_overflow &&
+          cpu.read(*values, result) && result == original, "self addition checks before writing");
+    const auto reverse = cpu.slice_view(*values, 0, 2, 3, -1);
+    check(reverse && !cpu.add_inplace(*values, *reverse) && cpu.read(*values, result) && result == original,
+          "reject overflow from an overlapping reverse view");
+    const auto delta = cpu.from_host<int>(*shape, std::array{lo, hi - 2, lo});
+    check(delta && cpu.add_inplace(*values, *delta) && cpu.read(*values, result) &&
+          result == std::array{lo + 1, hi, -1}, "values at the representable boundary succeed");
+}
+
 void test_scaled_inplace_views(const neuralforge::CpuEngine& cpu) {
     using neuralforge::EngineErrorCode;
     const auto shape = neuralforge::Shape::create({4});
@@ -591,16 +785,24 @@ int main() {
     auto invalid_read = cpu->read(*tensor, values);
     check(!invalid_read && invalid_read.error().code == EngineErrorCode::invalid_engine && values == original,
           "a moved-from engine cannot read a tensor or modify the destination");
+    const auto invalid_write = cpu->write_many<int>({}, {});
+    check(!invalid_write && invalid_write.error().code == EngineErrorCode::invalid_engine,
+          "an empty batch write still requires a valid engine");
     check(shared.read(*tensor, values).has_value(), "read const tensor through shared context");
     check(values == std::array<float, 6>{}, "read overwrites all six values with zero");
 
     test_host_transfers(shared, *other);
     test_scalar_and_empty_transfers(shared);
+    test_write_many(shared);
+    test_write_many_bits(shared);
+    test_write_many_errors(shared, *other);
     test_generate(shared);
     test_views(shared, *other);
     test_degenerate_transpose(shared);
     test_slice_view(shared);
     test_broadcast_view(shared);
+    test_gather_columns(shared);
+    test_gather_columns_boundaries(shared, *other);
     test_matmul(shared);
     test_empty_matmul(shared);
     test_add_column_bias(shared);
@@ -611,6 +813,7 @@ int main() {
     test_where_positive<neuralforge::f16>(shared);
     test_matrix_pair_inputs(shared, *other);
     test_inplace_views(shared);
+    test_integer_addition(shared);
     test_scaled_inplace_views(shared);
     test_scaled_inplace_precision(shared);
     test_tensor_copies(shared, *other);

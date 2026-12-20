@@ -3,16 +3,15 @@
 // The executable CPU storage/view subset is in tensor_engine_design.h.
 #include "storage_crtp_design.h"
 
-#include <neuralforge/core/shape.h>
-#include <neuralforge/core/tensor_layout.h>
-
 #include <array>
 #include <cstddef>
 #include <expected>
-#include <memory>
 #include <optional>
 #include <span>
-#include <utility>
+
+#include <neuralforge/core/device.h>
+#include <neuralforge/core/shape.h>
+#include <neuralforge/core/tensor_layout.h>
 
 namespace storage_design {
 
@@ -85,8 +84,7 @@ template<class Backend>
 class Engine {
 public:
     template<class T>
-    [[nodiscard]] Result<Tensor<T>> from_host(
-        const neuralforge::Shape& shape, std::span<const T> values);
+    [[nodiscard]] Result<Tensor<T>> from_host(const neuralforge::Shape& shape, std::span<const T> values);
 
     template<class T>
     [[nodiscard]] Result<Tensor<T>> zeros(const neuralforge::Shape& shape);
@@ -95,8 +93,7 @@ public:
     [[nodiscard]] Result<Tensor<T>> transpose_view(const Tensor<T>& input);
 
     template<class T>
-    [[nodiscard]] Result<Tensor<T>> reshape_view(
-        const Tensor<T>& input, const neuralforge::Shape& shape);
+    [[nodiscard]] Result<Tensor<T>> reshape_view(const Tensor<T>& input, const neuralforge::Shape& shape);
 
     template<class T>
     [[nodiscard]] Result<Tensor<T>> slice_view(
@@ -104,15 +101,13 @@ public:
         std::size_t count, std::ptrdiff_t step = 1);
 
     template<class T>
-    [[nodiscard]] Result<Tensor<T>> broadcast_view(
-        const Tensor<T>& input, const neuralforge::Shape& shape);
+    [[nodiscard]] Result<Tensor<T>> broadcast_view(const Tensor<T>& input, const neuralforge::Shape& shape);
 
     template<class T>
     [[nodiscard]] Result<Tensor<T>> clone(const Tensor<T>& input);
 
     template<class SourceBackend, class T>
-    [[nodiscard]] Result<Tensor<T>> copy_from(
-        Engine<SourceBackend>& source_engine, const Tensor<T>& input);
+    [[nodiscard]] Result<Tensor<T>> copy_from(Engine<SourceBackend>& source_engine, const Tensor<T>& input);
 
     template<class T>
     [[nodiscard]] Result<void> read(const Tensor<T>& input, std::span<T> destination);
@@ -124,8 +119,7 @@ public:
     [[nodiscard]] Result<Tensor<T>> matmul(const Tensor<T>& left, const Tensor<T>& right);
 
     template<class T>
-    [[nodiscard]] Result<Tensor<T>> add_column_bias(
-        const Tensor<T>& input, const Tensor<T>& bias);
+    [[nodiscard]] Result<Tensor<T>> add_column_bias(const Tensor<T>& input, const Tensor<T>& bias);
 };
 
 using CpuEngine = Engine<detail::CpuBackend>;
@@ -146,31 +140,47 @@ struct ExampleReadback {
 
     const std::array<float, 6> initial{10, 20, 30, 40, 50, 60};
     auto original = cpu.from_host<float>(*shape, initial);
-    if (!original) return std::unexpected(original.error());
+    if (!original) {
+        return std::unexpected(original.error());
+    }
 
     auto view = cpu.transpose_view(*original);
-    if (!view) return std::unexpected(view.error());
+    if (!view) {
+        return std::unexpected(view.error());
+    }
 
     auto snapshot = cpu.clone(*view);
-    if (!snapshot) return std::unexpected(snapshot.error());
+    if (!snapshot) {
+        return std::unexpected(snapshot.error());
+    }
 
     const std::array<float, 6> updated{1, 2, 3, 4, 5, 6};
     auto written = cpu.write<float>(*original, updated);
-    if (!written) return std::unexpected(written.error());
+    if (!written) {
+        return std::unexpected(written.error());
+    }
 
     // Explicit source engine handles source ownership and synchronization.
     auto device_copy = gpu.copy_from(cpu, *view);
-    if (!device_copy) return std::unexpected(device_copy.error());
+    if (!device_copy) {
+        return std::unexpected(device_copy.error());
+    }
 
     ExampleReadback result{};
     auto shared_read = cpu.read<float>(*view, result.shared_view);
-    if (!shared_read) return std::unexpected(shared_read.error());
+    if (!shared_read) {
+        return std::unexpected(shared_read.error());
+    }
 
     auto clone_read = cpu.read<float>(*snapshot, result.independent_clone);
-    if (!clone_read) return std::unexpected(clone_read.error());
+    if (!clone_read) {
+        return std::unexpected(clone_read.error());
+    }
 
     auto gpu_read = gpu.read<float>(*device_copy, result.gpu_copy);
-    if (!gpu_read) return std::unexpected(gpu_read.error());
+    if (!gpu_read) {
+        return std::unexpected(gpu_read.error());
+    }
 
     // Required results once the backends are implemented:
     // shared_view       = {1, 4, 2, 5, 3, 6}
@@ -181,17 +191,15 @@ struct ExampleReadback {
 
 // The same formula is instantiated for either engine, with no device branch.
 template<class Backend>
-[[nodiscard]] Result<Tensor<float>> affine_example(
-    Engine<Backend>& engine, const Tensor<float>& weight,
-    const Tensor<float>& input, const Tensor<float>& bias) {
+[[nodiscard]] Result<Tensor<float>> affine_example(Engine<Backend>& engine, const Tensor<float>& weight, const Tensor<float>& input, const Tensor<float>& bias) {
     auto product = engine.matmul(weight, input);
-    if (!product) return std::unexpected(product.error());
+    if (!product) {
+        return std::unexpected(product.error());
+    }
     return engine.add_column_bias(*product, bias);
 }
 
-template Result<Tensor<float>> affine_example(
-    CpuEngine&, const Tensor<float>&, const Tensor<float>&, const Tensor<float>&);
-template Result<Tensor<float>> affine_example(
-    GpuEngine&, const Tensor<float>&, const Tensor<float>&, const Tensor<float>&);
+template Result<Tensor<float>> affine_example(CpuEngine&, const Tensor<float>&, const Tensor<float>&, const Tensor<float>&);
+template Result<Tensor<float>> affine_example(GpuEngine&, const Tensor<float>&, const Tensor<float>&, const Tensor<float>&);
 
 } // namespace storage_design

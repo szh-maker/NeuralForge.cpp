@@ -44,8 +44,7 @@ public:
 
     // 共享同一上下文的权重 [out_features, in_features] 和偏置 [out_features, 1]。
     template<typename Engine>
-    [[nodiscard]] static EngineResult<Linear> create(
-        const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias);
+    [[nodiscard]] static EngineResult<Linear> create(const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias);
 
     // 输入、输出特征数均须为正。默认采用适合后接 ReLU 的 He 正态权重和零偏置。
     template<typename Engine, Initializer Weight = HeNormal, Initializer Bias = Zeros>
@@ -54,18 +53,15 @@ public:
         Weight weight_init = {}, Bias bias_init = {}, std::mt19937_64& rng = default_initializer_rng());
 
     template<typename Engine>
-    [[nodiscard]] static EngineResult<Linear> create(
-        const Engine& engine, std::size_t in_features, std::size_t out_features, std::mt19937_64& rng) {
-        return create(engine, in_features, out_features, HeNormal{}, Zeros{}, rng);
-    }
+    [[nodiscard]] static EngineResult<Linear> create(const Engine& engine, std::size_t in_features, std::size_t out_features, std::mt19937_64& rng);
 
     // 训练前调用一次。返回 [weight, bias]，共享层的参数值，各自持有新的零梯度。
     template<typename Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
     // 供模型组装时检查设备和层间形状，引用的生命周期由当前层管理。
-    [[nodiscard]] const Tensor<T>& weight() const & noexcept { return weight_; }
-    [[nodiscard]] const Tensor<T>& bias() const & noexcept { return bias_; }
+    [[nodiscard]] const Tensor<T>& weight() const & noexcept;
+    [[nodiscard]] const Tensor<T>& bias() const & noexcept;
     const Tensor<T>& weight() const && = delete;
     const Tensor<T>& bias() const && = delete;
 
@@ -75,8 +71,7 @@ public:
 
     // dy 与前向输出同形。前向到反向之间，调用方须保持输入和权重的值不变。
     template<typename Engine>
-    [[nodiscard]] EngineResult<LinearGradients<T>> backward(
-        const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const;
+    [[nodiscard]] EngineResult<LinearGradients<T>> backward(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const;
 
 private:
     Linear(Tensor<T> weight, Tensor<T> bias) noexcept;
@@ -110,8 +105,7 @@ Linear<T>& Linear<T>::operator=(Linear other) noexcept {
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<Linear<T>> Linear<T>::create(
-    const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias) {
+EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias) {
     for (const auto* tensor : {&weight, &bias}) {
         if (auto status = engine.check_matrix(*tensor); !status) {
             return std::unexpected(status.error());
@@ -159,6 +153,22 @@ EngineResult<Linear<T>> Linear<T>::create(
 
 template<TrainingValue T>
 template<typename Engine>
+EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, std::size_t in_features, std::size_t out_features, std::mt19937_64& rng) {
+    return create(engine, in_features, out_features, HeNormal{}, Zeros{}, rng);
+}
+
+template<TrainingValue T>
+const Tensor<T>& Linear<T>::weight() const & noexcept {
+    return weight_;
+}
+
+template<TrainingValue T>
+const Tensor<T>& Linear<T>::bias() const & noexcept {
+    return bias_;
+}
+
+template<TrainingValue T>
+template<typename Engine>
 auto Linear<T>::make_parameters(const Engine& engine) const -> EngineResult<Parameters> {
     auto weight = Parameter<T>::from_matrix(engine, weight_);
     if (!weight) {
@@ -183,8 +193,7 @@ EngineResult<Tensor<T>> Linear<T>::forward(const Engine& engine, const Tensor<T>
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<LinearGradients<T>> Linear<T>::backward(
-    const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const {
+EngineResult<LinearGradients<T>> Linear<T>::backward(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const {
     // 先验证所有维度，避免为错误的 batch 分配 dX。
     for (const auto* tensor : {&weight_, &input, &dy}) {
         if (auto status = engine.check_matrix(*tensor); !status) {

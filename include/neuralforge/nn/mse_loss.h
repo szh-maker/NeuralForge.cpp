@@ -18,13 +18,11 @@ public:
     // 输入为同形的非空二维张量，N 为全部输出元素数。
     // L = sum((pred - target)^2) / N
     template<typename Engine>
-    [[nodiscard]] EngineResult<scalar_type> forward(
-        const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
+    [[nodiscard]] EngineResult<scalar_type> forward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
 
     // dY = 2 * (pred - target) / N
     template<typename Engine>
-    [[nodiscard]] EngineResult<Tensor<T>> backward(
-        const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
+    [[nodiscard]] EngineResult<Tensor<T>> backward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
 
 private:
     [[nodiscard]] static EngineResult<std::size_t> count(const Tensor<T>& pred) noexcept;
@@ -46,8 +44,7 @@ EngineResult<std::size_t> MSELoss<T>::count(const Tensor<T>& pred) noexcept {
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<accumulator_t<T>> MSELoss<T>::forward(
-    const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
+EngineResult<accumulator_t<T>> MSELoss<T>::forward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
     const auto n = count(pred);
     if (!n) {
         return std::unexpected(n.error());
@@ -59,8 +56,7 @@ EngineResult<accumulator_t<T>> MSELoss<T>::forward(
 
 template<TrainingValue T>
 template<typename Engine>
-EngineResult<Tensor<T>> MSELoss<T>::backward(
-    const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
+EngineResult<Tensor<T>> MSELoss<T>::backward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
     const auto n = count(pred);
     if (!n) {
         return std::unexpected(n.error());

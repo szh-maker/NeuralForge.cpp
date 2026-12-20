@@ -12,7 +12,7 @@
 
 ## 网络批次布局
 
-规划沿用参考项目的“每列一个样本”，以便保持矩阵公式一致：
+网络以列为样本，输入、输出和各层参数采用以下形状。
 
 | 数据 | 形状 |
 | --- | --- |
@@ -31,6 +31,54 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 后续序列模型若将样本与时间步展平到列，采用 `column = batch_index * sequence_length + time_index`。相关测试必须包含多个样本，避免 batch 为 1 时掩盖索引错误。
 
+## 数据集与批次遍历
+
+[`TensorDataset<T, Target = T>`](../../include/neuralforge/data/tensor_dataset.h) 把输入矩阵和标签矩阵的第 `i` 列配成一个样本。`create(engine, inputs, targets)` 检查两个矩阵是否属于当前引擎、列数是否相等。输入和标签的行数可以不同。`size()` 返回样本数，`empty()` 表示样本数为零。
+
+`TensorDataset<float>` 的输入与标签都用 `float`。`TensorDataset<float, int>` 允许用形状为 `[1, N]` 的整数张量保存类别索引。子集、划分、顺序分批和随机分批均保留标签类型。类别范围由[交叉熵](../components/cross-entropy-loss.md)根据模型输出宽度校验。
+
+`subset(engine, start, count)` 从当前数据集的第 `start` 列开始取 `count` 个样本，索引从零开始。例如在四个样本中取 `subset(cpu, 1, 3)` 会得到原来的第 1、2、3 列。`subset(cpu, 4, 0)` 返回空集，范围越界则返回带有 `slice_out_of_bounds` 的布局错误。
+
+`gather(engine, indices)` 对输入和标签使用同一组索引，调用 [`gather_columns`](../components/tensor.md#按索引复制列) 生成独立连续的副本。索引相对于当前数据集。例如在上面的三列子集中按 `{2, 0, 2}` 取样，得到原数据集的第 3、1、3 列和对应标签。空索引返回空数据集。
+
+`subset` 和顺序分批产生的视图与当前数据集共享存储，其他别名的写入对它们可见。`inputs()` 和 `targets()` 返回数据集内的只读引用。需要延长视图的生命周期时按值复制 Tensor，需要单个张量的独立副本时使用 `engine.clone()`。
+
+[`for_each_batch`](../../include/neuralforge/data/batch.h) 支持直接传入两个张量，也可以使用 `for_each_batch(cpu, dataset, batch_size, callback)`。回调按列顺序接收两个只读张量，返回 `EngineResult<void>`。批大小必须为正，最后一批保留剩余样本。空数据集不触发回调。回调失败时停止遍历并返回原错误，之前的参数更新仍然有效。
+
+### 随机分批
+
+[`make_shuffled_indices(N, rng)`](../../include/neuralforge/data/shuffle.h) 生成 `[0, N)` 的随机排列。样本数为 0 或 1 时不消耗随机数。调用方在训练循环外创建 `std::mt19937_64`，每轮复用同一个生成器。固定种子可以在相同的标准库实现下重放各轮顺序。
+
+`for_each_shuffled_batch(cpu, dataset, batch_size, rng, callback)` 每次调用生成一轮排列，按批切分索引并用 `gather` 同步复制输入和标签。每个样本恰好出现一次，原始数据顺序不变。遍历过程只需保存 N 个索引和当前批次的数据。尾批、空集和回调错误的处理与顺序分批相同。
+
+批大小为零或引擎与数据集不匹配时，函数在打乱前返回错误。打乱后若复制样本或执行回调失败，函数立即返回原错误，随机数生成器保留已推进的状态。
+
+### 训练集与测试集划分
+
+[`train_test_split(cpu, dataset, test_count, rng)`](../../include/neuralforge/data/split.h) 将当前数据集的 N 列随机排列一次。前 `N - test_count` 列用于训练，最后 `test_count` 列用于测试。每个原始列索引恰好出现一次，输入和标签始终配对。两个结果都由 `gather` 生成，各自拥有独立的连续存储，原始数据保持不变。
+
+`test_count` 按样本数指定，须满足 `0 < test_count < N`，否则返回 `invalid_argument`。划分成功后，调用方的随机数生成器前进一次完整排列所需的步数。校验或复制失败时返回原错误，随机数状态保持不变。
+
+训练前划分一次，另建随机数生成器用于每轮打乱训练样本。下面的片段假设当前函数返回 `EngineResult<void>`，并且已有 `train_batch` 和 `evaluate` 两个回调。
+
+```cpp
+std::mt19937_64 split_rng{42};
+std::mt19937_64 shuffle_rng{17};
+const auto split = train_test_split(cpu, dataset, test_count, split_rng);
+if (!split) {
+    return std::unexpected(split.error());
+}
+const auto& [train_set, test_set] = *split;
+for (std::size_t epoch = 0; epoch < epochs; ++epoch) {
+    if (auto status = for_each_shuffled_batch(cpu, train_set, batch_size, shuffle_rng, train_batch); !status) {
+        return status;
+    }
+}
+return evaluate(test_set);
+```
+
+运行 `./build/mse_regression --split` 可查看[完整示例](../../examples/mse_regression.cpp)。它用 4 个样本拟合 `y = 2x + 1`，每批 2 个样本，100 轮共更新 200 次。随机保留的 1 个测试样本只在更新结束后参与评估。
+
 ## 算子契约
 
 当前 `ops::add_column_bias` 显式支持 `(M, N) + (M, 1)`。不支持的形状返回错误，不做隐式截断或猜测；逐元素表达式及 `ops::add` 仍要求形状完全相同。
@@ -45,6 +93,6 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 存储类型和累加类型通过 `numeric_traits` 分开。当前矩阵乘法与求和中，`double` 保持 double，F16 在 float 中计算，完整点积或求和结束后才转换回 F16（最近舍入、中点取偶数）。逐元素 F16 表达式仍在每个节点结果处转换回 F16。Matrix 可存整数，不代表所有神经网络算法都支持整数运算。
 
-损失函数必须声明求和或平均，以及平均的分母。若损失梯度已除以 batch 大小，Layer 和 Optimizer 不得重复除；MSE 按全部元素平均还是按样本平均也要写入接口契约。
+损失函数必须声明归约方式和平均的分母。`MSELoss` 按全部输出元素平均，`CrossEntropyLoss` 按当前批次的样本数平均。Layer 和 Optimizer 直接使用损失梯度，无需再次平均。
 
 参数梯度默认累加，由训练循环显式清零。数值稳定性属于算法设计：softmax 处理大输入、交叉熵避免直接对极小概率取对数，这些规则不放进 Matrix 容器。

@@ -4,7 +4,7 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、Linear、ReLU、MSELoss、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。训练入口负责用 Parameter 累加梯度，再用 SGD 更新参数。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。训练入口负责用 Parameter 累加梯度，再用 SGD 更新参数。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
@@ -22,7 +22,8 @@
 前向计算的目标路径为：用户入口调用 Model，Model 调用 Layer，Layer 使用引擎原语，引擎实现调用具体计算内核。
 
 - Matrix 管理 CPU 数据。L1 算法通过其公开访问接口计算；优化内核隐藏在后端内部。
-- Tensor 是计算数据接口，负责暴露形状、类型、设备等信息；存储访问和设备迁移通过引擎控制。当前已有 CPU 存储接口原型。
+- Tensor 提供形状、类型和设备信息。公共 CPU 引擎负责存储访问和跨上下文复制。
+- `CpuEngine` 校验上下文与布局，处理视图重叠并分配输出。[内部计算函数](../../include/neuralforge/engine/detail) 通过只读访问器或 `std::span` 完成分类统计、归一化指数、交叉熵和原地累加，不依赖存储句柄。
 - Layer、Loss、Optimizer 不读取 Tensor 的 CPU 数组，不自行启动线程或调用 GPU API。
 - 引擎接口不包含具体后端头文件。入口负责选择并构造后端，算法组件依赖接口契约。
 - 同一个层的数学公式应复用于不同后端。ReLU、交叉熵、Adam 等语义属于算法组件。
@@ -31,9 +32,9 @@
 
 元素类型、数值 traits 和通用算法优先使用模板、concepts 与 `if constexpr`。形状保持运行期确定，不为每一种 batch 大小产生新的类型。
 
-引擎优先探索模板参数与 concept 约束，需要运行期设备选择时，再在统一入口考虑类型擦除或虚接口。`Sequential<T>` 接受 `LinearSpec`、已有的 `Linear<T>` 和 `ReLU<T>`。创建时统一检查层间特征数和已有参数的引擎上下文。
+引擎优先探索模板参数与 concept 约束，需要运行期设备选择时，再在统一入口考虑类型擦除或虚接口。`Sequential<T>` 接受 `LinearSpec`、已有的 `Linear<T>`、`ReLU<T>` 和 `Softmax<T>`。创建时统一检查层间特征数和已有参数的引擎上下文。
 
-[Storage 与引擎草案](../components/storage.md) 规定 Tensor 复制布局并共享 allocation，由引擎的 clone 显式深拷贝；共享别名可观察写入，没有写时复制。设备资源持有释放所需的后端上下文。该契约已在 [CPU 原型](../components/tensor.md) 验证，正式引擎和 GPU 实现仍待接入；Matrix 保持现有深拷贝语义。
+[Storage 与引擎草案](../components/storage.md) 规定 Tensor 复制布局并共享 allocation。共享同一存储的视图可观察写入，需要独立副本时调用引擎的 `clone`。设备资源持有释放所需的后端上下文。[公共 CPU 引擎](../components/tensor.md) 已实现这一契约，GPU 后端待接入。Matrix 保持深拷贝语义。
 
 ## 目录映射
 
@@ -46,8 +47,10 @@
 | `backend/cpu/`、对应 GPU 后端目录 | L1 设备资源实现和计算内核 |
 | `engine/` | L2 Storage、Tensor、引擎契约与适配实现 |
 | `nn/`、`optim/` | L2 参数、网络层、损失和优化器 |
-| `model/` | L3 模型组织，已实现 Sequential，序列化待实现 |
-| `domain/`、`data/` | L4 模型工厂与数据准备 |
+| `metrics/` | L2 [分类评估](../components/classification-metrics.md)，由引擎提取类别和计数，Accuracy 累计各批样本数与正确数 |
+| `model/` | L3 模型组织，Sequential 支持按规格初始化和从运行时层序列构建 |
+| `io/` | [模型交换与权重文件](../components/serialization.md)，使用公开的模型和引擎接口。计算核心不依赖文件格式 |
+| `domain/`、`data/` | L4 模型工厂与数据准备，`data/` 已实现 [TensorDataset 与批次遍历](data-layout.md#数据集与批次遍历) 和 [MNIST 加载](../components/mnist.md) |
 | 根目录的 `examples/`、后续 `apps/` | L5 使用示例及训练推理入口 |
 
 统一入口规划为 `neuralforge/neuralforge.h`。叶子头文件不得反向包含统一入口。

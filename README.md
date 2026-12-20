@@ -1,12 +1,14 @@
 # NeuralForge.cpp
 
-NeuralForge.cpp 是一个用 C++26 编写的纯头文件神经网络框架。你可以从一个四样本的 XOR 例子开始，跟踪每一层的前向计算、手写反向传播和 SGD 权重更新。
+NeuralForge.cpp 是一个用 C++26 编写的神经网络框架。计算核心仅使用头文件，ONNX 读写可按需启用。你可以从一个四样本的 XOR 例子开始，跟踪每一层的前向计算、手写反向传播和 SGD 权重更新。
 
-当前可用的计算后端是 CPU。模型通过 `Sequential` 组合 `Linear` 和 `ReLU`，由 `CpuEngine` 执行张量运算。GPU 后端还在设计中。
+当前可用的计算后端是 CPU。模型通过 `Sequential` 组合 `Linear`、`ReLU` 和 [`Softmax`](docs/components/softmax.md)，由 `CpuEngine` 执行张量运算。GPU 后端还在设计中。
 
 ## 快速开始
 
-需要 CMake 3.30 或更高版本、支持 C++26 模式的编译器，以及提供 `std::expected` 的标准库。XOR 示例自带训练数据，无需下载数据集。
+需要 CMake 3.30 或更高版本、支持 C++26 模式的编译器，以及提供 `std::expected` 的标准库。XOR 示例自带训练数据。
+
+下面的构建默认启用 Safetensors。CMake 会先查找本机的 nlohmann/json，缺失时下载固定版本。离线训练可加上 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF`，关闭 Safetensors 读写和旧版 NFW 加载。要离线保留这两项功能，可传入 `-DNEURALFORGE_JSON_INCLUDE_DIR=/path/to/include`，该目录下应有 `nlohmann/json.hpp`。
 
 在项目根目录执行以下命令。示例使用 Ninja 或 Makefiles 等单配置生成器。
 
@@ -25,7 +27,44 @@ step 200  MSE 1.62311815815e-12
 correct 4/4
 ```
 
-可以运行 `./build/xor_training 42` 比较不同初始化的效果。更换种子后，相同步数下的分类结果可能不同。
+运行 `./build/xor_training 42` 可更换权重初始化种子。第二个参数控制批大小，例如 `./build/xor_training 5489 2` 会把四个样本分成两批，200 轮共更新 400 次。日志中的 `step` 是已完成的参数更新次数，MSE 在全部四个样本上计算。
+
+默认按原始顺序训练。运行 `./build/xor_training 5489 2 --shuffle 42` 可在每轮开始时打乱样本顺序。`42` 是独立的打乱种子，修改它不会改变初始权重。
+
+运行 `./build/mse_regression --split` 可以查看[训练集与测试集划分](docs/architecture/data-layout.md#训练集与测试集划分)。示例从 5 个线性回归样本中保留 1 个用于测试，每轮只打乱其余 4 个训练样本，训练完成后分别报告两组的 MSE。
+
+运行 `./build/multiclass_training` 可以训练一个[三分类模型](examples/multiclass_training.cpp)。示例用整数标签和 [CrossEntropyLoss](docs/components/cross-entropy-loss.md) 训练，分别报告训练集与测试集的准确率，并打印测试集的[混淆矩阵](docs/components/classification-metrics.md)。
+
+## MNIST 手写数字识别
+
+按[文件清单](datasets/mnist/README.md)准备解压后的 IDX 数据。从项目根目录运行以下命令，训练一个 `784 → 128 → 64 → 10` 的全连接网络，再单独加载权重评估测试集。
+
+```sh
+./build/mnist_training --save build/mnist.safetensors
+./build/mnist_training --load build/mnist.safetensors
+```
+
+默认使用 64 个样本一批，训练 10 轮。完整训练建议使用 Release 构建。只训练和评估时可以省略 `--save`，无需启用模型读写。参见 [MNIST 数据加载和训练](docs/components/mnist.md)。
+
+## 保存权重或导出模型
+
+保存为 Safetensors 时，文件包含权重和偏置。加载时示例先创建相同的 XOR 网络，再恢复参数。旧版 `.nfw` 文件仍可通过 `--load` 读取。
+
+```sh
+./build/xor_training 5489 2 --shuffle 42 --save build/xor.safetensors
+./build/xor_training --load build/xor.safetensors
+```
+
+使用 ONNX 可以在新进程中直接恢复网络结构和参数。安装 Protobuf C++ 库和匹配的 `protoc` 后启用该功能。
+
+```sh
+cmake -S . -B build -DNEURALFORGE_ENABLE_ONNX=ON
+cmake --build build --target xor_training
+./build/xor_training 5489 2 --shuffle 42 --save build/xor.onnx
+./build/xor_training --load build/xor.onnx
+```
+
+两种格式都支持 `f16`、`float` 和 `double`。ONNX 可导入由 `Gemm`、`Relu` 和 `Softmax` 组成的单输入、单输出顺序网络。详见[模型交换与权重文件](docs/components/serialization.md)。
 
 ## 如何组装模型
 
@@ -55,6 +94,11 @@ make_xor(const neuralforge::CpuEngine& cpu) {
 | 想了解的内容 | 入口 |
 | --- | --- |
 | 训练循环与第一次权重更新的手算过程 | [Sequential 与 XOR](docs/components/sequential.md) |
+| 将多分类得分转换为每个样本的类别概率 | [Softmax 前向与反向](docs/components/softmax.md) |
+| 用类别编号、独热标签或软标签训练分类器 | [交叉熵与三分类训练](docs/components/cross-entropy-loss.md) |
+| 读取预测类别、按样本累计准确率、查看误分类 | [分类评估](docs/components/classification-metrics.md) |
+| 按列划分数据集和遍历小批次 | [TensorDataset 与批次遍历](docs/architecture/data-layout.md#数据集与批次遍历) |
+| 放置本地训练与测试数据 | [数据集目录](datasets/README.md) |
 | 张量形状、广播和梯度 | [数据布局](docs/architecture/data-layout.md) |
 | He、Xavier 初始化与随机数复现 | [参数初始化](docs/components/initializer.md) |
 | 计算引擎、网络层与模型的职责 | [架构分层](docs/architecture/overview.md) |

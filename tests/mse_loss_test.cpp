@@ -132,6 +132,18 @@ void test_finite_mean(const CpuEngine& cpu, T x) {
     check_mean({2 * x, x / 4, 0, 0}, square + square / 64, "combine large and ordinary squares");
 }
 
+template<TrainingValue T>
+void test_finite_gradient(const CpuEngine& cpu) {
+    constexpr T max = std::numeric_limits<T>::max();
+    const auto s = matrix(1, 4);
+    const auto p = take(cpu.from_host<T>(s, std::array<T, 4>{max, -max, 1, 2}));
+    const auto y = take(cpu.from_host<T>(s, std::array<T, 4>{-max, max, 2, 1}));
+    const auto gradient = take(MSELoss<T>{}.backward(cpu, p, y));
+    std::array<T, 4> actual{};
+    check(cpu.read(gradient, actual) && actual == std::array<T, 4>{max, -max, -0.5, 0.5},
+          "finite gradient when the unscaled difference overflows");
+}
+
 void test_errors(const CpuEngine& cpu) {
     const MSELoss<float> loss;
     auto p = take(cpu.zeros<float>(matrix(2, 2)));
@@ -173,5 +185,7 @@ int main() {
     test_accumulation<f16>(cpu);
     test_finite_mean(cpu, 1e19f);
     test_finite_mean(cpu, 1e154);
+    test_finite_gradient<float>(cpu);
+    test_finite_gradient<double>(cpu);
     test_errors(cpu);
 }

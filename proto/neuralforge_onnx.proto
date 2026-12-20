@@ -1,0 +1,89 @@
+// ONNX IR: https://github.com/onnx/onnx/blob/v1.17.0/onnx/onnx.proto
+// Protobuf projection of the standard fields used by a Gemm/Relu/Softmax chain.
+// The local package keeps generated C++ symbols separate from an installed ONNX SDK.
+// Unsupported length-delimited subgraphs are opaque: the reader rejects their presence.
+syntax = "proto2";
+package neuralforge_onnx;
+
+message ModelProto {
+  optional int64 ir_version = 1;
+  optional string producer_name = 2;
+  optional GraphProto graph = 7;
+  repeated OperatorSetIdProto opset_import = 8;
+  repeated bytes training_info = 20;
+  repeated bytes functions = 25;
+}
+
+message OperatorSetIdProto {
+  optional string domain = 1;
+  optional int64 version = 2;
+}
+
+message GraphProto {
+  repeated NodeProto node = 1;
+  optional string name = 2;
+  repeated TensorProto initializer = 5;
+  repeated ValueInfoProto input = 11;
+  repeated ValueInfoProto output = 12;
+  repeated bytes sparse_initializer = 15;
+}
+
+message ValueInfoProto {
+  optional string name = 1;
+  optional TypeProto type = 2;
+}
+
+message TypeProto {
+  message Tensor {
+    optional int32 elem_type = 1;
+    optional TensorShapeProto shape = 2;
+  }
+  optional Tensor tensor_type = 1;
+}
+
+message TensorShapeProto {
+  message Dimension {
+    oneof value {
+      int64 dim_value = 1;
+      string dim_param = 2;
+    }
+  }
+  repeated Dimension dim = 1;
+}
+
+message NodeProto {
+  repeated string input = 1;
+  repeated string output = 2;
+  optional string name = 3;
+  optional string op_type = 4;
+  repeated AttributeProto attribute = 5;
+  optional string domain = 7;
+  optional string overload = 8;
+}
+
+message AttributeProto {
+  enum AttributeType { UNDEFINED = 0; FLOAT = 1; INT = 2; }
+  optional string name = 1;
+  optional float f = 2;
+  optional int64 i = 3;
+  optional AttributeType type = 20;
+  optional string ref_attr_name = 21;
+}
+
+message TensorProto {
+  enum DataType { UNDEFINED = 0; FLOAT = 1; INT32 = 6; FLOAT16 = 10; DOUBLE = 11; }
+  enum DataLocation { DEFAULT = 0; EXTERNAL = 1; }
+  repeated int64 dims = 1;
+  optional int32 data_type = 2;
+  optional bytes segment = 3;
+  repeated float float_data = 4 [packed = true];
+  repeated int32 int32_data = 5 [packed = true];
+  repeated bytes string_data = 6;
+  repeated int64 int64_data = 7 [packed = true];
+  optional string name = 8;
+  optional bytes raw_data = 9;
+  repeated double double_data = 10 [packed = true];
+  repeated uint64 uint64_data = 11 [packed = true];
+  repeated bytes external_data = 13;
+  optional DataLocation data_location = 14;
+}

@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <expected>
 #include <random>
+#include <span>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <neuralforge/core/f16.h>
@@ -17,12 +19,21 @@
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/cpu_engine.h>
 #include <neuralforge/engine/tensor.h>
+#include <neuralforge/nn/initializer.h>
 #include <neuralforge/nn/linear.h>
 #include <neuralforge/nn/relu.h>
+#include <neuralforge/nn/softmax.h>
 
 namespace {
 using namespace neuralforge;
 
+template<typename Model>
+concept HasRvalueLayers = requires(Model&& model) { std::move(model).layers(); };
+
+static_assert(std::is_same_v<Sequential<float>::Layer, std::variant<Linear<float>, ReLU<float>, Softmax<float>>>);
+static_assert(std::is_same_v<decltype(std::declval<Sequential<float>&>().layers()), std::span<const Sequential<float>::Layer>>);
+static_assert(noexcept(std::declval<const Sequential<float>&>().layers()));
+static_assert(!HasRvalueLayers<Sequential<float>> && !HasRvalueLayers<const Sequential<float>>);
 static_assert(std::is_same_v<Sequential<float>::Gradients, SequentialGradients<float>>);
 static_assert(std::is_same_v<Sequential<float>::TrainingPass, SequentialTrainingPass<float>>);
 static_assert(std::is_nothrow_move_constructible_v<SequentialTrainingPass<float>>);
@@ -168,6 +179,98 @@ void test_parameter_order(const CpuEngine& cpu) {
     }
 }
 
+void test_softmax_training(const CpuEngine& cpu) {
+    using Model = Sequential<double>;
+    const auto w1 = take(cpu.from_host<double>(shape(2, 1), std::array{1., -1.}));
+    const auto w2 = take(cpu.from_host<double>(shape(1, 2), std::array{1., -1.}));
+    const auto first = take(Linear<double>::create(cpu, w1, take(cpu.zeros<double>(shape(2, 1)))));
+    const auto last = take(Linear<double>::create(cpu, w2, take(cpu.zeros<double>(shape(1, 1)))));
+    const auto model = take(Model::create(cpu, first, Softmax<double>{}, last));
+    const auto rebuilt = take(Model::from_layers(cpu, model.layers()));
+    check(std::holds_alternative<Softmax<double>>(rebuilt.layers()[1]), "preserve runtime Softmax");
+
+    // 两列 logits 分别为 (0, 0) 和 (a, -a)，Softmax 给出 (1/2, 1/2) 和 (3/4, 1/4)。
+    const double a = std::log(3.) / 2;
+    const auto batch = shape(1, 2);
+    const auto x = take(cpu.from_host<double>(batch, std::array{0., a}));
+    const auto dy = take(cpu.from_host<double>(batch, std::array{2., -4.}));
+    const auto pass = take(rebuilt.forward_train(cpu, x));
+    const auto g = take(rebuilt.backward(cpu, pass, dy));
+    check(take(rebuilt.make_parameters(cpu)).size() == 4 && g.dparams.size() == 4, "Softmax has no parameters");
+    const auto near = [&]<std::size_t N>(const Tensor<double>& tensor, const Shape& dims, const std::array<double, N>& expected, const char* name) {
+        std::array<double, N> values{};
+        check(tensor.layout().shape() == dims && cpu.read(tensor, values), name);
+        for (std::size_t i = 0; i < N; ++i) {
+            check(std::abs(values[i] - expected[i]) < 1e-12, name);
+        }
+    };
+    near(pass.output, batch, std::array{0., 0.5}, "Linear Softmax Linear output");
+    near(g.dx, batch, std::array{2., -3.}, "Softmax chain dx");
+    near(g.dparams[0], shape(2, 1), std::array{-1.5 * a, 1.5 * a}, "Softmax chain dw1");
+    near(g.dparams[1], shape(2, 1), std::array{-0.5, 0.5}, "Softmax chain db1");
+    near(g.dparams[2], shape(1, 2), std::array{-2., 0.}, "Softmax chain dw2");
+    near(g.dparams[3], shape(1, 1), std::array{-2.}, "Softmax chain db2");
+}
+
+void test_softmax_assembly(const CpuEngine& cpu) {
+    std::mt19937_64 rng(42);
+    auto reference_rng = rng;
+    const auto model = take(Sequential<float>::create(cpu, rng, LinearSpec{2, 3}, Softmax<float>{}));
+    const auto reference = take(Linear<float>::create(cpu, 2, 3, XavierUniform{}, Zeros{}, reference_rng));
+    std::array<float, 6> expected{};
+    check(cpu.read(reference.weight(), expected) && rng == reference_rng, "Softmax initializer random stream");
+    expect(cpu, std::get<Linear<float>>(model.layers()[0]).weight(), shape(3, 2), expected, "Xavier before Softmax");
+    const auto invalid = Sequential<float>::create(cpu, LinearSpec{1, 3}, Softmax<float>{}, ReLU<float>{}, LinearSpec{2, 1});
+    check(!invalid && invalid.error().code == EngineErrorCode::shape_mismatch, "validate widths through both activations");
+}
+
+void test_runtime_layers(const CpuEngine& cpu) {
+    using Model = Sequential<float>;
+    const auto s = shape(1, 1);
+    const auto scalar = [&](float v) { return take(cpu.from_host<float>(s, std::array{v})); };
+    auto w = scalar(2);
+    std::vector<Model::Layer> layers;
+    layers.emplace_back(take(Linear<float>::create(cpu, w, scalar(-1))));
+    layers.emplace_back(ReLU<float>{});
+    layers.emplace_back(take(Linear<float>::create(cpu, scalar(3), scalar(4))));
+    const auto before = default_initializer_rng();
+    auto model = take(Model::from_layers(cpu, layers));
+    check(before == default_initializer_rng(), "runtime assembly does not advance the initializer");
+    layers.clear();
+    const auto view = model.layers();
+    check(view.size() == 3 && std::holds_alternative<Linear<float>>(view[0])
+          && std::holds_alternative<ReLU<float>>(view[1]) && std::holds_alternative<Linear<float>>(view[2]),
+          "runtime model owns its layers in order");
+    expect(cpu, std::get<Linear<float>>(view[2]).bias(), s, std::array{4.f}, "read layer parameters");
+    const auto x = scalar(3);
+    expect(cpu, take(model.forward(cpu, x)), s, std::array{19.f}, "runtime model uses existing weights");
+    const auto rebuilt = take(Model::from_layers(cpu, view));
+    check(take(rebuilt.make_parameters(cpu)).size() == 4, "runtime model registers each parameter");
+    check(cpu.zero_inplace(w).has_value(), "change original weight");
+    expect(cpu, take(rebuilt.forward(cpu, x)), s, std::array{4.f}, "rebuilt model shares parameter storage");
+    const auto moved = std::move(model);
+    check(model.layers().empty() && moved.layers().data() == view.data(), "moving transfers the layer view");
+    expect(cpu, take(moved.forward(cpu, x)), s, std::array{4.f}, "moved model shares parameter storage");
+}
+
+void test_runtime_layer_errors(const CpuEngine& cpu) {
+    using Model = Sequential<float>;
+    const auto empty = Model::from_layers(cpu, {});
+    check(!empty && empty.error().code == EngineErrorCode::invalid_argument, "reject empty runtime sequence");
+    const auto other = take(CpuEngine::create());
+    const auto valid = take(Model::create(cpu, LinearSpec{2, 3}, ReLU<float>{}, LinearSpec{3, 1}));
+    const auto foreign = Model::from_layers(other, valid.layers());
+    check(!foreign && foreign.error().code == EngineErrorCode::device_mismatch, "reject foreign runtime layers");
+    const std::array disconnected{valid.layers()[2], valid.layers()[1], valid.layers()[0]};
+    const auto mismatch = Model::from_layers(cpu, disconnected);
+    check(!mismatch && mismatch.error().code == EngineErrorCode::shape_mismatch, "validate runtime widths through ReLU");
+    std::array<Model::Layer, 1> single{valid.layers()[0]};
+    const auto owner = std::move(single.front());
+    const auto invalid = Model::from_layers(cpu, single);
+    check(!invalid && invalid.error().code == EngineErrorCode::invalid_tensor, "reject moved-from runtime layer");
+    check(Model::from_layers(cpu, std::span{&owner, 1}).has_value(), "accept single runtime layer");
+}
+
 void test_pass_ownership(const CpuEngine& cpu) {
     std::mt19937_64 rng(42);
     const auto create = [&] {
@@ -182,10 +285,18 @@ void test_pass_ownership(const CpuEngine& cpu) {
     check(!foreign && foreign.error().code == EngineErrorCode::invalid_argument, "reject another model's pass");
     const auto shared = model;
     check(shared.backward(cpu, pass, dy).has_value(), "a model copy shares the original network");
-    const auto moved = std::move(pass);
+    auto& alias = pass;
+    pass = std::move(alias);
+    check(pass.output.valid() && model.backward(cpu, pass, dy), "self-move preserves the output and all cached inputs");
+    auto moved = std::move(pass);
     const auto stale = model.backward(cpu, pass, dy);
     check(!stale && stale.error().code == EngineErrorCode::invalid_argument, "reject moved-from pass");
     check(model.backward(cpu, moved, dy).has_value(), "move transfers a valid pass");
+    auto assigned = take(other.forward_train(cpu, x));
+    assigned = std::move(moved);
+    check(model.backward(cpu, assigned, dy) && !other.backward(cpu, assigned, dy), "move assignment transfers pass ownership");
+    const auto consumed = model.backward(cpu, moved, dy);
+    check(!consumed && consumed.error().code == EngineErrorCode::invalid_argument, "reject move-assigned source");
 }
 
 void test_activation_only(const CpuEngine& cpu) {
@@ -195,7 +306,11 @@ void test_activation_only(const CpuEngine& cpu) {
     const auto dy = take(cpu.from_host<float>(s, std::array{1.f, 2.f, -3.f}));
     const auto pass = take(model.forward_train(cpu, x));
     const auto g = take(model.backward(cpu, pass, dy));
-    check(take(model.make_parameters(cpu)).empty() && g.dparams.empty(), "activation has no parameters");
+    auto engine = cpu;
+    const auto retained = std::move(engine);
+    check(take(model.make_parameters(retained)).empty() && g.dparams.empty(), "activation has no parameters");
+    const auto invalid = model.make_parameters(engine);
+    check(!invalid && invalid.error().code == EngineErrorCode::invalid_engine, "validate engine even without parameters");
     expect(cpu, pass.output, s, std::array{0.f, 0.f, 2.f}, "activation-only output");
     expect(cpu, g.dx, s, std::array{0.f, 0.f, -3.f}, "activation-only gradient");
 }
@@ -245,6 +360,10 @@ int main() {
     test_training<f16>(cpu);
     test_gradient(cpu);
     test_parameter_order(cpu);
+    test_softmax_training(cpu);
+    test_softmax_assembly(cpu);
+    test_runtime_layers(cpu);
+    test_runtime_layer_errors(cpu);
     test_pass_ownership(cpu);
     test_activation_only(cpu);
     test_inputs(cpu);

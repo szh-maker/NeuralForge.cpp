@@ -35,8 +35,7 @@ Shape make_shape(std::initializer_list<std::size_t> dimensions) {
     return std::move(*result);
 }
 
-void check_shape(const Shape& shape, std::initializer_list<std::size_t> dimensions,
-                 std::size_t count) {
+void check_shape(const Shape& shape, std::initializer_list<std::size_t> dimensions, std::size_t count) {
     check(shape.rank() == dimensions.size(), "rank matches dimension count");
     check(std::equal(shape.dimensions().begin(), shape.dimensions().end(),
                      dimensions.begin(), dimensions.end()), "dimension values are preserved");
