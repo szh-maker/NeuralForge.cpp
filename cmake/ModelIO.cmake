@@ -73,6 +73,10 @@ add_custom_command(
     DEPENDS "${onnx_proto}" protobuf::protoc VERBATIM)
 add_library(neuralforge_onnx STATIC "${onnx_generated}/neuralforge_onnx.pb.cc")
 add_library(neuralforge::onnx ALIAS neuralforge_onnx)
+# Abseil debug checks expand Clang nullability annotations into the generated .pb.cc.
+# Keep the exception private to protoc output, including under -Wpedantic -Werror.
+target_compile_options(neuralforge_onnx PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-Wno-nullability-extension>")
 target_include_directories(neuralforge_onnx SYSTEM PUBLIC "${onnx_generated}")
 target_compile_definitions(neuralforge_onnx INTERFACE NEURALFORGE_WITH_ONNX=1)
 target_link_libraries(neuralforge_onnx PUBLIC neuralforge::neuralforge protobuf::libprotobuf)

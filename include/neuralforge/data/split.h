@@ -16,6 +16,7 @@ namespace neuralforge {
 // 按列无放回划分，依次返回训练集和测试集。两者均为独立的连续副本。
 // 要求 0 < test_count < 样本数。失败时保留源数据和调用方的随机数状态。
 template<typename Engine, TrainingValue T, TrainingTarget<T> Target = T>
+requires detail::ShuffleEngine<Engine, T, Target>
 [[nodiscard]] auto train_test_split(const Engine& engine, const TensorDataset<T, Target>& dataset, std::size_t test_count, std::mt19937_64& rng)
     -> EngineResult<std::pair<TensorDataset<T, Target>, TensorDataset<T, Target>>> {
     if (auto status = engine.check_matrix(dataset.inputs()); !status) {

@@ -1,8 +1,8 @@
 # NeuralForge.cpp
 
-NeuralForge.cpp 是一个用 C++26 编写的神经网络框架。计算核心仅使用头文件，ONNX 读写可按需启用。你可以从一个四样本的 XOR 例子开始，跟踪每一层的前向计算、手写反向传播和 SGD 权重更新。
+NeuralForge.cpp 是一个用 C++26 编写的神经网络框架。计算核心和通用 GPU 接口仅使用头文件。Metal 和 ONNX 适配器按需单独编译。你可以从一个四样本的 XOR 例子开始，跟踪每一层的前向计算、手写反向传播和 SGD 权重更新。
 
-当前可用的计算后端是 CPU。模型通过 `Sequential` 组合 `Linear`、`ReLU` 和 [`Softmax`](docs/components/softmax.md)，由 `CpuEngine` 执行张量运算。GPU 后端还在设计中。
+现有训练和推理示例使用 CPU。模型通过 `Sequential` 组合 `Linear`、`ReLU` 和 [`Softmax`](docs/components/softmax.md)。macOS 可选启用 [GpuEngine](docs/components/storage.md#gpu-张量传输)，支持张量视图、同步传输和 [Metal 单精度运算](docs/components/storage.md#metal-矩阵运算)。[XOR 训练测试](tests/metal_activation_test.cpp) 演示如何用 `Sequential<float>`、`MSELoss` 和 SGD 在 Metal 上完成一次参数更新。CUDA 后端尚未实现。
 
 ## 快速开始
 
@@ -65,6 +65,12 @@ cmake --build build --target xor_training
 ```
 
 两种格式都支持 `f16`、`float` 和 `double`。ONNX 可导入由 `Gemm`、`Relu` 和 `Softmax` 组成的单输入、单输出顺序网络。详见[模型交换与权重文件](docs/components/serialization.md)。
+
+## 在 CMake 项目中使用
+
+通过 `add_subdirectory` 引入本项目后，CPU 程序链接 `neuralforge::neuralforge` 即可。使用 `GpuEngine` 的目标链接 `neuralforge::gpu`，它已包含计算核心。
+
+默认关闭 Metal，两个目标都只提供头文件。在 macOS 上配置 `-DNEURALFORGE_ENABLE_METAL=ON` 后，`neuralforge::gpu` 会自动链接 Metal 适配器和系统框架。[构建与测试说明](docs/development/testing-and-performance.md#metal-资源测试) 包含真机测试命令。
 
 ## 如何组装模型
 

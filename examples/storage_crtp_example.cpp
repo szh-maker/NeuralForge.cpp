@@ -6,6 +6,9 @@
 #include <type_traits>
 #include <utility>
 
+#include <neuralforge/backend/cpu/cpu_allocation.h>
+#include <neuralforge/backend/cpu/cpu_context.h>
+
 namespace {
 
 void check(bool condition, const char* message) {
@@ -51,8 +54,7 @@ int main() {
     auto moved = std::move(*wrapped);
     check(!wrapped->valid() && wrapped->size_bytes() == 0, "move clears the source");
     check(copied.valid() && moved.valid(), "copy and move retain the resource");
-    check(moved.device() == neuralforge::DeviceInfo{neuralforge::DeviceKind::cpu, 0},
-          "device metadata is preserved");
+    check(moved.device() == context->device(), "device metadata is preserved");
     check(moved.size() == 6 && moved.size_bytes() == 6 * sizeof(float), "capacity is preserved");
     check(moved.belongs_to(*context) && !moved.belongs_to(*other_context),
           "typed context checks compare identity");

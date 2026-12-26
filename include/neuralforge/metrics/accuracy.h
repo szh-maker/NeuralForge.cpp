@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <limits>
@@ -10,6 +11,15 @@
 
 namespace neuralforge {
 
+namespace detail {
+
+template<typename E, typename T, typename Target>
+concept CountsCorrect = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
+    { engine.count_correct(x, y) } -> std::same_as<EngineResult<std::size_t>>;
+};
+
+} // namespace detail
+
 // 单标签分类准确率。scores 为 [classes, batch] 的原始得分或概率。
 // target 可以是 [1, batch] 的整数类别，或与 scores 同形的概率分布。
 template<TrainingValue T>
@@ -17,10 +27,12 @@ class Accuracy {
 public:
     // 独立计算一批样本的正确率，不读取或修改累计状态。
     template<typename Engine, TrainingTarget<T> Target>
+    requires detail::CountsCorrect<Engine, T, Target>
     [[nodiscard]] EngineResult<double> forward(const Engine& engine, const Tensor<T>& scores, const Tensor<Target>& target) const;
 
     // 按样本累计。重置前各批类别数须相同，失败时保留原有计数。
     template<typename Engine, TrainingTarget<T> Target>
+    requires detail::CountsCorrect<Engine, T, Target>
     [[nodiscard]] EngineResult<void> update(const Engine& engine, const Tensor<T>& scores, const Tensor<Target>& target);
 
     // 返回累计正确数除以样本总数。尚无样本时返回 empty_reduction。
@@ -37,6 +49,7 @@ private:
 
 template<TrainingValue T>
 template<typename Engine, TrainingTarget<T> Target>
+requires detail::CountsCorrect<Engine, T, Target>
 EngineResult<double> Accuracy<T>::forward(const Engine& engine, const Tensor<T>& scores, const Tensor<Target>& target) const {
     Accuracy batch;
     if (auto status = batch.update(engine, scores, target); !status) {
@@ -47,6 +60,7 @@ EngineResult<double> Accuracy<T>::forward(const Engine& engine, const Tensor<T>&
 
 template<TrainingValue T>
 template<typename Engine, TrainingTarget<T> Target>
+requires detail::CountsCorrect<Engine, T, Target>
 EngineResult<void> Accuracy<T>::update(const Engine& engine, const Tensor<T>& scores, const Tensor<Target>& target) {
     const auto count = engine.count_correct(scores, target);
     if (!count) {

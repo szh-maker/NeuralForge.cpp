@@ -166,6 +166,15 @@ void test_extreme_gradients(const CpuEngine& cpu) {
           "retain the dominant class gradient when its probability rounds to one");
     check(std::abs(g[1] / limit - 0.375) < 1e-14 && std::abs(g[3] / limit + 0.375) < 1e-14,
           "avoid overflow when finite upstream gradients have opposite signs");
+
+    // exp(-750) 已下溢，但和上游梯度相乘后的两项仍可用 double 表示。
+    const auto pair = matrix(2, 1);
+    const auto logits = take(cpu.from_host<double>(pair, std::array{0., -750.}));
+    const auto grad = take(cpu.from_host<double>(pair, std::array{0., limit}));
+    const auto dx = read<2>(cpu, take(softmax.backward(cpu, logits, grad)));
+    constexpr double expected = 3.418646003509913e-18;
+    check(std::abs(dx[0] / expected + 1) < 1e-14 && std::abs(dx[1] / expected - 1) < 1e-14,
+          "recover double gradients when a probability underflows before multiplication");
 }
 
 void test_nonfinite(const CpuEngine& cpu) {

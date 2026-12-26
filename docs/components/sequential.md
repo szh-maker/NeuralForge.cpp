@@ -24,7 +24,7 @@ EngineResult<Sequential<double>> make_xor(const CpuEngine& cpu) {
 也可以省略 `rng`，调用 `Sequential<double>::create(cpu, LinearSpec{2, 4}, ReLU<double>{}, LinearSpec{4, 1})` 使用线程默认随机流。
 
 - `LinearSpec{in, out}` 的两个宽度都必须为正。下一层是 ReLU 时权重用 `HeNormal{}`，其余情况用 `XavierUniform{}`。偏置均为零。分布与随机流见[参数初始化](initializer.md)。
-- 可将任何 `LinearSpec` 换成已创建的 `Linear<T>`。例如先用 `Linear<T>::create(cpu, w, b)` 绑定已有张量，检查结果后将该层传给模型。模型共享这组参数的存储，保留原值。
+- 可将任何 `LinearSpec` 换成已创建的 `Linear<T>`。例如先用 `Linear<T>::create(cpu, w, b)` 绑定已有张量，检查结果后将该层传给模型。权重的两个维度都须为正，输入的批大小可以为零。模型共享这组参数的存储，保留原值。
 - 模型至少需要一层。创建时先检查已有层的上下文和层间连接，再初始化新层。可以连续放置多个 Linear。相邻两个 Linear 的输出和输入宽度须匹配，即使中间有 ReLU 或 Softmax 也一样。只含激活层的模型也合法，参数列表为空。
 
 ## 运行时构建
@@ -44,6 +44,8 @@ EngineResult<Sequential<double>> make_xor(const CpuEngine& cpu) {
 | `model.forward(cpu, x)` | 推理输出张量 |
 | `model.forward_train(cpu, x)` | `pass.output` 为预测，`pass` 同时保存本批次反向所需的层输入 |
 | `model.backward(cpu, pass, dy)` | `g.dx` 为输入梯度，`g.dparams` 为本次参数梯度，`dy` 与预测同形 |
+
+`Linear::make_parameters` 和 `Sequential::make_parameters` 要求同一组参数的值连续且互不重叠。同一存储中的相邻切片可以分别训练。两个位置共享部分或全部元素时，单独执行 SGD 会重复更新共享元素，所以绑定返回 `overlapping_write`。推理和 `parameter_values` 仍支持共享权重。
 
 `forward_train` 的成功结果是只能移动的 `SequentialTrainingPass<T>`，`backward` 的成功结果是 `SequentialGradients<T>`。也可以继续使用 `Sequential<T>::TrainingPass` 和 `Sequential<T>::Gradients` 这两个别名。
 

@@ -51,6 +51,8 @@ neuralforge::IOResult<neuralforge::TensorDataset<float, int>> load_training_data
 
 [`load_mnist<T>`](../../include/neuralforge/data/mnist.h) 默认使用 `float`，也可指定其他满足 `TrainingValue` 的类型。将 `MnistSplit::train` 换为 `MnistSplit::test` 可单独读取测试集。
 
+只需要原始字节时，可直接调用 [`read_mnist_idx(directory, split)`](../../include/neuralforge/io/mnist_idx.h)。它在 IO 层校验文件，返回逐样本排列的图像字节和标签，无需创建引擎。`load_mnist` 再完成像素归一化、张量构造和转置。
+
 - 输入形状为 `[784, N]`。每张 28 × 28 的图像按行展开，像素值除以 255。引擎按文件顺序生成 `[N, 784]` 张量，再创建转置视图。顺序分批共享存储，随机分批按列复制当前批次。
 - 标签形状为 `[1, N]`，类型为 `int`，类别范围为 0 到 9。返回的 [TensorDataset](../architecture/data-layout.md#数据集与批次遍历) 持有输入与标签的存储，文件关闭后仍然可用。
 - 支持非空子集。训练集最多 60,000 张，测试集最多 10,000 张。图像和标签文件必须具有相同的样本数。加载器在分配缓冲区前核对文件剩余字节数与头部声明的长度。

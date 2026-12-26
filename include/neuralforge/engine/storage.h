@@ -8,20 +8,16 @@
 #include <utility>
 #include <variant>
 
-#include <neuralforge/core/allocation.h>
+#include <neuralforge/backend/cpu/cpu_allocation.h>
+#include <neuralforge/backend/cpu/cpu_context.h>
+#include <neuralforge/backend/gpu/gpu_allocation.h>
+#include <neuralforge/backend/gpu/gpu_context.h>
 #include <neuralforge/core/device.h>
 
-namespace neuralforge::detail {
-
-class GpuContext;
-
-template<typename T>
-class GpuAllocation;
-
-}
-
 namespace neuralforge {
+
 class CpuEngine;
+class GpuEngine;
 
 enum class StorageError {
     invalid_allocation,
@@ -57,6 +53,9 @@ public:
     [[nodiscard]] DeviceInfo device() const noexcept;
     [[nodiscard]] size_type size() const noexcept;
     [[nodiscard]] size_type size_bytes() const noexcept;
+
+    // 两个有效句柄指向同一分配时返回 true。视图是否重叠由引擎结合布局判断。
+    [[nodiscard]] bool shares_allocation(const Storage& other) const noexcept;
     [[nodiscard]] bool belongs_to(const detail::CpuContext& context) const noexcept;
     [[nodiscard]] bool belongs_to(const detail::GpuContext& context) const noexcept;
 
@@ -64,19 +63,21 @@ public:
 
 private:
     friend class CpuEngine;
+    friend class GpuEngine;
     Storage() noexcept = default;
-    Storage(Handle Handle, size_type count, DeviceInfo device) noexcept;
+    Storage(Handle handle, size_type count, DeviceInfo device) noexcept;
 
-    // CpuEngine 完成上下文检查后才能访问该句柄。
+    // 各引擎完成上下文检查后才能访问对应的句柄。
     [[nodiscard]] const CpuHandle& cpu_handle() const noexcept;
+    [[nodiscard]] const GpuHandle& gpu_handle() const noexcept;
 
     Handle handle_;
     size_type size_{0};
-    DeviceInfo device_{DeviceKind::cpu, 0};
+    DeviceInfo device_{};
 };
 
 template<typename T>
-Storage<T>::Storage(Storage&& other) noexcept{
+Storage<T>::Storage(Storage&& other) noexcept {
     swap(other);
 }
 
@@ -99,7 +100,7 @@ auto Storage<T>::from_allocation(std::shared_ptr<A> allocation) noexcept -> Resu
     }
 
     const auto count = allocation->size();
-    if(count > std::numeric_limits<size_type>::max() / sizeof(value_type)) {
+    if (count > std::numeric_limits<size_type>::max() / sizeof(value_type)) {
         return std::unexpected(StorageError::size_overflow);
     }
 
@@ -129,13 +130,18 @@ template<typename T>
 }
 
 template<typename T>
-[[nodiscard]] bool Storage<T>::belongs_to(const detail::CpuContext &context) const noexcept {
+bool Storage<T>::shares_allocation(const Storage& other) const noexcept {
+    return valid() && handle_ == other.handle_;
+}
+
+template<typename T>
+[[nodiscard]] bool Storage<T>::belongs_to(const detail::CpuContext& context) const noexcept {
     const auto* owner = std::get_if<CpuHandle>(&handle_);
     return owner && (*owner)->belongs_to(context);
 }
 
 template<typename T>
-[[nodiscard]] bool Storage<T>::belongs_to(const detail::GpuContext &context) const noexcept {
+[[nodiscard]] bool Storage<T>::belongs_to(const detail::GpuContext& context) const noexcept {
     const auto* owner = std::get_if<GpuHandle>(&handle_);
     return owner && (*owner)->belongs_to(context);
 }
@@ -146,14 +152,19 @@ auto Storage<T>::cpu_handle() const noexcept -> const CpuHandle& {
 }
 
 template<typename T>
-void Storage<T>::swap(Storage<T> &other) noexcept {
+auto Storage<T>::gpu_handle() const noexcept -> const GpuHandle& {
+    return std::get<GpuHandle>(handle_);
+}
+
+template<typename T>
+void Storage<T>::swap(Storage<T>& other) noexcept {
     handle_.swap(other.handle_);
     std::swap(size_, other.size_);
     std::swap(device_, other.device_);
 }
 
 template<typename T>
-Storage<T>::Storage(Storage<T>::Handle handle, size_type count, DeviceInfo device) noexcept 
+Storage<T>::Storage(Storage<T>::Handle handle, size_type count, DeviceInfo device) noexcept
     : handle_(std::move(handle)), size_(count), device_(device) {}
 
 template<typename T>
@@ -161,5 +172,4 @@ void swap(Storage<T>& lhs, Storage<T>& rhs) noexcept {
     lhs.swap(rhs);
 }
 
-
-}
+} // namespace neuralforge

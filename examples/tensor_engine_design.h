@@ -16,6 +16,10 @@
 #include <utility>
 #include <variant>
 
+#include <neuralforge/backend/cpu/cpu_allocation.h>
+#include <neuralforge/backend/cpu/cpu_context.h>
+#include <neuralforge/core/allocation.h>
+#include <neuralforge/core/device.h>
 #include <neuralforge/core/f16.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>

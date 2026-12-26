@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <initializer_list>
@@ -10,12 +11,36 @@
 
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/initializer.h>
 #include <neuralforge/nn/parameter.h>
 
 namespace neuralforge {
+
+namespace detail {
+
+template<typename E, typename T>
+concept BindsParameters = requires(const E& engine, const Tensor<T>& x) {
+    Parameter<T>::from_matrix(engine, x);
+    { engine.check_disjoint(x, x) } -> std::same_as<EngineResult<void>>;
+};
+
+template<typename E, typename T>
+concept LinearForward = requires(const E& engine, const Tensor<T>& x) {
+    { engine.matmul(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.add_column_bias(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+template<typename E, typename T>
+concept LinearBackward = ChecksMatrix<E, T> && requires(const E& engine, const Tensor<T>& x) {
+    { engine.transpose_view(x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.matmul(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.sum_columns(x) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+} // namespace detail
 
 // 一次反向传播产生的梯度
 template<TrainingValue T>
@@ -42,21 +67,23 @@ public:
     Linear(Linear&&) noexcept = default;
     Linear& operator=(Linear other) noexcept;
 
-    // 共享同一上下文的权重 [out_features, in_features] 和偏置 [out_features, 1]。
-    template<typename Engine>
+    // 共享同一上下文的权重 [out_features, in_features] 和偏置 [out_features, 1]，特征数均须为正。
+    template<detail::ChecksMatrix<T> Engine>
     [[nodiscard]] static EngineResult<Linear> create(const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias);
 
     // 输入、输出特征数均须为正。默认采用适合后接 ReLU 的 He 正态权重和零偏置。
     template<typename Engine, Initializer Weight = HeNormal, Initializer Bias = Zeros>
+    requires detail::InitializesTensor<Engine, T, Weight> && detail::InitializesTensor<Engine, T, Bias>
     [[nodiscard]] static EngineResult<Linear> create(
         const Engine& engine, std::size_t in_features, std::size_t out_features,
         Weight weight_init = {}, Bias bias_init = {}, std::mt19937_64& rng = default_initializer_rng());
 
     template<typename Engine>
+    requires detail::GeneratesTensor<Engine, T> && detail::CreatesZeros<Engine, T>
     [[nodiscard]] static EngineResult<Linear> create(const Engine& engine, std::size_t in_features, std::size_t out_features, std::mt19937_64& rng);
 
-    // 训练前调用一次。返回 [weight, bias]，共享层的参数值，各自持有新的零梯度。
-    template<typename Engine>
+    // 训练前调用一次。权重和偏置须连续且互不重叠，返回的参数共享层的值，各自持有新的零梯度。
+    template<detail::BindsParameters<T> Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
     // 供模型组装时检查设备和层间形状，引用的生命周期由当前层管理。
@@ -66,11 +93,11 @@ public:
     const Tensor<T>& bias() const && = delete;
 
     // 每列一个样本，输入 [in_features, batch_size]，输出 [out_features, batch_size]。
-    template<typename Engine>
+    template<detail::LinearForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
     // dy 与前向输出同形。前向到反向之间，调用方须保持输入和权重的值不变。
-    template<typename Engine>
+    template<detail::LinearBackward<T> Engine>
     [[nodiscard]] EngineResult<LinearGradients<T>> backward(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const;
 
 private:
@@ -104,7 +131,7 @@ Linear<T>& Linear<T>::operator=(Linear other) noexcept {
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::ChecksMatrix<T> Engine>
 EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, const Tensor<T>& weight, const Tensor<T>& bias) {
     for (const auto* tensor : {&weight, &bias}) {
         if (auto status = engine.check_matrix(*tensor); !status) {
@@ -113,7 +140,7 @@ EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, const Tensor<T>&
     }
     const auto w = weight.layout().shape().dimensions();
     const auto b = bias.layout().shape().dimensions();
-    if (b[0] != w[0] || b[1] != 1) {
+    if (w[0] == 0 || w[1] == 0 || b[0] != w[0] || b[1] != 1) {
         return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
     }
 
@@ -127,6 +154,7 @@ EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, const Tensor<T>&
 
 template<TrainingValue T>
 template<typename Engine, Initializer Weight, Initializer Bias>
+requires detail::InitializesTensor<Engine, T, Weight> && detail::InitializesTensor<Engine, T, Bias>
 EngineResult<Linear<T>> Linear<T>::create(
     const Engine& engine, std::size_t in_features, std::size_t out_features,
     Weight weight_init, Bias bias_init, std::mt19937_64& rng) {
@@ -153,6 +181,7 @@ EngineResult<Linear<T>> Linear<T>::create(
 
 template<TrainingValue T>
 template<typename Engine>
+requires detail::GeneratesTensor<Engine, T> && detail::CreatesZeros<Engine, T>
 EngineResult<Linear<T>> Linear<T>::create(const Engine& engine, std::size_t in_features, std::size_t out_features, std::mt19937_64& rng) {
     return create(engine, in_features, out_features, HeNormal{}, Zeros{}, rng);
 }
@@ -168,8 +197,11 @@ const Tensor<T>& Linear<T>::bias() const & noexcept {
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::BindsParameters<T> Engine>
 auto Linear<T>::make_parameters(const Engine& engine) const -> EngineResult<Parameters> {
+    if (auto status = engine.check_disjoint(weight_, bias_); !status) {
+        return std::unexpected(status.error());
+    }
     auto weight = Parameter<T>::from_matrix(engine, weight_);
     if (!weight) {
         return std::unexpected(weight.error());
@@ -182,7 +214,7 @@ auto Linear<T>::make_parameters(const Engine& engine) const -> EngineResult<Para
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::LinearForward<T> Engine>
 EngineResult<Tensor<T>> Linear<T>::forward(const Engine& engine, const Tensor<T>& input) const {
     auto z = engine.matmul(weight_, input);
     if (!z) {
@@ -192,7 +224,7 @@ EngineResult<Tensor<T>> Linear<T>::forward(const Engine& engine, const Tensor<T>
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::LinearBackward<T> Engine>
 EngineResult<LinearGradients<T>> Linear<T>::backward(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const {
     // 先验证所有维度，避免为错误的 batch 分配 dX。
     for (const auto* tensor : {&weight_, &input, &dy}) {

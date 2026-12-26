@@ -1,0 +1,108 @@
+#include <backend/metal/matrix_params.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+#include <neuralforge/core/shape.h>
+#include <neuralforge/core/tensor_layout.h>
+
+namespace {
+
+using neuralforge::Shape;
+using neuralforge::TensorLayout;
+using neuralforge::detail::metal::inplace_params;
+using neuralforge::detail::metal::matmul_params;
+using neuralforge::detail::metal::matrix_layout;
+using neuralforge::detail::metal::matrix_pair;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void test_layouts() {
+    const auto a = Shape::create({2, 3});
+    const auto b = Shape::create({3, 1});
+    check(a && b, "create matrix shapes");
+    const auto left = TensorLayout::strided(*a, {1, -2}, 4);
+    const auto right = TensorLayout::strided(*b, {0, std::numeric_limits<std::ptrdiff_t>::min()}, 7);
+    check(left && right, "create strided layouts");
+    const auto params = matmul_params(*left, *right);
+    check(params && params->left.rows == 2 && params->left.cols == 3 && params->right.cols == 1, "encode dimensions");
+    check(params->left.offset == 4 && params->left.row_stride == 1 && params->left.col_stride == -2,
+          "preserve offset and negative strides");
+    check(params->right.offset == 7 && params->right.row_stride == 0 && params->right.col_stride == 0,
+          "preserve broadcast and normalize an unused stride");
+    const auto transposed = left->transpose();
+    check(transposed.has_value(), "transpose the input to match the bias");
+    const auto bias = matrix_pair(*transposed, *right);
+    check(bias && bias->left.rows == 3 && bias->left.cols == 2 && bias->left.row_stride == -2
+          && bias->right.offset == 7 && bias->right.row_stride == 0, "encode transposed input and broadcast bias");
+}
+
+void test_inplace_params() {
+    const auto shape = Shape::create({2, 1, 3});
+    check(shape.has_value(), "create rank-three update shape");
+    const auto dst = TensorLayout::contiguous(*shape, 19);
+    const auto src = TensorLayout::contiguous(*shape, 2);
+    check(dst && src, "create continuous offset layouts");
+    const auto params = inplace_params(*dst, *src, -0.25f);
+    check(params && params->count == 6 && params->dst_offset == 19 && params->src_offset == 2
+          && params->alpha == -0.25f, "flat update preserves offsets and signed scale");
+    constexpr std::ptrdiff_t limit = std::numeric_limits<std::int32_t>::max();
+    if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
+        const auto last = TensorLayout::contiguous(*shape, limit - 5);
+        const auto beyond = TensorLayout::contiguous(*shape, limit - 4);
+        check(last && beyond && inplace_params(*last, *src, 1.f), "allow the last valid destination index");
+        check(!inplace_params(*beyond, *src, 1.f) && !inplace_params(*dst, *beyond, 1.f),
+              "check the entire range of each update operand");
+    }
+}
+
+void test_index_limits() {
+    constexpr std::size_t limit = std::numeric_limits<std::int32_t>::max();
+    const auto row = Shape::create({1, limit + 1});
+    const auto column = Shape::create({limit + 1, 1});
+    const auto tall = Shape::create({65536, 1});
+    const auto wide = Shape::create({1, 32768});
+    check(row && column && tall && wide, "create large logical shapes");
+    const auto a = TensorLayout::strided(*row, {0, 0});
+    const auto b = TensorLayout::strided(*column, {0, 0});
+    const auto c = TensorLayout::strided(*tall, {0, 0});
+    const auto d = TensorLayout::strided(*wide, {0, 0});
+    check(a && b && c && d, "create broadcast layouts");
+    check(!matmul_params(*a, *b), "reject an oversized inner dimension");
+    check(!matmul_params(*c, *d), "reject an oversized output before narrowing");
+    check(!matrix_layout(*a) && !matrix_layout(*b), "reject oversized dimensions even on broadcast axes");
+    const auto large = Shape::create({65536, 32768});
+    check(large.has_value(), "create large broadcast shape");
+    const auto repeated = TensorLayout::strided(*large, {0, 0});
+    check(repeated && matrix_layout(*repeated) && !matrix_pair(*repeated, *c) && !matrix_pair(*repeated, *repeated),
+          "a column sum can index each axis separately but matrix pairs need a flat index");
+
+    if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
+        const auto last = TensorLayout::strided(*tall, {-1, 0}, limit);
+        const auto beyond = TensorLayout::strided(*tall, {1, 0}, limit);
+        const auto unit = Shape::create({1, 1});
+        check(last && beyond && unit, "create boundary layouts");
+        const auto scalar = TensorLayout::contiguous(*unit);
+        check(scalar && matmul_params(*last, *scalar), "allow the largest signed index");
+        check(!matmul_params(*beyond, *scalar), "reject physical addresses beyond the index range");
+        check(matrix_pair(*last, *last) && !matrix_pair(*last, *beyond) && !matrix_pair(*beyond, *last),
+              "check the address range of both elementwise operands");
+    }
+}
+
+} // namespace
+
+int main() {
+    test_layouts();
+    test_inplace_params();
+    test_index_limits();
+    std::puts("Metal matrix parameter checks passed");
+}

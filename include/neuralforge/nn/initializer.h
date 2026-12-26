@@ -11,6 +11,7 @@
 #include <neuralforge/core/f16.h>
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
@@ -44,6 +45,10 @@ inline std::mt19937_64& default_initializer_rng() {
 }
 
 namespace detail {
+
+template<typename E, typename T, typename Policy>
+concept InitializesTensor = (std::same_as<Policy, Zeros> && CreatesZeros<E, T>) ||
+    (!std::same_as<Policy, Zeros> && GeneratesTensor<E, T>);
 
 // 固定取高 53 位，得到 [0,1) 上的均匀样本，避免依赖标准库的分布映射方式。
 inline double unit_uniform(std::mt19937_64& rng) {
@@ -94,6 +99,7 @@ EngineResult<Tensor<T>> sample_tensor(const Engine& engine, const Shape& shape, 
 // 创建独立的连续张量。He 和 Xavier 使用非空权重矩阵 [fan_out, fan_in]。
 // 常量、空张量和校验失败不取随机数。生成过程中检测到数值越界时不回退随机流。
 template<TrainingValue T, typename Engine, Initializer Policy>
+requires detail::InitializesTensor<Engine, T, Policy>
 [[nodiscard]] EngineResult<Tensor<T>> initialize(const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng = default_initializer_rng()) {
     if constexpr (std::same_as<Policy, Zeros>) {
         return engine.template zeros<T>(shape);

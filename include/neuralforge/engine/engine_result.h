@@ -26,7 +26,12 @@ enum class EngineErrorCode {
     type_mismatch,
     unsupported_operator,
     unsupported_model,
-    arithmetic_overflow
+    arithmetic_overflow,
+    invalid_device,
+    backend_unavailable,
+    initialization_failure,
+    transfer_failure,
+    execution_failure
 };
 
 struct EngineError {

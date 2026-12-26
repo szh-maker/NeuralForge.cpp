@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <expected>
 #include <new>
 #include <random>
@@ -8,11 +9,36 @@
 
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/initializer.h>
 
 namespace neuralforge {
+
+namespace detail {
+
+template<typename E, typename T>
+concept ImportsParameter = CreatesZeros<E, T> && requires(const E& engine, const Shape& shape, std::span<const T> values) {
+    { engine.template from_host<T>(shape, values) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+template<typename E, typename T>
+concept AccumulatesGradient = requires(const E& engine, Tensor<T>& dst, const Tensor<T>& src) {
+    { engine.add_inplace(dst, src) } -> std::same_as<EngineResult<void>>;
+};
+
+template<typename E, typename T>
+concept ClearsGradient = requires(const E& engine, Tensor<T>& dst) {
+    { engine.zero_inplace(dst) } -> std::same_as<EngineResult<void>>;
+};
+
+template<typename E, typename T>
+concept UpdatesParameter = requires(const E& engine, Tensor<T>& dst, const Tensor<T>& src, accumulator_t<T> scale) {
+    { engine.add_scaled_inplace(dst, src, scale) } -> std::same_as<EngineResult<void>>;
+};
+
+} // namespace detail
 
 // 参数值和梯度各自持有独立存储。复制 Parameter 会共享这两块存储。
 template<TrainingValue T>
@@ -22,15 +48,17 @@ public:
     Parameter(Parameter&&) noexcept = default;
     Parameter& operator=(Parameter other) noexcept;
 
-    template<typename Engine>
+    template<detail::ImportsParameter<T> Engine>
     [[nodiscard]] static EngineResult<Parameter> from_host(const Engine& engine, const Shape& shape, std::span<const T> data);
 
     // 按策略创建参数值，并分配独立的零梯度。
     template<typename Engine, Initializer Policy>
+    requires detail::CreatesZeros<Engine, T> && detail::InitializesTensor<Engine, T, Policy>
     [[nodiscard]] static EngineResult<Parameter> initialize(const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng = default_initializer_rng());
 
     // 绑定已有矩阵的存储，更新要求参数值连续。每次调用创建新的梯度缓冲。
     template<typename Engine>
+    requires detail::CreatesZeros<Engine, T> && detail::ChecksMatrix<Engine, T>
     [[nodiscard]] static EngineResult<Parameter> from_matrix(const Engine& engine, const Tensor<T>& value);
 
     [[nodiscard]] const Tensor<T>& value() const & noexcept;
@@ -40,14 +68,14 @@ public:
     const Tensor<T>& grad() const && = delete;
 
     // 原地累加一次反向传播产生的同形梯度。
-    template<typename Engine>
+    template<detail::AccumulatesGradient<T> Engine>
     [[nodiscard]] EngineResult<void> accumulate_grad(const Engine& engine, const Tensor<T>& delta);
 
-    template<typename Engine>
+    template<detail::ClearsGradient<T> Engine>
     [[nodiscard]] EngineResult<void> zero_grad(const Engine& engine);
 
     // 原地执行 value += scale * direction，保留已累加的梯度。
-    template<typename Engine>
+    template<detail::UpdatesParameter<T> Engine>
     [[nodiscard]] EngineResult<void> apply_update(const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale);
 
 private:
@@ -72,7 +100,7 @@ Parameter<T>& Parameter<T>::operator=(Parameter other) noexcept {
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::ImportsParameter<T> Engine>
 EngineResult<Parameter<T>> Parameter<T>::from_host(const Engine& engine, const Shape& shape, std::span<const T> data) {
     auto value = engine.template from_host<T>(shape, data);
     if (!value) {
@@ -84,6 +112,7 @@ EngineResult<Parameter<T>> Parameter<T>::from_host(const Engine& engine, const S
 
 template<TrainingValue T>
 template<typename Engine, Initializer Policy>
+requires detail::CreatesZeros<Engine, T> && detail::InitializesTensor<Engine, T, Policy>
 EngineResult<Parameter<T>> Parameter<T>::initialize(const Engine& engine, const Shape& shape, Policy policy, std::mt19937_64& rng) {
     auto value = neuralforge::initialize<T>(engine, shape, policy, rng);
     if (!value) {
@@ -94,6 +123,7 @@ EngineResult<Parameter<T>> Parameter<T>::initialize(const Engine& engine, const 
 
 template<TrainingValue T>
 template<typename Engine>
+requires detail::CreatesZeros<Engine, T> && detail::ChecksMatrix<Engine, T>
 EngineResult<Parameter<T>> Parameter<T>::from_matrix(const Engine& engine, const Tensor<T>& value) {
     if (auto status = engine.check_matrix(value); !status) {
         return std::unexpected(status.error());
@@ -130,19 +160,19 @@ const Tensor<T>& Parameter<T>::grad() const & noexcept {
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::AccumulatesGradient<T> Engine>
 EngineResult<void> Parameter<T>::accumulate_grad(const Engine& engine, const Tensor<T>& delta) {
     return engine.add_inplace(grad_, delta);
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::ClearsGradient<T> Engine>
 EngineResult<void> Parameter<T>::zero_grad(const Engine& engine) {
     return engine.zero_inplace(grad_);
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::UpdatesParameter<T> Engine>
 EngineResult<void> Parameter<T>::apply_update(const Engine& engine, const Tensor<T>& direction, accumulator_t<T> scale) {
     return engine.add_scaled_inplace(value_, direction, scale);
 }

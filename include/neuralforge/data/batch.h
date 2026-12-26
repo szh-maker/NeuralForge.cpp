@@ -6,10 +6,23 @@
 #include <expected>
 
 #include <neuralforge/core/precision.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
 namespace neuralforge {
+
+namespace detail {
+
+template<typename E, typename T>
+concept SlicesColumns = requires(const E& engine, const Tensor<T>& input, std::size_t n) {
+    { engine.slice_view(input, 1, n, n) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+template<typename E, typename T, typename Target>
+concept BatchEngine = ChecksMatrix<E, T> && ChecksMatrix<E, Target> && SlicesColumns<E, T> && SlicesColumns<E, Target>;
+
+} // namespace detail
 
 // 批次回调，接收输入和标签的只读视图
 template<typename Fn, typename T, typename Target = T>
@@ -27,7 +40,7 @@ concept BatchCallback = TrainingTarget<Target, T> && requires(Fn& fn, const Tens
 // 需要独立副本时使用 engine.clone()。
 // 回调失败时立即停止，已完成批次的操作不会回滚。
 template<typename Engine, TrainingValue T, typename Fn, TrainingTarget<T> Target = T>
-requires BatchCallback<Fn, T, Target>
+requires BatchCallback<Fn, T, Target> && detail::BatchEngine<Engine, T, Target>
 [[nodiscard]] EngineResult<void> for_each_batch(
     const Engine& engine, const Tensor<T>& input, const Tensor<Target>& target,
     std::size_t batch_size, Fn&& fn) {

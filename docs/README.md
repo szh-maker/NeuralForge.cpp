@@ -31,7 +31,8 @@
 - 即时加减、转置、矩阵乘法、列向量偏置广播，以及保留维度的两个轴求和。
 - F16 存储和转换；矩阵乘法与求和使用 float 累加，double 保持 double 精度。
 - Shape 和 TensorLayout，包括步长、地址范围校验、轴置换、切片、广播与 reshape_view。
-- DeviceInfo、CRTP Allocation 和 CpuAllocation 工厂，包括类型明确的上下文归属和共享资源生命周期。
+- [设备和上下文](components/storage.md#设备身份与资源生命周期) 包括 DeviceInfo、DeviceContext 约束、CRTP Allocation、CPU 资源管理和可选的 [Metal 资源管理](components/storage.md#metal-资源管理)。CUDA 目前只提供后端标识。
+- [引擎契约与公共实现](architecture/overview.md#引擎契约与公共实现) 通过 `Engine<E, T>` 检查基础读写，`CpuEngine` 复用 `EngineBase` 的上下文管理、张量绑定和视图操作。
 - [初始化器](../include/neuralforge/nn/initializer.h) 支持常量、均匀分布、正态分布和 He、Xavier 系列策略。
 - [Linear 全连接层](../include/neuralforge/nn/linear.h) 可按输入和输出宽度初始化，通过 CpuEngine 执行前向与反向计算，返回输入、权重和偏置的梯度。
 - [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活。[Softmax](components/softmax.md) 逐列计算类别概率和输入梯度。
@@ -46,7 +47,7 @@
 
 上述功能均有测试，仿射前后向公式已有多样本有限差分验证。[Storage 公共头文件](../include/neuralforge/engine/storage.h) 和 [Tensor 公共头文件](../include/neuralforge/engine/tensor.h) 均参与独立编译检查。CPU 存储例子和 [Tensor 绑定例子](../examples/tensor_binding_example.cpp) 随常规测试运行。[CPU 引擎原型](../examples/tensor_engine_design.h) 展示同步宿主读写、共享视图、独立克隆和 CPU 上下文间复制。
 
-Storage 与引擎草案统一设计 CPU/GPU 契约。[完整引擎调用草图](../examples/storage_engine_design.cpp) 仍只编译而不链接。GPU 后端尚未实现。
+Storage 可持有 CPU 和 Metal 分配的资源。[GpuEngine](components/storage.md#gpu-张量传输) 支持张量读写、视图、跨引擎复制和 [Metal 单精度矩阵运算](components/storage.md#metal-矩阵运算)。[Sequential 训练测试](../tests/metal_activation_test.cpp) 组合 Linear、ReLU 和 Softmax，用 MSE 计算损失和梯度，再通过 SGD 更新参数。
 
 ## 运行设计例子
 

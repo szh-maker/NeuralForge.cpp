@@ -20,6 +20,7 @@ if(PROJECT_IS_TOP_LEVEL)
     set(neuralforge_build_tests "${BUILD_TESTING}")
 endif()
 option(NEURALFORGE_BUILD_EXAMPLES "Build executable design prototypes and check interface sketches" OFF)
+include(cmake/Gpu.cmake)
 include(cmake/ModelIO.cmake)
 
 if(NOT PROJECT_IS_TOP_LEVEL AND NOT NEURALFORGE_BUILD_EXAMPLES)
@@ -27,22 +28,29 @@ if(NOT PROJECT_IS_TOP_LEVEL AND NOT NEURALFORGE_BUILD_EXAMPLES)
 endif()
 
 set(neuralforge_headers
-    core/matrix core/f16 core/precision core/shape core/tensor_layout core/device core/allocation
-    engine/storage engine/tensor engine/engine_result engine/cpu_engine ops/matrix_ops ops/matrix_expr
+    core/matrix core/f16 core/precision core/shape core/tensor_layout core/device core/context core/allocation
+    backend/cpu/cpu_context backend/cpu/cpu_allocation backend/gpu/gpu_context backend/gpu/gpu_allocation
+    engine/storage engine/tensor engine/engine_result engine/engine engine/engine_base
+    engine/cpu_engine engine/gpu_engine engine/detail/transfer engine/detail/classification
+    engine/detail/cross_entropy engine/detail/inplace engine/detail/integer engine/detail/normalized_exp
+    ops/matrix_ops ops/matrix_expr
     nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/mse_loss nn/cross_entropy_loss
     optim/sgd metrics/accuracy model/sequential
-    data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result)
+    data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result io/mnist_idx io/detail/file_io)
 set(neuralforge_components neuralforge::neuralforge)
+if(NEURALFORGE_ENABLE_SAFETENSORS OR NEURALFORGE_ENABLE_ONNX)
+    list(APPEND neuralforge_headers io/detail/weight_io)
+endif()
 if(NEURALFORGE_ENABLE_SAFETENSORS)
-    list(APPEND neuralforge_headers model/serialization io/safetensors)
+    list(APPEND neuralforge_headers model/serialization io/safetensors io/detail/legacy_nfw io/detail/safetensors_codec)
     list(APPEND neuralforge_components neuralforge::safetensors)
 endif()
 if(NEURALFORGE_ENABLE_ONNX)
-    list(APPEND neuralforge_headers io/onnx)
+    list(APPEND neuralforge_headers io/onnx io/detail/onnx_graph io/detail/onnx_tensor)
     list(APPEND neuralforge_components neuralforge::onnx)
 endif()
 
-# Compile each public header independently and provide clangd commands.
+# Compile each enabled header independently and provide clangd commands.
 add_library(neuralforge_header_check OBJECT)
 foreach(header IN LISTS neuralforge_headers)
     string(REPLACE "/" "_" source_name "${header}")
@@ -79,7 +87,28 @@ if(neuralforge_build_tests)
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
+    neuralforge_add_test(device_test)
+    neuralforge_add_test(context_test)
     neuralforge_add_test(allocation_test)
+    neuralforge_add_test(gpu_context_test)
+    target_link_libraries(gpu_context_test PRIVATE neuralforge::gpu)
+    # This consumer deliberately receives only the core target, even in a Metal build.
+    add_library(gpu_core_consumer OBJECT tests/gpu_engine_link_test.cpp)
+    target_link_libraries(gpu_core_consumer PRIVATE neuralforge::neuralforge)
+    neuralforge_add_test(gpu_engine_test)
+    target_link_libraries(gpu_engine_test PRIVATE gpu_core_consumer neuralforge::gpu)
+    neuralforge_add_test(gpu_adapter_link_test)
+    target_link_libraries(gpu_adapter_link_test PRIVATE gpu_core_consumer neuralforge::gpu)
+    # Parameter packing uses only C++ and can be checked without a Metal device.
+    neuralforge_add_test(metal_matmul_params_test)
+    target_include_directories(metal_matmul_params_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(NEURALFORGE_ENABLE_METAL)
+        foreach(test IN ITEMS metal_allocation_test metal_engine_test metal_activation_test)
+            neuralforge_add_test(${test})
+            target_link_libraries(${test} PRIVATE neuralforge::gpu)
+            set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+    endif()
     neuralforge_add_test(shape_test tests/shape_link_test.cpp)
     neuralforge_add_test(tensor_layout_test tests/tensor_layout_link_test.cpp)
     neuralforge_add_test(matrix_test)
@@ -87,6 +116,7 @@ if(neuralforge_build_tests)
     neuralforge_add_test(matmul_test)
     neuralforge_add_test(matrix_ops_test)
     neuralforge_add_test(f16_test)
+    neuralforge_add_test(engine_test)
     neuralforge_add_test(cpu_engine_test)
     neuralforge_add_test(initializer_test)
     neuralforge_add_test(initialized_layers_test)

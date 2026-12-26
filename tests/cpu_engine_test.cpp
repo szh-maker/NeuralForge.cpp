@@ -513,6 +513,67 @@ void test_sum_columns(const neuralforge::CpuEngine& cpu, const neuralforge::CpuE
           "sum_columns requires a rank-two tensor");
 }
 
+void test_integer_matrix_arithmetic(const neuralforge::CpuEngine& cpu) {
+    using neuralforge::EngineErrorCode;
+    using neuralforge::Shape;
+    const auto scalar = Shape::create({1, 1});
+    const auto row = Shape::create({1, 2});
+    const auto column = Shape::create({2, 1});
+    check(scalar && row && column, "create integer matrix shapes");
+
+    const auto overflow = [](const auto& result) {
+        return !result && result.error().code == EngineErrorCode::arithmetic_overflow;
+    };
+    const auto reject_product = [&]<typename T>(T a, T b) {
+        const auto left = cpu.from_host<T>(*scalar, std::array{a});
+        const auto right = cpu.from_host<T>(*scalar, std::array{b});
+        check(left && right && overflow(cpu.matmul(*left, *right)) && overflow(cpu.matmul(*right, *left)),
+              "reject an unrepresentable product in either order");
+    };
+    constexpr int lo = std::numeric_limits<int>::min();
+    constexpr int hi = std::numeric_limits<int>::max();
+    reject_product(hi, 2);
+    reject_product(lo, -1);
+    reject_product(lo, 2);
+    reject_product(std::numeric_limits<unsigned>::max(), 2u);
+    reject_product(std::numeric_limits<unsigned short>::max(), std::numeric_limits<unsigned short>::max());
+
+    const auto reject_sum = [&]<typename T>(T a, T b) {
+        const auto values = cpu.from_host<T>(*row, std::array{a, b});
+        const auto ones = cpu.from_host<T>(*column, std::array<T, 2>{1, 1});
+        const auto bias = cpu.from_host<T>(*scalar, std::array{b});
+        check(values && ones && bias, "create integer sum operands");
+        check(overflow(cpu.matmul(*values, *ones)), "reject an overflowing partial dot product");
+        check(overflow(cpu.sum_columns(*values)), "reject an overflowing row sum");
+        check(overflow(cpu.add_column_bias(*values, *bias)), "reject an overflowing column bias");
+    };
+    reject_sum(hi, 2);
+    reject_sum(lo, -1);
+    reject_sum(std::numeric_limits<std::size_t>::max(), std::size_t{1});
+    reject_sum(std::numeric_limits<signed char>::max(), static_cast<signed char>(1));
+
+    const auto values = cpu.from_host<int>(*row, std::array{lo, hi});
+    const auto factors = cpu.from_host<int>(*row, std::array{1, 1});
+    check(values && factors, "create representable integer operands");
+    const auto transposed = cpu.transpose_view(*factors);
+    check(transposed.has_value(), "transpose integer factors");
+    const auto product = cpu.matmul(*values, *transposed);
+    std::array<int, 1> result{};
+    check(product && cpu.read(*product, result) && result[0] == -1, "accept products at both signed limits");
+
+    constexpr auto k = std::numeric_limits<std::size_t>::max() / sizeof(int) + 1;
+    const auto huge = Shape::create({1, k});
+    const auto zero = cpu.zeros<int>(Shape{});
+    check(huge && zero, "create oversized integer broadcast shape");
+    const auto wide = cpu.broadcast_view(*zero, *huge);
+    check(wide.has_value(), "broadcast an integer to an oversized row");
+    const auto tall = cpu.transpose_view(*wide);
+    check(tall.has_value(), "transpose an oversized integer row");
+    const auto oversized = cpu.matmul(*wide, *tall);
+    check(!oversized && oversized.error().code == EngineErrorCode::size_overflow,
+          "reject byte count overflow before traversing a broadcast dot product");
+}
+
 void test_matrix_differences(const neuralforge::CpuEngine& cpu) {
     using neuralforge::Shape;
     using neuralforge::f16;
@@ -807,6 +868,7 @@ int main() {
     test_empty_matmul(shared);
     test_add_column_bias(shared);
     test_sum_columns(shared, *other);
+    test_integer_matrix_arithmetic(shared);
     test_matrix_differences(shared);
     test_where_positive<float>(shared);
     test_where_positive<double>(shared);

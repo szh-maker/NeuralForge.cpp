@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <expected>
 
@@ -9,6 +10,20 @@
 
 namespace neuralforge {
 
+namespace detail {
+
+template<typename E, typename T>
+concept MSEForward = requires(const E& engine, const Tensor<T>& x, std::size_t n) {
+    { engine.squared_distance(x, x, n) } -> std::same_as<EngineResult<accumulator_t<T>>>;
+};
+
+template<typename E, typename T>
+concept MSEBackward = requires(const E& engine, const Tensor<T>& x, accumulator_t<T> scale) {
+    { engine.scaled_difference(x, x, scale) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+} // namespace detail
+
 // 均方误差损失，按全部输出元素取平均
 template<TrainingValue T>
 class MSELoss {
@@ -17,11 +32,11 @@ public:
 
     // 输入为同形的非空二维张量，N 为全部输出元素数。
     // L = sum((pred - target)^2) / N
-    template<typename Engine>
+    template<detail::MSEForward<T> Engine>
     [[nodiscard]] EngineResult<scalar_type> forward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
 
     // dY = 2 * (pred - target) / N
-    template<typename Engine>
+    template<detail::MSEBackward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> backward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const;
 
 private:
@@ -43,7 +58,7 @@ EngineResult<std::size_t> MSELoss<T>::count(const Tensor<T>& pred) noexcept {
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::MSEForward<T> Engine>
 EngineResult<accumulator_t<T>> MSELoss<T>::forward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
     const auto n = count(pred);
     if (!n) {
@@ -55,7 +70,7 @@ EngineResult<accumulator_t<T>> MSELoss<T>::forward(const Engine& engine, const T
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::MSEBackward<T> Engine>
 EngineResult<Tensor<T>> MSELoss<T>::backward(const Engine& engine, const Tensor<T>& pred, const Tensor<T>& target) const {
     const auto n = count(pred);
     if (!n) {

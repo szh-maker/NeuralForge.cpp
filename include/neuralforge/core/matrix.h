@@ -1,15 +1,16 @@
 #pragma once
-#include <cassert>
-#include <limits>
-#include <memory>
-#include <cstddef>
-#include <stdexcept>
+
 #include <algorithm>
-#include <utility>
-#include <span>
+#include <cassert>
+#include <cstddef>
 #include <expected>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
+#include <utility>
 
 namespace neuralforge {
 
@@ -40,7 +41,7 @@ public:
     using value_type = T;
 
     Matrix() noexcept = default;
-    Matrix(std::size_t rows, std::size_t cols) : Matrix(rows, cols, T{}) {}
+    Matrix(std::size_t rows, std::size_t cols);
     Matrix(std::size_t rows, std::size_t cols, T value);
     Matrix(const Matrix& other);
     Matrix& operator=(const Matrix& other);
@@ -52,7 +53,7 @@ public:
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] bool empty() const noexcept;
 
-    // 前置条件：row < rows() 且 col < cols()；调试构建检查边界。
+    // 要求 row < rows() 且 col < cols()，调试构建检查边界。
     [[nodiscard]] T& operator()(std::size_t row, std::size_t col) & noexcept;
     [[nodiscard]] const T& operator()(std::size_t row, std::size_t col) const & noexcept;
     const T& operator()(std::size_t, std::size_t) const && = delete;
@@ -81,21 +82,26 @@ private:
 };
 
 template<typename T>
-Matrix<T>::Matrix(std::size_t rows, std::size_t cols, T value)  : rows_(rows), cols_(cols) {
+Matrix<T>::Matrix(std::size_t rows, std::size_t cols) : Matrix(rows, cols, T{}) {}
+
+template<typename T>
+Matrix<T>::Matrix(std::size_t rows, std::size_t cols, T value) : rows_(rows), cols_(cols) {
     constexpr auto max_size = std::numeric_limits<std::size_t>::max();
     // 在乘法之前检查，防止元素数量回绕
-    if(cols != 0 && rows > max_size / cols) {
+    if (cols != 0 && rows > max_size / cols) {
         throw std::length_error("Matrix element count overflow");
     }
 
     const auto count = rows * cols;
 
-    if(count > max_size / sizeof(T)) {
+    if (count > max_size / sizeof(T)) {
         throw std::length_error("Matrix storage size overflow");
     }
 
     // 空矩阵保留形状，不分配内存
-    if(count == 0) return;
+    if (count == 0) {
+        return;
+    }
 
     data_ = std::make_unique_for_overwrite<T[]>(count);
     std::fill_n(data_.get(), count, value);
@@ -104,13 +110,16 @@ Matrix<T>::Matrix(std::size_t rows, std::size_t cols, T value)  : rows_(rows), c
 template<typename T>
 Matrix<T>::Matrix(const Matrix& other) : Matrix(other.rows_, other.cols_) {
     const auto count = rows_ * cols_;
-    if(count != 0) 
+    if (count != 0) {
         std::copy_n(other.data_.get(), count, data_.get());
+    }
 }
 
 template<typename T>
 Matrix<T>& Matrix<T>::operator=(const Matrix& other) {
-    if(this == &other) return *this;
+    if (this == &other) {
+        return *this;
+    }
 
     Matrix temp(other);
     *this = std::move(temp);
@@ -119,14 +128,16 @@ Matrix<T>& Matrix<T>::operator=(const Matrix& other) {
 }
 
 template<typename T>
-Matrix<T>::Matrix(Matrix&& other) noexcept 
+Matrix<T>::Matrix(Matrix&& other) noexcept
     : data_(std::move(other.data_)),
-    rows_(std::exchange(other.rows_, 0)), 
-    cols_(std::exchange(other.cols_, 0)) {}
+      rows_(std::exchange(other.rows_, 0)),
+      cols_(std::exchange(other.cols_, 0)) {}
 
 template<typename T>
 Matrix<T>& Matrix<T>::operator=(Matrix<T>&& other) noexcept {
-    if(this == &other) return *this;
+    if (this == &other) {
+        return *this;
+    }
     data_ = std::move(other.data_);
     rows_ = std::exchange(other.rows_, 0);
     cols_ = std::exchange(other.cols_, 0);
@@ -177,12 +188,14 @@ std::span<const T> Matrix<T>::span() const & noexcept {
 
 template<typename T>
 void Matrix<T>::fill(const T& value) {
-    if(empty()) return;
+    if (empty()) {
+        return;
+    }
     std::fill_n(data_.get(), size(), value);
 }
 
 template<typename T>
-void Matrix<T>::swap(Matrix<T> &other) noexcept {
+void Matrix<T>::swap(Matrix<T>& other) noexcept {
     data_.swap(other.data_);
     std::swap(rows_, other.rows_);
     std::swap(cols_, other.cols_);
@@ -191,10 +204,10 @@ void Matrix<T>::swap(Matrix<T> &other) noexcept {
 template<typename T>
 [[nodiscard]] std::expected<void, MatrixError> Matrix<T>::reshape(std::size_t rows, std::size_t cols) noexcept {
     constexpr auto max_size = std::numeric_limits<std::size_t>::max();
-    if(cols != 0 && rows > max_size / cols) {
+    if (cols != 0 && rows > max_size / cols) {
         return std::unexpected(MatrixError::size_overflow);
     }
-    if(rows * cols != size()) {
+    if (rows * cols != size()) {
         return std::unexpected(MatrixError::element_count_mismatch);
     }
 
@@ -206,13 +219,17 @@ template<typename T>
 
 template<typename T>
 std::optional<std::reference_wrapper<T>> Matrix<T>::try_at(std::size_t row, std::size_t col) & noexcept {
-    if(row >= rows_ || col >= cols_) return std::nullopt;
+    if (row >= rows_ || col >= cols_) {
+        return std::nullopt;
+    }
     return std::ref(data_[row * cols_ + col]);
 }
 
 template<typename T>
 std::optional<std::reference_wrapper<const T>> Matrix<T>::try_at(std::size_t row, std::size_t col) const & noexcept {
-    if(row >= rows_ || col >= cols_) return std::nullopt;
+    if (row >= rows_ || col >= cols_) {
+        return std::nullopt;
+    }
     return std::cref(data_[row * cols_ + col]);
 }
 

@@ -21,7 +21,7 @@ public:
 
     [[nodiscard]] static std::expected<SGD, OptimizerError> create(scalar_type learning_rate);
 
-    template<typename Engine>
+    template<detail::UpdatesParameter<T> Engine>
     [[nodiscard]] EngineResult<void> step(const Engine& engine, Parameter<T>& param) const;
 
 private:
@@ -30,21 +30,21 @@ private:
 };
 
 template<TrainingValue T>
-SGD<T>::SGD(scalar_type learning_rate) noexcept 
+SGD<T>::SGD(scalar_type learning_rate) noexcept
     : learning_rate_(learning_rate) {}
 
 template<TrainingValue T>
 std::expected<SGD<T>, OptimizerError> SGD<T>::create(scalar_type learning_rate) {
-    if(!std::isfinite(learning_rate) || learning_rate <= 0) {
+    if (!std::isfinite(learning_rate) || learning_rate <= 0) {
         return std::unexpected(OptimizerError::invalid_learning_rate);
     }
     return SGD(learning_rate);
 }
 
 template<TrainingValue T>
-template<typename Engine>
-EngineResult<void> SGD<T>::step(const Engine &engine, Parameter<T> &param) const {
+template<detail::UpdatesParameter<T> Engine>
+EngineResult<void> SGD<T>::step(const Engine& engine, Parameter<T>& param) const {
     return param.apply_update(engine, param.grad(), -learning_rate_);
 }
 
-}
+} // namespace neuralforge

@@ -235,6 +235,41 @@ void test_reused_initializer(const CpuEngine& cpu, const fs::path& path) {
           "the same initializer binds the same parameter storage");
 }
 
+void test_activation_ports(const CpuEngine& cpu, const fs::path& path) {
+    const auto relu = take(Sequential<float>::create(cpu, ReLU<float>{}));
+    check(save_model(cpu, relu, path).has_value(), "save a shape-preserving graph");
+    const auto restored = take(load_model<float>(cpu, path));
+    const auto x = matrix(cpu, 2, std::array{-1.f, 2.f, 3.f, -4.f});
+    check(read(cpu, take(restored.forward(cpu, x))) == std::vector<float>{0, 2, 3, 0}, "pure Relu round trip");
+
+    auto fixed = parse(path);
+    auto& graph = *fixed.mutable_graph();
+    for (auto* port : {graph.mutable_input(0), graph.mutable_output(0)}) {
+        auto* shape = port->mutable_type()->mutable_tensor_type()->mutable_shape();
+        shape->mutable_dim(0)->set_dim_value(1);
+        shape->mutable_dim(1)->set_dim_value(2);
+    }
+    store(path, fixed);
+    const auto model = take(load_model<float>(cpu, path));
+    const auto other = take(cpu.zeros<float>(take(Shape::create({3, 4}))));
+    const auto output = take(model.forward(cpu, other));
+    check(output.layout().shape() == other.layout().shape(),
+          "Sequential uses the activation's actual shape constraints");
+    check(save_model(cpu, model, path).has_value(), "export the imported activation");
+    const auto exported = parse(path);
+    for (const auto* port : {&exported.graph().input(0), &exported.graph().output(0)}) {
+        const auto& shape = port->type().tensor_type().shape();
+        check(shape.dim(0).dim_param() == "batch" && shape.dim(1).dim_param() == "features",
+              "activation-only export uses two dynamic axes");
+    }
+
+    graph.mutable_output(0)->mutable_type()->mutable_tensor_type()->mutable_shape()->mutable_dim(1)->set_dim_value(3);
+    store(path, fixed);
+    const auto mismatch = load_model<float>(cpu, path);
+    check(!mismatch && mismatch.error().code == EngineErrorCode::shape_mismatch,
+          "validate fixed feature widths before converting ports to dynamic axes");
+}
+
 void test_softmax(const CpuEngine& cpu, const fs::path& path) {
     const auto w = matrix(cpu, 3, std::array{1.f, 0.f, 0.f, 1.f, 0.f, 0.f});
     const auto b = matrix(cpu, 3, std::array{0.f, 0.f, 0.f});
@@ -300,9 +335,5 @@ int main() {
     test_import_variants(cpu, path);
     test_reused_initializer(cpu, path);
     test_softmax(cpu, dir.path / "softmax.onnx");
-    const auto relu = take(Sequential<float>::create(cpu, ReLU<float>{}));
-    check(save_model(cpu, relu, path).has_value(), "save a shape-preserving graph");
-    const auto restored = take(load_model<float>(cpu, path));
-    const auto x = matrix(cpu, 2, std::array{-1.f, 2.f, 3.f, -4.f});
-    check(read(cpu, take(restored.forward(cpu, x))) == std::vector<float>{0, 2, 3, 0}, "pure Relu round trip");
+    test_activation_ports(cpu, dir.path / "activation.onnx");
 }

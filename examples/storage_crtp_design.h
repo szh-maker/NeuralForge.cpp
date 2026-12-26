@@ -9,7 +9,8 @@
 #include <utility>
 #include <variant>
 
-#include <neuralforge/core/allocation.h>
+#include <neuralforge/backend/cpu/cpu_allocation.h>
+#include <neuralforge/backend/cpu/cpu_context.h>
 #include <neuralforge/core/device.h>
 
 namespace neuralforge::detail {
@@ -119,7 +120,7 @@ private:
 
     Handle handle_;
     size_type size_{0};
-    DeviceInfo device_{DeviceKind::cpu, 0};
+    DeviceInfo device_{};
 };
 
 template<class T>

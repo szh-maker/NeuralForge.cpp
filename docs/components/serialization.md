@@ -80,6 +80,7 @@ neuralforge::IOResult<void> convert_xor(const neuralforge::CpuEngine& cpu) {
 导出使用 IR 8、默认域 opset 17。外部张量按 `[batch, features]` 排列，批大小可变。内部模型继续按列存放样本。Linear 对应 [Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)，按 `X × Wᵀ + b` 执行，`transB=1`，偏置为一维。ReLU 对应 [Relu](https://onnx.ai/onnx/operators/onnx__Relu.html)。
 
 - 导入支持 IR 7 至 10、默认域 opset 13 至 21。要求单输入单输出、二维端口，算子限于按拓扑顺序组成一条链的 Gemm、Relu 和 Softmax。
+- 导入时校验文件中固定维度的一致性。转换后的 `Sequential` 只保留各层实际要求的形状约束，允许更换批大小。纯激活模型还允许更换特征数，例如从固定 `[1, 2]` 的 Relu 图导入后，可以处理 `[4, 3]` 的外部输入。重新导出时这两个轴分别为动态的 `batch` 和 `features`。含 Linear 的模型保留由权重确定的特征数。
 - [Softmax](https://onnx.ai/onnx/operators/onnx__Softmax.html) 导出时显式指定 `axis=1`，对应外部布局的类别维。导入接受默认轴、`axis=1` 和 `axis=-1`。沿批次维归一化的模型会返回 `unsupported_model`。
 - Gemm 要求 `alpha=beta=1`、`transA=0`。支持 `transB=0` 和 `transB=1`，偏置可以省略，或为 `[out]`、`[1,out]`。参数必须是内嵌的 initializer，按名称查找，允许原始数据和对应类型的数值字段。
 - 同名 initializer 在用途和转置方式相同时只解码一次。导出按层写入各自的参数值，文件不承诺恢复原有的存储别名关系。

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <neuralforge/core/precision.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/initializer.h>
@@ -40,6 +41,32 @@ template<TrainingValue T>
 class SequentialTrainingPass;
 
 namespace detail {
+
+template<typename E, typename T>
+concept ChecksModel = ChecksMatrix<E, T> && requires(const E& engine) {
+    { engine.valid() } -> std::same_as<bool>;
+};
+
+template<typename E, typename T>
+concept BuildsSequential = ChecksModel<E, T> && requires(const E& engine, std::size_t n, std::mt19937_64& rng) {
+    Linear<T>::create(engine, n, n, HeNormal{}, Zeros{}, rng);
+    Linear<T>::create(engine, n, n, XavierUniform{}, Zeros{}, rng);
+};
+
+// 前向和反向各自访问运行时层序列中的全部候选类型。
+template<typename E, typename T>
+concept SequentialForward = requires(const E& engine, const Tensor<T>& x, const Linear<T>& linear) {
+    linear.forward(engine, x);
+    ReLU<T>{}.forward(engine, x);
+    Softmax<T>{}.forward(engine, x);
+};
+
+template<typename E, typename T>
+concept SequentialBackward = requires(const E& engine, const Tensor<T>& x, const Linear<T>& linear) {
+    linear.backward(engine, x, x);
+    ReLU<T>{}.backward(engine, x, x);
+    Softmax<T>{}.backward(engine, x, x);
+};
 
 // 组装期间借用已有层。组装后模型持有层对象，参数存储仍与原层共享。
 template<TrainingValue T>
@@ -70,41 +97,42 @@ public:
     using TrainingPass = SequentialTrainingPass<T>;
 
     // 接受 LinearSpec、已构造的 Linear<T>、ReLU<T> 和 Softmax<T>。至少需要一层。
-    template<typename Engine, typename... Specs>
+    template<detail::BuildsSequential<T> Engine, typename... Specs>
     requires (std::constructible_from<detail::SequentialSpec<T>, const Specs&> && ...)
     [[nodiscard]] static EngineResult<Sequential> create(const Engine& engine, const Specs&... specs);
 
     // 仅 LinearSpec 消耗随机数。后接 ReLU 用 He 正态，其余用 Xavier 均匀，偏置全零。
-    template<typename Engine, typename... Specs>
+    template<detail::BuildsSequential<T> Engine, typename... Specs>
     requires (std::constructible_from<detail::SequentialSpec<T>, const Specs&> && ...)
     [[nodiscard]] static EngineResult<Sequential> create(const Engine& engine, std::mt19937_64& rng, const Specs&... specs);
 
     // 按给定顺序复制非空层序列，校验引擎归属和特征数。共享已有参数存储，不消耗随机数。
-    template<typename Engine>
+    template<detail::BuildsSequential<T> Engine>
     [[nodiscard]] static EngineResult<Sequential> from_layers(const Engine& engine, std::span<const Layer> layers);
 
     // 只读视图借用网络结构，最后一个共享所有者释放时失效。移走后的模型返回空视图。
     [[nodiscard]] std::span<const Layer> layers() const & noexcept;
     std::span<const Layer> layers() const && = delete;
 
-    // 顺序为 W1、b1、W2、b2……。每次调用共享参数值并创建独立零梯度。
+    // 顺序为 W1、b1、W2、b2……。同一组参数须连续且互不重叠，每次调用共享参数值并创建独立零梯度。
     template<typename Engine>
+    requires detail::ChecksModel<Engine, T> && detail::BindsParameters<Engine, T>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
     // 按相同顺序取得共享参数值的张量句柄，保留原布局，不分配梯度。
-    template<typename Engine>
+    template<detail::ChecksModel<T> Engine>
     [[nodiscard]] EngineResult<std::vector<Tensor<T>>> parameter_values(const Engine& engine) const;
 
     // 推理仅返回最终输出，不保留中间张量。
-    template<typename Engine>
+    template<detail::SequentialForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
     // 缓存每层的输入。反向完成前须保持输入和参数的共享存储内容不变。
-    template<typename Engine>
+    template<detail::SequentialForward<T> Engine>
     [[nodiscard]] EngineResult<TrainingPass> forward_train(const Engine& engine, const Tensor<T>& input) const;
 
     // dy 与输出同形。返回本次的输入梯度和参数梯度，由训练循环决定何时累加、更新。
-    template<typename Engine>
+    template<detail::SequentialBackward<T> Engine>
     [[nodiscard]] EngineResult<Gradients> backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const;
 
 private:
@@ -216,14 +244,14 @@ template<TrainingValue T>
 Sequential<T>::Sequential(std::shared_ptr<const Network> network) noexcept : network_(std::move(network)) {}
 
 template<TrainingValue T>
-template<typename Engine, typename... Specs>
+template<detail::BuildsSequential<T> Engine, typename... Specs>
 requires (std::constructible_from<detail::SequentialSpec<T>, const Specs&> && ...)
 EngineResult<Sequential<T>> Sequential<T>::create(const Engine& engine, const Specs&... specs) {
     return create(engine, default_initializer_rng(), specs...);
 }
 
 template<TrainingValue T>
-template<typename Engine, typename... Specs>
+template<detail::BuildsSequential<T> Engine, typename... Specs>
 requires (std::constructible_from<detail::SequentialSpec<T>, const Specs&> && ...)
 EngineResult<Sequential<T>> Sequential<T>::create(const Engine& engine, std::mt19937_64& rng, const Specs&... specs) {
     using Spec = detail::SequentialSpec<T>;
@@ -232,7 +260,7 @@ EngineResult<Sequential<T>> Sequential<T>::create(const Engine& engine, std::mt1
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::BuildsSequential<T> Engine>
 EngineResult<Sequential<T>> Sequential<T>::from_layers(const Engine& engine, std::span<const Layer> layers) {
     try {
         std::vector<detail::SequentialSpec<T>> plan;
@@ -286,22 +314,29 @@ EngineResult<Sequential<T>> Sequential<T>::build(const Engine& engine, std::mt19
 
 template<TrainingValue T>
 template<typename Engine>
+requires detail::ChecksModel<Engine, T> && detail::BindsParameters<Engine, T>
 auto Sequential<T>::make_parameters(const Engine& engine) const -> EngineResult<Parameters> {
     if (!engine.valid()) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_engine});
     }
-    return collect_parameters<Parameter<T>>([&](const Tensor<T>& value) {
+    return collect_parameters<Parameter<T>>([&](const Tensor<T>& value, std::span<const Parameter<T>> bound) -> EngineResult<Parameter<T>> {
+        // 每个位置有独立梯度，重复绑定同一元素会使优化器在一次迭代中多次更新它。
+        for (const auto& param : bound) {
+            if (auto status = engine.check_disjoint(param.value(), value); !status) {
+                return std::unexpected(status.error());
+            }
+        }
         return Parameter<T>::from_matrix(engine, value);
     });
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::ChecksModel<T> Engine>
 EngineResult<std::vector<Tensor<T>>> Sequential<T>::parameter_values(const Engine& engine) const {
     if (!engine.valid()) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_engine});
     }
-    return collect_parameters<Tensor<T>>([&](const Tensor<T>& value) -> EngineResult<Tensor<T>> {
+    return collect_parameters<Tensor<T>>([&](const Tensor<T>& value, std::span<const Tensor<T>>) -> EngineResult<Tensor<T>> {
         if (auto status = engine.check_matrix(value); !status) {
             return std::unexpected(status.error());
         }
@@ -324,7 +359,7 @@ EngineResult<std::vector<U>> Sequential<T>::collect_parameters(Bind&& bind) cons
                 continue;
             }
             for (const auto* value : std::array{&linear->weight(), &linear->bias()}) {
-                auto bound = bind(*value);
+                auto bound = bind(*value, params);
                 if (!bound) {
                     return std::unexpected(bound.error());
                 }
@@ -338,13 +373,13 @@ EngineResult<std::vector<U>> Sequential<T>::collect_parameters(Bind&& bind) cons
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::SequentialForward<T> Engine>
 EngineResult<Tensor<T>> Sequential<T>::forward(const Engine& engine, const Tensor<T>& input) const {
     return run(engine, input, nullptr);
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::SequentialForward<T> Engine>
 auto Sequential<T>::forward_train(const Engine& engine, const Tensor<T>& input) const -> EngineResult<TrainingPass> {
     std::vector<Tensor<T>> inputs;
     auto y = run(engine, input, &inputs);
@@ -382,7 +417,7 @@ EngineResult<Tensor<T>> Sequential<T>::run(const Engine& engine, const Tensor<T>
 }
 
 template<TrainingValue T>
-template<typename Engine>
+template<detail::SequentialBackward<T> Engine>
 auto Sequential<T>::backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const
     -> EngineResult<Gradients> {
     if (!network_ || pass.owner_ != network_ || pass.inputs_.size() != network_->layers.size()) {

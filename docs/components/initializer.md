@@ -69,7 +69,7 @@ He 和 Xavier 要求非空二维矩阵。前者常用于后接 ReLU 的层，后
 
 ## 存储和梯度
 
-- `initialize<T>(cpu, shape, policy, rng)` 创建独立的连续张量。非零策略通过 [CpuEngine::generate](tensor.md) 直接写入新建存储。
+- `initialize<T>(engine, shape, policy, rng)` 创建独立的连续张量。非零策略通过 [generate](tensor.md) 直接写入新建存储。传入 `GpuEngine` 时，同一个宿主生成器按相同顺序取样，结果直接写入 Metal 共享缓冲区。
 - `Parameter<T>::initialize(cpu, shape, policy, rng)` 同时创建参数值和零梯度。[Parameter::from_matrix](../../include/neuralforge/nn/parameter.h) 共享已有连续矩阵的值，并创建新梯度。
 - `layer.make_parameters(cpu)` 返回权重和偏置两个参数。`model.make_parameters(cpu)` 按前向顺序为每个 Linear 收集权重和偏置，跳过 ReLU。上例得到 `W1, b1, W2, b2` 四个参数张量，共 17 个标量。每次调用都会分配新梯度，通常将结果保存在训练循环外。复制已创建的 Parameter 会共享值和梯度。
 - 模型的 `backward` 返回当次梯度。训练循环调用 `params[i].accumulate_grad(cpu, g.dparams[i])`，完成整次反向后再调用 SGD。更新共享的参数值会立即影响下一次前向计算。

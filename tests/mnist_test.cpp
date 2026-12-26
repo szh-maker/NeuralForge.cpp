@@ -22,6 +22,7 @@
 #include <neuralforge/engine/cpu_engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
+#include <neuralforge/io/mnist_idx.h>
 
 namespace {
 using namespace neuralforge;
@@ -91,6 +92,10 @@ std::array<T, N> read(const CpuEngine& cpu, const Tensor<T>& tensor) {
 void test_loading(const CpuEngine& cpu, const fs::path& dir) {
     write_file(dir / "train-images-idx3-ubyte", images());
     write_file(dir / "train-labels-idx1-ubyte", labels());
+    const auto raw = take(read_mnist_idx(dir, MnistSplit::train));
+    check(raw.labels == Bytes{9, 0, 4} && raw.images.size() == 3 * pixels &&
+          raw.images[1] == 255 && raw.images[pixels + 28] == 128 && raw.images.back() == 51,
+          "IDX reader preserves raw bytes in sample order without an engine");
     const auto train = take(load_mnist(cpu, dir, MnistSplit::train));
     static_assert(std::same_as<decltype(train), const TensorDataset<float, int>>);
     check(train.size() == 3 && !train.inputs().layout().is_contiguous() &&

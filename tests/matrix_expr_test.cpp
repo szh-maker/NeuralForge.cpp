@@ -1,16 +1,21 @@
 #include <neuralforge/ops/matrix_expr.h>
 
+#include <concepts>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
 #include <utility>
 
 namespace {
 
 using neuralforge::Matrix;
 using neuralforge::MatrixError;
-using neuralforge::assign;
-using neuralforge::eval;
+
+// Both operands are expression nodes. Operators and evaluation rely on ADL.
+static_assert(requires(const Matrix<int>& a, const Matrix<int>& b) {
+    { eval((a + b) * (a - b) + (a * b)) } -> std::same_as<std::expected<Matrix<int>, MatrixError>>;
+});
 
 void check(bool condition, const char* message)
 {

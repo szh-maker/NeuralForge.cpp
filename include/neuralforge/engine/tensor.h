@@ -3,18 +3,19 @@
 #include <cassert>
 #include <utility>
 
+#include <neuralforge/core/context.h>
 #include <neuralforge/core/device.h>
 #include <neuralforge/core/tensor_layout.h>
 #include <neuralforge/engine/storage.h>
 
 namespace neuralforge {
 
-class CpuEngine;
+namespace detail {
+template<typename Derived, DeviceContext Context>
+class EngineBase;
+} // namespace detail
 
-// ============================================================
-// 1. Tensor<T>：共享存储，每个 Tensor 自己持有布局
-// ============================================================
-
+// 副本共享存储，各自持有布局。
 template<typename T>
 class Tensor {
 public:
@@ -32,16 +33,17 @@ public:
     void swap(Tensor& other) noexcept;
 
 private:
-    friend class CpuEngine;
+    template<typename Derived, DeviceContext Context>
+    friend class detail::EngineBase;
 
-    // 引擎先校验 storage 和 layout， 然后调用此构造函数
+    // EngineBase 先校验存储与布局，再绑定张量。
     Tensor(Storage<T> storage, TensorLayout layout) noexcept;
     Storage<T> storage_;
     TensorLayout layout_;
 };
 
 template<typename T>
-Tensor<T>::Tensor(Storage<T> storage, TensorLayout layout) noexcept 
+Tensor<T>::Tensor(Storage<T> storage, TensorLayout layout) noexcept
     : storage_(std::move(storage)), layout_(std::move(layout)) {}
 
 template<typename T>
@@ -67,7 +69,7 @@ const TensorLayout& Tensor<T>::layout() const & noexcept {
 }
 
 template<typename T>
-void Tensor<T>::swap(Tensor<T> &other) noexcept {
+void Tensor<T>::swap(Tensor<T>& other) noexcept {
     storage_.swap(other.storage_);
     layout_.swap(other.layout_);
 }

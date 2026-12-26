@@ -1,4 +1,4 @@
-#include <neuralforge/core/allocation.h>
+#include <neuralforge/backend/cpu/cpu_allocation.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -8,12 +8,14 @@
 #include <type_traits>
 #include <utility>
 
+#include <neuralforge/backend/cpu/cpu_context.h>
+#include <neuralforge/core/allocation.h>
 #include <neuralforge/core/device.h>
 
 namespace {
 
+using neuralforge::BackendKind;
 using neuralforge::DeviceInfo;
-using neuralforge::DeviceKind;
 using neuralforge::detail::AllocationError;
 using neuralforge::detail::CpuAllocation;
 using neuralforge::detail::CpuContext;
@@ -35,17 +37,25 @@ void test_invalid_context() {
         check(!result && result.error() == AllocationError::invalid_context,
               "missing context is reported before checking the element count");
     }
+
+    CpuContext context;
+    const std::shared_ptr<CpuContext> borrowed(std::shared_ptr<CpuContext>{}, &context);
+    const auto result = FloatAllocation::create(borrowed, 1);
+    check(!result && result.error() == AllocationError::invalid_context,
+          "an alias without a shared owner cannot keep the context alive");
 }
 
 void test_creation_and_overflow() {
     auto context = std::make_shared<CpuContext>();
     auto other_context = std::make_shared<CpuContext>();
+    check(context->device() == other_context->device(), "both contexts use the same device");
     const FloatAllocation::size_type counts[]{0, 6};
     for (const auto count : counts) {
         auto result = FloatAllocation::create(context, count);
         check(result.has_value() && static_cast<bool>(*result), "allocation creation succeeds");
         check((*result)->size() == count, "allocation preserves the element count");
-        check((*result)->device() == DeviceInfo{DeviceKind::cpu, 0}, "allocation uses the CPU device");
+        check((*result)->device() == DeviceInfo{BackendKind::cpu, 0}, "allocation uses the CPU device");
+        check((*result)->device() == context->device(), "allocation reports its creating context's device");
         check((*result)->belongs_to(*context), "allocation belongs to its creating context");
         check(!(*result)->belongs_to(*other_context), "same device does not imply the same context");
     }

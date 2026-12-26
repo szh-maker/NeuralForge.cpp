@@ -12,9 +12,20 @@
 #include <neuralforge/core/precision.h>
 #include <neuralforge/data/batch.h>
 #include <neuralforge/data/tensor_dataset.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 
 namespace neuralforge {
+
+namespace detail {
+
+template<typename E, typename T, typename Target>
+concept ShuffleEngine = ChecksMatrix<E, T> && ChecksMatrix<E, Target> &&
+    requires(const E& engine, const TensorDataset<T, Target>& dataset, std::span<const std::size_t> indices) {
+        dataset.gather(engine, indices);
+    };
+
+} // namespace detail
 
 // 生成 [0, sample_count) 的随机排列。零个或一个样本不消耗随机数。
 [[nodiscard]] inline EngineResult<std::vector<std::size_t>> make_shuffled_indices(std::size_t sample_count, std::mt19937_64& rng) {
@@ -38,7 +49,7 @@ namespace neuralforge {
 // 每次调用遍历一轮，按同一组索引复制当前批次的输入和标签，保留尾批。
 // 回调参数仅在本次调用期间有效。失败时立即停止，已消耗的随机数和已完成的更新不回滚。
 template<typename Engine, TrainingValue T, typename Fn, TrainingTarget<T> Target = T>
-requires BatchCallback<Fn, T, Target>
+requires BatchCallback<Fn, T, Target> && detail::ShuffleEngine<Engine, T, Target>
 [[nodiscard]] EngineResult<void> for_each_shuffled_batch(const Engine& engine, const TensorDataset<T, Target>& dataset, std::size_t batch_size, std::mt19937_64& rng, Fn&& fn) {
     if (batch_size == 0) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});

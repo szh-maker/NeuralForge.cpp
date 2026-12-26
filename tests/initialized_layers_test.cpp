@@ -9,6 +9,7 @@
 #include <random>
 #include <utility>
 
+#include <neuralforge/core/f16.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/cpu_engine.h>
 #include <neuralforge/engine/tensor.h>
@@ -96,6 +97,39 @@ void test_parameters(const CpuEngine& cpu) {
           "do not bind non-contiguous values for in-place updates");
 }
 
+void test_parameter_aliases(const CpuEngine& cpu) {
+    const auto reject_overlap = [](const auto& result, const char* name) {
+        check(!result && result.error().code == EngineErrorCode::overlapping_write, name);
+    };
+    const auto w = take(cpu.from_host<f16>(shape(1, 1), std::array{f16{0.0001f}}));
+    const auto tied = take(Linear<f16>::create(cpu, w, w));
+    const auto model = take(Sequential<f16>::create(cpu, tied));
+    reject_overlap(tied.make_parameters(cpu), "reject duplicate weight and bias in a single layer");
+    reject_overlap(model.make_parameters(cpu), "reject duplicate parameters in a model");
+    const auto x = take(cpu.from_host<f16>(shape(1, 1), std::array{f16{-1.f}}));
+    std::array<f16, 1> y{};
+    check(take(model.parameter_values(cpu)).size() == 2 && cpu.read(take(model.forward(cpu, x)), y) && y[0] == f16{},
+          "shared values remain available for serialization and inference");
+
+    const auto base = take(cpu.zeros<float>(shape(7, 1)));
+    const auto slice = [&](std::size_t start, std::size_t count) {
+        return take(cpu.slice_view(base, 0, start, count));
+    };
+    const auto partial = take(Layer::create(cpu, slice(2, 2), slice(3, 2)));
+    reject_overlap(partial.make_parameters(cpu), "reject one shared endpoint within a layer");
+
+    const auto first = take(Layer::create(cpu, slice(2, 2), slice(4, 2)));
+    const auto last = [&](std::size_t start) {
+        return take(Layer::create(cpu, take(cpu.reshape_view(slice(start, 2), shape(1, 2))), slice(6, 1)));
+    };
+    const auto overlap = take(Model::create(cpu, first, ReLU<float>{}, last(1)));
+    reject_overlap(overlap.make_parameters(cpu), "reject overlap with a non-adjacent parameter in a previous layer");
+    const auto adjacent = take(Model::create(cpu, first, ReLU<float>{}, last(0)));
+    check(first.make_parameters(cpu) && take(adjacent.make_parameters(cpu)).size() == 4,
+          "adjacent slices in one allocation can be trained independently");
+    check(cpu.check_disjoint(base, slice(0, 0)).has_value(), "empty views have no writable elements");
+}
+
 void test_model(const CpuEngine& cpu) {
     std::mt19937_64 rng(123), replay(123);
     const auto model = take(Model::create(cpu, rng, LinearSpec{2, 4}, ReLU<float>{}, LinearSpec{4, 1}));
@@ -161,6 +195,10 @@ void test_errors(const CpuEngine& cpu) {
     constexpr auto huge = std::numeric_limits<std::size_t>::max();
     reject(Layer::create(cpu, 0, 4, Ones{}, Zeros{}, rng), EngineErrorCode::shape_mismatch, "zero input width");
     reject(Layer::create(cpu, 2, 0), EngineErrorCode::shape_mismatch, "zero output width");
+    reject(Layer::create(cpu, take(cpu.zeros<float>(shape(2, 0))), take(cpu.zeros<float>(shape(2, 1)))),
+           EngineErrorCode::shape_mismatch, "bound weights require positive input width");
+    reject(Layer::create(cpu, take(cpu.zeros<float>(shape(0, 2))), take(cpu.zeros<float>(shape(0, 1)))),
+           EngineErrorCode::shape_mismatch, "bound weights require positive output width");
     reject(Model::create(cpu, rng, LinearSpec{2, 0}, ReLU<float>{}, LinearSpec{0, 1}),
            EngineErrorCode::shape_mismatch, "zero hidden width");
     reject(Model::create(cpu, rng, LinearSpec{2, 4}, ReLU<float>{}, LinearSpec{4, 0}),
@@ -181,6 +219,7 @@ void test_errors(const CpuEngine& cpu) {
 int main() {
     const auto cpu = take(CpuEngine::create());
     test_parameters(cpu);
+    test_parameter_aliases(cpu);
     test_linear(cpu);
     test_model(cpu);
     test_mixed_layers(cpu);

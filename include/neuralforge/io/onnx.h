@@ -1,14 +1,18 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <ostream>
+#include <span>
 
 #include <neuralforge_onnx.pb.h>
+#include <neuralforge/core/shape.h>
 #include <neuralforge/engine/engine_result.h>
+#include <neuralforge/engine/tensor.h>
 #include <neuralforge/io/detail/file_io.h>
 #include <neuralforge/io/detail/onnx_graph.h>
 #include <neuralforge/io/detail/weight_io.h>
@@ -19,6 +23,9 @@ namespace neuralforge {
 
 // 生成标准 ONNX 推理图，外部端口按 [batch, features] 排列。参数内嵌在图中。
 template<typename Engine, WeightFileValue T>
+requires detail::ChecksModel<Engine, T> && requires(const Engine& engine, const Tensor<T>& tensor, std::span<T> dst) {
+    { engine.read(tensor, dst) } -> std::same_as<EngineResult<void>>;
+}
 [[nodiscard]] IOResult<void> save_model(const Engine& engine, const Sequential<T>& model, const std::filesystem::path& path) {
     return detail::try_io([&]() -> IOResult<void> {
         if (path.extension() != ".onnx") {
@@ -42,8 +49,13 @@ template<typename Engine, WeightFileValue T>
 
 // 将单输入单输出的 Gemm / Relu / Softmax 链还原为原生模型。Softmax 只支持特征轴。
 // 拒绝未知运算、分支和外部数据。
-// 还原后的 forward 仍遵循框架内部每列一个样本的布局。
+// 还原后的 forward 仍遵循每列一个样本的布局。批大小可变，纯激活链的特征数也可变。
 template<WeightFileValue T, typename Engine>
+requires detail::BuildsSequential<Engine, T> && requires(const Engine& engine, const Shape& shape, const Tensor<T>& x, std::span<const T> data) {
+    { engine.template from_host<T>(shape, data) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.transpose_view(x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.clone(x) } -> std::same_as<EngineResult<Tensor<T>>>;
+}
 [[nodiscard]] IOResult<Sequential<T>> load_model(const Engine& engine, const std::filesystem::path& path) {
     return detail::try_io([&]() -> IOResult<Sequential<T>> {
         if (!engine.valid()) {
