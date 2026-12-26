@@ -12,7 +12,7 @@ cmake --build build-release --target mnist_training --parallel
 ./build-release/mnist_training --data datasets/mnist --batch-size 64 --epochs 10
 ```
 
-`--data` 默认使用当前工作目录下的 `datasets/mnist`。批大小和轮数必须是正整数。仅训练和评估时可以在配置阶段传入 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF`，无需 JSON 依赖。
+`--data` 默认使用当前工作目录下的 `datasets/mnist`。批大小和轮数必须是正整数。仅训练和评估时可在配置阶段传入 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF`，跳过 Safetensors 权重读写功能。
 
 网络依次执行 `Linear(784, 128) → ReLU → Linear(128, 64) → ReLU → Linear(64, 10)`。最后一层的原始得分直接传给 [CrossEntropyLoss](cross-entropy-loss.md)。SGD 学习率为 0.1，初始化种子为 42，跨轮次复用的打乱随机流种子为 5489。
 

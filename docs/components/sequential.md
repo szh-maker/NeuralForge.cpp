@@ -90,7 +90,7 @@ dZ 第一行    [0, -0.021730,  0,        -0.003063]
 
 ## 小批量训练
 
-训练命令为 `xor_training [seed [batch_size]] [--shuffle shuffle_seed] [--save file]`。另有独立的推理命令 `xor_training --load file`，会跳过训练并评估已保存的参数。使用 `.safetensors` 保存权重，启用 ONNX 后可用 `.onnx` 保存网络结构和权重。旧版 `.nfw` 只支持读取。详见[文件格式和运行方法](serialization.md)。
+训练命令为 `xor_training [seed [batch_size]] [--shuffle shuffle_seed] [--save file]`。另有独立的推理命令 `xor_training --load file`，会跳过训练并评估已保存的参数。使用 `.safetensors` 读写权重，启用 ONNX 后可用 `.onnx` 读写网络结构和权重。详见[文件格式和运行方法](serialization.md)。
 
 [TensorDataset](../architecture/data-layout.md#数据集与批次遍历) 将输入和标签配对。默认每轮调用一次 `for_each_batch` 顺序分批。传入 `--shuffle` 和种子后，每轮调用一次 [`for_each_shuffled_batch`](../architecture/data-layout.md#随机分批)。权重初始化和样本打乱各用一个独立的随机数生成器。
 

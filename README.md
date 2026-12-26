@@ -8,7 +8,7 @@ NeuralForge.cpp 是一个用 C++26 编写的神经网络框架。计算核心和
 
 需要 CMake 3.30 或更高版本、支持 C++26 模式的编译器，以及提供 `std::expected` 的标准库。XOR 示例自带训练数据。
 
-下面的构建默认启用 Safetensors。CMake 会先查找本机的 nlohmann/json，缺失时下载固定版本。离线训练可加上 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF`，关闭 Safetensors 读写和旧版 NFW 加载。要离线保留这两项功能，可传入 `-DNEURALFORGE_JSON_INCLUDE_DIR=/path/to/include`，该目录下应有 `nlohmann/json.hpp`。
+默认启用 Safetensors 权重读写。仓库内置 [nlohmann/json 3.12.0](lib/nlohmann/json.hpp)，无需额外安装或联网下载。ONNX 和 Metal 默认关闭，可分别启用。
 
 在项目根目录执行以下命令。示例使用 Ninja 或 Makefiles 等单配置生成器。
 
@@ -48,7 +48,7 @@ correct 4/4
 
 ## 保存权重或导出模型
 
-保存为 Safetensors 时，文件包含权重和偏置。加载时示例先创建相同的 XOR 网络，再恢复参数。旧版 `.nfw` 文件仍可通过 `--load` 读取。
+Safetensors 文件包含权重和偏置。保存和加载都使用 `.safetensors` 扩展名。加载时示例先创建相同的 XOR 网络，再恢复参数。
 
 ```sh
 ./build/xor_training 5489 2 --shuffle 42 --save build/xor.safetensors
@@ -70,7 +70,9 @@ cmake --build build --target xor_training
 
 通过 `add_subdirectory` 引入本项目后，CPU 程序链接 `neuralforge::neuralforge` 即可。使用 `GpuEngine` 的目标链接 `neuralforge::gpu`，它已包含计算核心。
 
-默认关闭 Metal，两个目标都只提供头文件。在 macOS 上配置 `-DNEURALFORGE_ENABLE_METAL=ON` 后，`neuralforge::gpu` 会自动链接 Metal 适配器和系统框架。[构建与测试说明](docs/development/testing-and-performance.md#metal-资源测试) 包含真机测试命令。
+需要读写权重的目标链接 `neuralforge::safetensors`，并包含 `<neuralforge/io/safetensors.h>`。仅使用计算核心的目标不依赖 JSON。可用 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF` 关闭权重适配器。
+
+默认关闭 Metal，以上三个目标都只提供头文件。在 macOS 上配置 `-DNEURALFORGE_ENABLE_METAL=ON` 后，`neuralforge::gpu` 会自动链接 Metal 适配器和系统框架。[构建与测试说明](docs/development/testing-and-performance.md#metal-资源测试) 包含真机测试命令。
 
 ## 如何组装模型
 

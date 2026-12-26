@@ -20,7 +20,7 @@
 | [交叉熵与三分类训练](components/cross-entropy-loss.md) | 选择标签类型、计算多分类损失与梯度、用 Softmax 输出概率 |
 | [分类评估](components/classification-metrics.md) | 从得分取出预测类别、合并多个批次的准确率、解读混淆矩阵 |
 | [MNIST 数据加载和训练](components/mnist.md) | 从 IDX 文件加载手写数字，训练分类器并重新加载模型评估 |
-| [模型交换与权重文件](components/serialization.md) | 保存 Safetensors 权重、导入导出 ONNX、读取旧版 NFW 文件 |
+| [模型交换与权重文件](components/serialization.md) | 读写 Safetensors 权重、导入导出 ONNX 模型 |
 
 ## 当前实现范围
 

@@ -13,7 +13,6 @@
 # Local model exports and Python interop test artifacts
 *.safetensors
 *.onnx
-*.nfw
 __pycache__/
 .venv/
 

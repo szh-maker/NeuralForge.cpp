@@ -1,4 +1,4 @@
-#include <neuralforge/model/serialization.h>
+#include <neuralforge/io/safetensors.h>
 
 #include <array>
 #include <cstddef>
@@ -131,37 +131,24 @@ void test_failures(const CpuEngine& cpu, const fs::path& path) {
     reject(cpu, wider, Code::shape_mismatch, "last layer shape mismatch");
 }
 
-void test_legacy_weights(const CpuEngine& cpu, const fs::path& path) {
-    // NFW v1, float32 Linear(2, 1), W = [1.5, -2], b = [0.25].
-    constexpr char fixture[] =
-        "\x4e\x46\x57\x00\x01\x00\x02\x00\x02\x00\x00\x00\x00\x00\x00\x00"
-        "\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
-        "\x00\x00\xc0\x3f\x00\x00\x00\xc0\x01\x00\x00\x00\x00\x00\x00\x00"
-        "\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x3e\x03\x7a\xce\xe8";
-    const std::string original(fixture, sizeof(fixture) - 1);
-    const auto write = [&](const std::string& bytes) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.close();
-        check(out.good(), "write legacy fixture");
-    };
-    auto target = take(Sequential<float>::create(cpu, LinearSpec{2, 1}));
+void test_weight_extension(const CpuEngine& cpu, const fs::path& path) {
+    const auto source = model<float>(cpu, 17);
+    auto target = model<float>(cpu, 42);
     const auto handles = take(target.make_parameters(cpu));
     const auto before = snapshot(cpu, handles);
-    auto damaged = original;
-    damaged[damaged.size() - 5] ^= 1;  // Last bias byte before the checksum.
-    write(damaged);
-    const auto bad = load_weights(cpu, target, path);
-    check(!bad && bad.error().code == Code::invalid_format && snapshot(cpu, handles) == before,
-          "reject a damaged legacy file without changing parameters");
+    check(save_weights(cpu, source, path).has_value(), "prepare valid Safetensors data");
+    const auto original = file_bytes(path);
 
-    write(original);
-    const auto save = save_weights(cpu, target, path);
-    check(!save && save.error().code == Code::invalid_argument && file_bytes(path) == original,
-          "saving to .nfw cannot overwrite an existing legacy file");
-    check(load_weights(cpu, target, path) &&
-          snapshot(cpu, handles) == std::vector<std::vector<float>>{{1.5f, -2.f}, {0.25f}},
-          "restore legacy weights and bias through the compatibility header");
+    // 即使内容合法，也不能把其他扩展名的文件当作权重读写。
+    for (const auto& other : {path.parent_path() / "weights.bin", path.parent_path() / "weights"}) {
+        check(fs::copy_file(path, other), "copy valid data under a different filename");
+        const auto load = load_weights(cpu, target, other);
+        check(!load && load.error().code == Code::invalid_argument && snapshot(cpu, handles) == before,
+              "reject invalid weight extensions without changing the model");
+        const auto save = save_weights(cpu, target, other);
+        check(!save && save.error().code == Code::invalid_argument && file_bytes(other) == original,
+              "reject invalid weight extensions without replacing the file");
+    }
 }
 
 void test_file_replacement(const CpuEngine& cpu, const fs::path& path) {
@@ -237,7 +224,7 @@ int main() {
     test_round_trip<float>(cpu, path);
     test_round_trip<double>(cpu, path);
     test_failures(cpu, dir.path / "errors.safetensors");
-    test_legacy_weights(cpu, dir.path / "legacy.nfw");
+    test_weight_extension(cpu, path);
     test_file_replacement(cpu, path);
     test_layouts(cpu, path);
     test_shared_weights(cpu, path);

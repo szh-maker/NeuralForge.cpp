@@ -71,6 +71,14 @@ ReLU、Softmax 和 MSELoss 通过引擎调用五个算子。基类检查矩阵�
 
 统一入口规划为 `neuralforge/neuralforge.h`。叶子头文件不得反向包含统一入口。
 
+## 第三方依赖
+
+按功能划分 CMake 目标。每个适配器声明自己使用的依赖，单独链接计算核心 `neuralforge::neuralforge` 的程序不需要 JSON、Protobuf 或 GPU SDK。
+
+- 小型纯头文件库随仓库放在根目录的 `lib/` 下，保留上游版本和许可证。只有 `neuralforge::safetensors` 通过 `SYSTEM INTERFACE` 传递这个包含目录，供权重读写使用 [nlohmann/json 3.12.0](../../lib/nlohmann/json.hpp)（[MIT 许可证](../../lib/nlohmann/LICENSE.MIT)）。
+- 需要单独安装的大型库由对应适配器通过 `find_package` 查找。例如启用 ONNX 时才查找 Protobuf。
+- 平台后端使用系统提供的 SDK。启用 Metal 时才在 macOS 上编译 Objective-C++ 适配器并链接系统框架。
+
 ## 训练流程与实现顺序
 
 训练循环依次准备 batch、清零参数梯度、执行前向、计算损失及其梯度、执行反向、更新参数。参数值和梯度由 Parameter 组织；优化器只依赖参数接口，不依赖具体网络层。

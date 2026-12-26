@@ -4,17 +4,16 @@
 | --- | --- | --- |
 | 已创建网络，只恢复参数 | [`save_weights` 和 `load_weights`](../../include/neuralforge/io/safetensors.h) | Safetensors 命名张量 |
 | 从文件恢复顺序网络 | [`save_model` 和 `load_model<T>`](../../include/neuralforge/io/onnx.h) | ONNX 推理图和内嵌参数 |
-| 读取早期示例 | `load_weights` | NFW v1，只读 |
 
-两种新格式都支持 `f16`、`float`、`double`，要求读取类型与文件一致。文件不记录梯度、优化器状态、训练轮次和随机数状态。
+两种格式都支持 `f16`、`float`、`double`，要求读取类型与文件一致。文件不记录梯度、优化器状态、训练轮次和随机数状态。
 
 ## 构建
 
 计算核心的 CMake 目标是 `neuralforge::neuralforge`。使用 Safetensors 时链接 `neuralforge::safetensors`，使用 ONNX 时链接 `neuralforge::onnx`。两个适配器可以独立启用，都传递核心依赖。
 
-首次配置时，顶层项目开启测试或示例会默认启用 Safetensors。两者都关闭时，计算核心默认不查找或下载 JSON。用 `add_subdirectory` 引入时，两个适配器默认关闭，父项目的 `BUILD_TESTING` 不会开启本项目的测试。需要权重读写时，在引入前设置 `NEURALFORGE_ENABLE_SAFETENSORS=ON`。复用已有构建目录时，CMake 保留上次的选项值。
+首次配置默认启用 Safetensors，关闭 ONNX。通过 `add_subdirectory` 引入时默认值相同，父项目的 `BUILD_TESTING` 不会开启本项目的测试。复用已有构建目录时，CMake 保留上次的选项值。
 
-- Safetensors 通过 nlohmann/json 解析文件头。启用时 CMake 优先查找已安装的包或头文件，找不到时通过 FetchContent 获取 3.12.0。离线配置可设置 `NEURALFORGE_JSON_INCLUDE_DIR`，其下须有 `nlohmann/json.hpp`。设置 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF` 仍可训练 XOR，可执行文件会关闭 Safetensors 读写及 NFW 加载。
+- Safetensors 使用仓库内置的 [nlohmann/json 3.12.0](../../lib/nlohmann/json.hpp) 解析文件头，离线构建无需额外配置。仅链接计算核心时不会引入 JSON。设置 `-DNEURALFORGE_ENABLE_SAFETENSORS=OFF` 可关闭 Safetensors，仍能训练 XOR。
 - ONNX 默认关闭。打开 `NEURALFORGE_ENABLE_ONNX` 后需要 Protobuf C++ 库及匹配的 `protoc`。非系统安装可通过 `-DCMAKE_PREFIX_PATH=/path/to/protobuf` 指定安装前缀。
 - 构建默认用[项目内的字段定义](../../proto/neuralforge_onnx.proto)生成 C++ 代码。它使用 [ONNX 标准字段编号](https://github.com/onnx/onnx/blob/v1.17.0/onnx/onnx.proto)，只声明本适配器需要的字段。要用完整定义，可设置 `-DNEURALFORGE_ONNX_PROTO_FILE=/path/to/onnx.proto`，使用 IR 10 或更新的官方 proto2 文件。生成文件位于构建目录，包名隔离以避免和 ONNX SDK 冲突。
 
@@ -33,10 +32,13 @@ ctest --test-dir build -R '^(safetensors|serialization|onnx)_test$' --output-on-
 ./build/xor_training --load build/xor.onnx
 ```
 
-每次训练完成 400 次更新。加载时跳过训练，直接评估四个样本。示例使用 `double`，可通过下面的方式将原有 XOR 权重转换成 ONNX。
+每次训练完成 400 次更新。加载时跳过训练，直接评估四个样本。示例使用 `double`。以下函数创建相同的网络，载入上面保存的 Safetensors 权重，再导出 ONNX 模型。
 
 ```cpp
+#include <expected>
+
 #include <neuralforge/engine/cpu_engine.h>
+#include <neuralforge/io/io_result.h>
 #include <neuralforge/io/onnx.h>
 #include <neuralforge/io/safetensors.h>
 #include <neuralforge/model/sequential.h>
@@ -48,19 +50,18 @@ neuralforge::IOResult<void> convert_xor(const neuralforge::CpuEngine& cpu) {
     if (!model) {
         return std::unexpected(model.error());
     }
-    if (auto status = load_weights(cpu, *model, "xor.nfw"); !status) {
+    if (auto status = load_weights(cpu, *model, "build/xor.safetensors"); !status) {
         return status;
     }
-    if (auto status = save_weights(cpu, *model, "xor.safetensors"); !status) {
-        return status;
-    }
-    return save_model(cpu, *model, "xor.onnx");
+    return save_model(cpu, *model, "build/converted.onnx");
 }
 ```
 
-对生成的文件调用 `load_model<double>(cpu, "xor.onnx")`，成功后直接使用返回的 `Sequential<double>`。旧头文件 `model/serialization.h` 保留为权重接口的兼容入口。
+对生成的文件调用 `load_model<double>(cpu, "build/converted.onnx")`，成功后直接使用返回的 `Sequential<double>`。
 
 ## Safetensors 参数名与形状
+
+`save_weights` 和 `load_weights` 都要求文件扩展名为 `.safetensors`。其他扩展名返回 `invalid_argument`。
 
 权重键名匹配 PyTorch 默认编号的 `torch.nn.Sequential`。层编号从零开始，ReLU 和 Softmax 各占一个层位置，文件中没有对应的参数。示例的键名和形状如下。
 

@@ -1,9 +1,5 @@
 # Keep the computational core header-only. Only file adapters need third-party libraries.
-set(neuralforge_safetensors_default OFF)
-if(PROJECT_IS_TOP_LEVEL AND (BUILD_TESTING OR NEURALFORGE_BUILD_EXAMPLES))
-    set(neuralforge_safetensors_default ON)
-endif()
-option(NEURALFORGE_ENABLE_SAFETENSORS "Enable Safetensors and legacy NFW loading" ${neuralforge_safetensors_default})
+option(NEURALFORGE_ENABLE_SAFETENSORS "Enable Safetensors weight reading and writing" ON)
 option(NEURALFORGE_ENABLE_ONNX "Build the optional ONNX Protobuf adapter" OFF)
 option(NEURALFORGE_TEST_INTEROP "Run Python model exchange tests with PyTorch and ONNX Runtime" OFF)
 
@@ -17,26 +13,7 @@ if(NEURALFORGE_ENABLE_SAFETENSORS)
     target_link_libraries(neuralforge_safetensors INTERFACE neuralforge::neuralforge)
     target_compile_definitions(neuralforge_safetensors INTERFACE NEURALFORGE_WITH_SAFETENSORS=1)
 
-    find_package(nlohmann_json 3.11 CONFIG QUIET)
-    if(NOT TARGET nlohmann_json::nlohmann_json)
-        find_path(NEURALFORGE_JSON_INCLUDE_DIR nlohmann/json.hpp)
-        if(NEURALFORGE_JSON_INCLUDE_DIR)
-            if(NOT EXISTS "${NEURALFORGE_JSON_INCLUDE_DIR}/nlohmann/json.hpp")
-                message(FATAL_ERROR "NEURALFORGE_JSON_INCLUDE_DIR must contain nlohmann/json.hpp")
-            endif()
-            target_include_directories(neuralforge_safetensors SYSTEM INTERFACE "${NEURALFORGE_JSON_INCLUDE_DIR}")
-        else()
-            include(FetchContent)
-            FetchContent_Declare(nlohmann_json
-                URL https://github.com/nlohmann/json/archive/v3.12.0.tar.gz
-                URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
-                EXCLUDE_FROM_ALL)
-            FetchContent_MakeAvailable(nlohmann_json)
-        endif()
-    endif()
-    if(TARGET nlohmann_json::nlohmann_json)
-        target_link_libraries(neuralforge_safetensors INTERFACE nlohmann_json::nlohmann_json)
-    endif()
+    target_include_directories(neuralforge_safetensors SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/lib")
 endif()
 
 if(NOT NEURALFORGE_ENABLE_ONNX)

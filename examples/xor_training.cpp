@@ -104,13 +104,12 @@ int main(int argc, char** argv) {
     }
 
     const bool onnx = file.extension() == ".onnx";
-    check((file.empty() && !load_only) || onnx || file.extension() == ".safetensors" ||
-          (load_only && file.extension() == ".nfw"), "expected .safetensors or .onnx (.nfw is read-only)");
+    check((file.empty() && !load_only) || onnx || file.extension() == ".safetensors", "expected .safetensors or .onnx");
 #ifndef NEURALFORGE_WITH_ONNX
     check(!onnx, "ONNX support requires -DNEURALFORGE_ENABLE_ONNX=ON");
 #endif
 #ifndef NEURALFORGE_WITH_SAFETENSORS
-    check(file.empty() || onnx, "Safetensors and NFW support requires -DNEURALFORGE_ENABLE_SAFETENSORS=ON");
+    check(file.empty() || onnx, "Safetensors support requires -DNEURALFORGE_ENABLE_SAFETENSORS=ON");
 #endif
 
     // 初始化与样本排序使用独立随机流。打乱用的生成器跨轮次复用。
