@@ -4,6 +4,9 @@
 /cmake-build-*/
 /out/build/
 
+# Local WeChat articles
+/docs/wechat/
+
 # Local datasets. Keep the index and each dataset's setup instructions.
 /datasets/**
 !/datasets/*/
