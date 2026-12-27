@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <expected>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
@@ -40,6 +42,11 @@ class EngineBase {
     };
 
     template<typename T>
+    static constexpr bool supports_write_many = supports_storage<T> && requires(const Derived& engine, std::span<Tensor<T>> outputs, std::span<const T> values) {
+        { engine.write_many_impl(outputs, values) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<typename T>
     static constexpr bool supports_clone = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.clone_impl(input, output) } -> std::same_as<EngineResult<void>>;
     };
@@ -51,8 +58,20 @@ class EngineBase {
     };
 
     template<typename T>
+    static constexpr bool supports_gather_columns = supports_storage<T> && requires(
+        const Derived& engine, const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output
+    ) {
+        { engine.gather_columns_impl(input, indices, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<typename T>
     static constexpr bool supports_matmul = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.matmul_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<typename T>
+    static constexpr bool supports_batched_matmul = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
+        { engine.batched_matmul_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
     };
 
     template<typename T>
@@ -66,9 +85,36 @@ class EngineBase {
     };
 
     template<TrainingValue T>
+    static constexpr bool supports_argmax_columns = supports_storage<T> && supports_storage<std::size_t> && requires(
+        const Derived& engine, const Tensor<T>& scores, Tensor<std::size_t>& output
+    ) {
+        { engine.argmax_columns_impl(scores, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    static constexpr bool supports_count_correct = supports_storage<T> && supports_storage<Target> && requires(
+        const Derived& engine, const Tensor<T>& scores, const Tensor<Target>& target
+    ) {
+        { engine.count_correct_impl(scores, target) } -> std::same_as<EngineResult<std::size_t>>;
+    };
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    static constexpr bool supports_confusion_matrix = supports_storage<T> && supports_storage<Target> && supports_storage<std::size_t> && requires(
+        const Derived& engine, const Tensor<T>& scores, const Tensor<Target>& target, Tensor<std::size_t>& output
+    ) {
+        { engine.confusion_matrix_impl(scores, target, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
     static constexpr bool supports_where_positive = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.where_positive_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
     };
+
+    template<TrainingValue T>
+    static constexpr bool supports_matmul_bias = supports_matmul<T> && supports_add_column_bias<T> && supports_where_positive<T>
+        && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
+            { engine.matmul_bias_impl(input, input, input, false, output) } -> std::same_as<EngineResult<void>>;
+        };
 
     template<TrainingValue T>
     static constexpr bool supports_normalized_exp_columns = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
@@ -78,6 +124,27 @@ class EngineBase {
     template<TrainingValue T>
     static constexpr bool supports_normalized_exp_columns_backward = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.normalized_exp_columns_backward_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    static constexpr bool supports_negative_log_softmax_sum = supports_storage<T> && supports_storage<Target> && requires(
+        const Derived& engine, const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor
+    ) {
+        { engine.negative_log_softmax_sum_impl(input, target, divisor) } -> std::same_as<EngineResult<accumulator_t<T>>>;
+    };
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    static constexpr bool supports_normalized_exp_difference = supports_storage<T> && supports_storage<Target> && requires(
+        const Derived& engine, const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor, Tensor<T>& output
+    ) {
+        { engine.normalized_exp_difference_impl(input, target, divisor, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    static constexpr bool supports_log_softmax_batch = supports_storage<T> && supports_storage<Target> && requires(
+        const Derived& engine, const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor, ClassificationBatch<T>& batch
+    ) {
+        { engine.log_softmax_batch_impl(input, target, divisor, batch) } -> std::same_as<EngineResult<void>>;
     };
 
     template<TrainingValue T>
@@ -135,12 +202,24 @@ public:
     template<typename T>
     [[nodiscard]] EngineResult<void> write(Tensor<T>& output, std::span<const std::type_identity_t<T>> values) const requires supports_storage<T>;
 
+    // 按目标顺序将平铺的主机数据写入连续张量。共享区间的写入值须逐位相同，
+    // 否则返回 overlapping_write。所有检查通过后才修改存储，失败时所有目标保持原值。
+    template<typename T>
+    [[nodiscard]] EngineResult<void> write_many(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) const requires supports_write_many<T>;
+
     // 视图共享存储并持有独立布局，创建视图不会触发后端数据搬运。
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> reshape_view(const Tensor<T>& input, const Shape& target) const requires supports_storage<T>;
 
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> transpose_view(const Tensor<T>& input) const requires supports_storage<T>;
+
+    // 输出第 i 轴对应输入的 axes[i]，所有输入轴必须各出现一次。
+    template<typename T>
+    [[nodiscard]] EngineResult<Tensor<T>> permute_view(const Tensor<T>& input, std::span<const std::size_t> axes) const requires supports_storage<T>;
+
+    template<typename T>
+    [[nodiscard]] EngineResult<Tensor<T>> permute_view(const Tensor<T>& input, std::initializer_list<std::size_t> axes) const requires supports_storage<T>;
 
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> slice_view(
@@ -162,9 +241,27 @@ public:
     [[nodiscard]] EngineResult<Tensor<T>> copy_from(const EngineBase<Source, SourceContext>& source, const Tensor<T>& input) const
         requires (!std::same_as<Derived, Source> && supports_storage<T> && Engine<EngineBase<Source, SourceContext>, T>);
 
+    // 按逻辑列索引从 [M, N] 复制到独立连续的 [M, indices.size()]，保留顺序和重复列。
+    // 索引从零开始，越界返回 layout_error 并保留 index_out_of_bounds。
+    template<typename T>
+    [[nodiscard]] EngineResult<Tensor<T>> gather_columns(const Tensor<T>& input, std::span<const std::size_t> indices) const requires supports_gather_columns<T>;
+
     // 同一上下文的 (M,K) × (K,N) 视图相乘，返回独立连续的 (M,N) 张量。K 为零时结果全零。
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_matmul<T>;
+
+    // (...,M,K) × (...,K,N) → (...,M,N)，前缀为 (B) 或 (B,H)，两侧必须相同。
+    // 共享矩阵时先用 broadcast_view。返回独立连续的张量，K 为零时结果全零。
+    template<typename T>
+    [[nodiscard]] EngineResult<Tensor<T>> batched_matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_batched_matmul<T>;
+
+    // 同一上下文的 (M,K) × (K,N) 加 (M,1) 列偏置，返回独立连续的 (M,N) 张量。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T>;
+
+    // 对上述结果 Y 再执行 where_positive(Y, Y)，保留 NaN，非正值写入 +0。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> matmul_bias_positive(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T>;
 
     // 为 (M,N) 的每一列加上同一上下文的 (M,1) 偏置，返回独立连续的 (M,N) 张量。
     template<typename T>
@@ -173,6 +270,22 @@ public:
     // 对 (M,N) 的每一行求和，返回独立连续的 (M,1) 张量。N 为零时各行的和均为零。
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> sum_columns(const Tensor<T>& input) const requires supports_sum_columns<T>;
+
+    // [classes, batch] 逐列取最大值的行号，返回独立连续的 [1, batch] 张量。类别数须大于零。
+    // 并列时取最小行号。含 NaN、正无穷或全为负无穷的列返回 invalid_argument。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<std::size_t>> argmax_columns(const Tensor<T>& scores) const requires supports_argmax_columns<T>;
+
+    // 按列统计非空批次的正确预测数，允许非连续视图。得分按 argmax_columns 规则取类别。
+    // 标签约定同交叉熵。概率标签取最大值的最小行号，非法标签返回 invalid_argument。
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<std::size_t> count_correct(const Tensor<T>& scores, const Tensor<Target>& target) const requires supports_count_correct<T, Target>;
+
+    // 真实类别为行，预测类别为列。返回独立连续的 [classes, classes] 计数矩阵。
+    // 输入须非空，支持非连续视图，得分和标签约定同 count_correct。
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<Tensor<std::size_t>> confusion_matrix(const Tensor<T>& scores, const Tensor<Target>& target) const
+        requires supports_confusion_matrix<T, Target>;
 
     // 同形二维张量逐元素选择。条件为正时保留 values，非正时置零，NaN 条件原样传播。
     // 输入允许共享存储或使用非连续视图，结果为独立的连续张量。
@@ -186,6 +299,24 @@ public:
     // 从原始输入重算概率 p，逐列返回 p * (dy - dot(p, dy))。允许同形的非连续视图。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<Tensor<T>> normalized_exp_columns_backward(const Tensor<T>& input, const Tensor<T>& dy) const requires supports_normalized_exp_columns_backward<T>;
+
+    // 对非空 [classes, batch] 得分计算 -sum(target * log_softmax(input)) / divisor，除数须为正。
+    // target 为 [1, batch] 的整数类别或同形概率分布，非法标签返回 invalid_argument。
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<accumulator_t<T>> negative_log_softmax_sum(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const
+        requires supports_negative_log_softmax_sum<T, Target>;
+
+    // 逐列计算 (sum(target) * softmax(input) - target) / divisor，整数类别等价于独热标签。
+    // 支持非连续输入和标签，结果为与输入同形的独立连续张量。
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<Tensor<T>> normalized_exp_difference(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const
+        requires supports_normalized_exp_difference<T, Target>;
+
+    // 对同一批 [classes, batch] 得分联合计算负对数损失、正确数和梯度。
+    // 正除数只作用于损失和梯度。得分及标签校验、并列最大值的处理同 count_correct。
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<ClassificationBatch<T>> log_softmax_batch(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const
+        requires supports_log_softmax_batch<T, Target>;
 
     // 同形二维张量的平方差之和除以 divisor，默认返回总和。空和为零，除数必须为正。
     template<TrainingValue T>
@@ -221,6 +352,9 @@ protected:
 
     template<typename T>
     [[nodiscard]] EngineResult<void> check_matrix_pair(const Tensor<T>& a, const Tensor<T>& b) const noexcept;
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] EngineResult<void> check_class_layout(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const noexcept;
 
     template<typename T>
     [[nodiscard]] EngineResult<void> check_inplace(const Tensor<T>& dst, const Tensor<T>& src) const noexcept;
@@ -258,8 +392,19 @@ private:
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> allocate(const Shape& shape) const;
 
+    [[nodiscard]] EngineResult<void> check_kernel_size(const Shape& shape) const;
+
     template<typename T, typename Kernel>
     [[nodiscard]] EngineResult<Tensor<T>> compute_matrix(const Shape& shape, Kernel kernel) const;
+
+    template<typename T>
+    [[nodiscard]] EngineResult<Shape> matmul_shape(const Tensor<T>& left, const Tensor<T>& right) const;
+
+    template<typename T>
+    [[nodiscard]] EngineResult<void> check_column_bias(const Shape& shape, const Tensor<T>& bias) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> compute_matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias, bool positive) const;
 
     template<TrainingValue T, typename Kernel>
     [[nodiscard]] EngineResult<Tensor<T>> compute_exp_columns(const Tensor<T>& input, Kernel kernel) const;
@@ -369,6 +514,27 @@ EngineResult<void> EngineBase<Derived, Context>::check_matrix_pair(const Tensor<
     }
     if (a.layout_.shape() != b.layout_.shape()) {
         return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<void> EngineBase<Derived, Context>::check_class_layout(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const noexcept {
+    if (auto status = check_matrix(input); !status) {
+        return status;
+    }
+    if (auto status = check_matrix(target); !status) {
+        return status;
+    }
+    const auto& shape = input.layout_.shape();
+    const auto dims = shape.dimensions();
+    const auto labels = target.layout_.shape().dimensions();
+    if (labels[0] != (std::integral<Target> ? 1 : dims[0]) || labels[1] != dims[1]) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (divisor == 0 || shape.empty()) {
+        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
     }
     return {};
 }
@@ -567,6 +733,48 @@ EngineResult<void> EngineBase<Derived, Context>::write(Tensor<T>& output, std::s
 
 template<typename Derived, DeviceContext Context>
 template<typename T>
+EngineResult<void> EngineBase<Derived, Context>::write_many(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) const
+    requires supports_write_many<T> {
+    if (auto status = check_transfer<T>(outputs, values.size()); !status || values.empty()) {
+        return status;
+    }
+
+    // 连续布局的区间已由存储容量约束。只比较同一存储的交集，避免复制整批数据。
+    auto remaining = values;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto& output = outputs[i];
+        if (auto status = check_write_layout(output.layout()); !status) {
+            return status;
+        }
+        const auto start = static_cast<std::size_t>(output.layout().offset());
+        const auto size = output.layout().shape().numel();
+        auto previous = values;
+        for (const auto& other : outputs.first(i)) {
+            const auto block = previous.first(other.layout().shape().numel());
+            previous = previous.subspan(block.size());
+            if (!storage_of(output).shares_allocation(storage_of(other))) {
+                continue;
+            }
+            const auto offset = static_cast<std::size_t>(other.layout().offset());
+            const auto first = std::max(start, offset);
+            const auto end = std::min(start + size, offset + block.size());
+            if (first >= end) {
+                continue;
+            }
+            const auto a = remaining.subspan(first - start, end - first);
+            const auto b = block.subspan(first - offset, end - first);
+            if (!std::ranges::equal(std::as_bytes(a), std::as_bytes(b))) {
+                return std::unexpected(EngineError{EngineErrorCode::overlapping_write});
+            }
+        }
+        remaining = remaining.subspan(size);
+    }
+
+    return derived().write_many_impl(outputs, values);
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
 EngineResult<Tensor<T>> EngineBase<Derived, Context>::clone(const Tensor<T>& input) const requires supports_clone<T> {
     return copy_from(derived(), input);
 }
@@ -623,13 +831,21 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::copy_from(const EngineBase
 }
 
 template<typename Derived, DeviceContext Context>
-template<typename T, typename Kernel>
-EngineResult<Tensor<T>> EngineBase<Derived, Context>::compute_matrix(const Shape& shape, Kernel kernel) const {
-    // 广播视图本身可能只有一个元素，先检查内核的索引范围再分配连续输出。
+EngineResult<void> EngineBase<Derived, Context>::check_kernel_size(const Shape& shape) const {
+    // 即使实际存储只有一个元素，内核也要能索引整个逻辑矩阵。
     if constexpr (requires { context().max_kernel_elements(); }) {
         if (shape.numel() > context().max_kernel_elements()) {
             return std::unexpected(EngineError{EngineErrorCode::size_overflow});
         }
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T, typename Kernel>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::compute_matrix(const Shape& shape, Kernel kernel) const {
+    if (auto status = check_kernel_size(shape); !status) {
+        return std::unexpected(status.error());
     }
     auto output = allocate<T>(shape);
     if (!output || shape.empty()) {
@@ -643,7 +859,30 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::compute_matrix(const Shape
 
 template<typename Derived, DeviceContext Context>
 template<typename T>
-EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_matmul<T> {
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::gather_columns(const Tensor<T>& input, std::span<const std::size_t> indices) const requires supports_gather_columns<T> {
+    if (auto status = check_matrix(input); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto dims = input.layout_.shape().dimensions();
+    // 在分配输出前检查所有索引，零行矩阵也须满足列范围约束。
+    for (const auto col : indices) {
+        if (col >= dims[1]) {
+            return std::unexpected(translate(LayoutError::index_out_of_bounds));
+        }
+    }
+    const auto shape = Shape::create({dims[0], indices.size()});
+    if (!shape) {
+        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+        return std::unexpected(EngineError{code});
+    }
+    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        return derived().gather_columns_impl(input, indices, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<Shape> EngineBase<Derived, Context>::matmul_shape(const Tensor<T>& left, const Tensor<T>& right) const {
     if (auto status = check_matrix(left); !status) {
         return std::unexpected(status.error());
     }
@@ -660,12 +899,106 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul(const Tensor<T>& le
         const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
         return std::unexpected(EngineError{code});
     }
-    // 空内积的每个输出元素都为零，不能交给需要非空输入的内核。
-    if (a[1] == 0) {
-        return zeros<T>(*shape);
+    return std::move(*shape);
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_matmul<T> {
+    const auto shape = matmul_shape(left, right);
+    if (!shape) {
+        return std::unexpected(shape.error());
     }
     return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        // 空内积也要先检查输出索引上限，再分配并清零，融合偏置回退同样走此路径。
+        if (left.layout_.shape().dimensions()[1] == 0) {
+            return derived().zero_impl(output);
+        }
         return derived().matmul_impl(left, right, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::batched_matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_batched_matmul<T> {
+    for (const auto* input : {&left, &right}) {
+        if (auto status = check_access(input->storage_); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    const auto a = left.layout_.shape().dimensions();
+    const auto b = right.layout_.shape().dimensions();
+    if (a.size() != b.size() || (a.size() != 3 && a.size() != 4)) {
+        return std::unexpected(translate(LayoutError::rank_mismatch));
+    }
+    const auto prefix = a.size() - 2;
+    if (!std::ranges::equal(a.first(prefix), b.first(prefix)) || a.back() != b[prefix]) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    const auto shape = a.size() == 3 ? Shape::create({a[0], a[1], b.back()})
+                                     : Shape::create({a[0], a[1], a[2], b.back()});
+    if (!shape) {
+        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+        return std::unexpected(EngineError{code});
+    }
+    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        if (a.back() == 0) {
+            return derived().zero_impl(output);
+        }
+        return derived().batched_matmul_impl(left, right, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<void> EngineBase<Derived, Context>::check_column_bias(const Shape& shape, const Tensor<T>& bias) const {
+    if (auto status = check_matrix(bias); !status) {
+        return status;
+    }
+    const auto bias_dims = bias.layout_.shape().dimensions();
+    if (bias_dims[0] != shape.dimensions()[0] || bias_dims[1] != 1) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T> {
+    return compute_matmul_bias(left, right, bias, false);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul_bias_positive(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T> {
+    return compute_matmul_bias(left, right, bias, true);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::compute_matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias, bool positive) const {
+    const auto shape = matmul_shape(left, right);
+    if (!shape) {
+        return std::unexpected(shape.error());
+    }
+    if (auto status = check_column_bias(*shape, bias); !status) {
+        return std::unexpected(status.error());
+    }
+    // 融合内核要求三个非空、独立绑定的输入。空内积仍需加偏置。
+    if (left.layout_.shape().dimensions()[1] == 0 || left.storage_.shares_allocation(right.storage_) ||
+        left.storage_.shares_allocation(bias.storage_) || right.storage_.shares_allocation(bias.storage_)) {
+        auto product = matmul(left, right);
+        if (!product) {
+            return std::unexpected(product.error());
+        }
+        auto sum = add_column_bias(*product, bias);
+        if (!sum || !positive) {
+            return sum;
+        }
+        return where_positive(*sum, *sum);
+    }
+    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        return derived().matmul_bias_impl(left, right, bias, positive, output);
     });
 }
 
@@ -675,13 +1008,9 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::add_column_bias(const Tens
     if (auto status = check_matrix(input); !status) {
         return std::unexpected(status.error());
     }
-    if (auto status = check_matrix(bias); !status) {
-        return std::unexpected(status.error());
-    }
     const auto& shape = input.layout_.shape();
-    const auto bias_dims = bias.layout_.shape().dimensions();
-    if (bias_dims[0] != shape.dimensions()[0] || bias_dims[1] != 1) {
-        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    if (auto status = check_column_bias(shape, bias); !status) {
+        return std::unexpected(status.error());
     }
     return compute_matrix<T>(shape, [&](Tensor<T>& output) {
         return derived().add_column_bias_impl(input, bias, output);
@@ -705,6 +1034,74 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::sum_columns(const Tensor<T
     }
     return compute_matrix<T>(*output_shape, [&](Tensor<T>& output) {
         return derived().sum_columns_impl(input, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<std::size_t>> EngineBase<Derived, Context>::argmax_columns(const Tensor<T>& scores) const requires supports_argmax_columns<T> {
+    if (auto status = check_matrix(scores); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = scores.layout_.shape();
+    const auto dims = shape.dimensions();
+    if (dims[0] == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
+    }
+    if (auto status = check_kernel_size(shape); !status) {
+        return std::unexpected(status.error());
+    }
+    auto output_shape = Shape::create({1, dims[1]});
+    if (!output_shape) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+    return compute_matrix<std::size_t>(*output_shape, [&](Tensor<std::size_t>& output) {
+        return derived().argmax_columns_impl(scores, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<std::size_t> EngineBase<Derived, Context>::count_correct(const Tensor<T>& scores, const Tensor<Target>& target) const
+    requires supports_count_correct<T, Target> {
+    if (auto status = check_class_layout(scores, target); !status) {
+        return std::unexpected(status.error());
+    }
+    if (auto status = check_kernel_size(scores.layout_.shape()); !status) {
+        return std::unexpected(status.error());
+    }
+    return derived().count_correct_impl(scores, target);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<Tensor<std::size_t>> EngineBase<Derived, Context>::confusion_matrix(const Tensor<T>& scores, const Tensor<Target>& target) const
+    requires supports_confusion_matrix<T, Target> {
+    if (auto status = check_class_layout(scores, target); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& input = scores.layout_.shape();
+    if (auto status = check_kernel_size(input); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto classes = input.dimensions()[0];
+    // 广播视图的逻辑类别数可以极大。先检查 C × C 个计数的字节数，再访问标签。
+    if (classes > std::numeric_limits<std::size_t>::max() / sizeof(std::size_t) / classes) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    if constexpr (requires { derived().check_class_targets(scores, target); }) {
+        if (auto status = derived().check_class_targets(scores, target); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    const auto shape = Shape::create({classes, classes});
+    if (!shape) {
+        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+        return std::unexpected(EngineError{code});
+    }
+    // 各后端在累加前初始化独立的输出，避免设备端统计先同步读回前向结果。
+    return compute_matrix<std::size_t>(*shape, [&](Tensor<std::size_t>& output) {
+        return derived().confusion_matrix_impl(scores, target, output);
     });
 }
 
@@ -759,6 +1156,59 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::normalized_exp_columns_bac
 }
 
 template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<accumulator_t<T>> EngineBase<Derived, Context>::negative_log_softmax_sum(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const
+    requires supports_negative_log_softmax_sum<T, Target> {
+    if (auto status = check_class_layout(input, target, divisor); !status) {
+        return std::unexpected(status.error());
+    }
+    if (auto status = check_kernel_size(input.layout_.shape()); !status) {
+        return std::unexpected(status.error());
+    }
+    return derived().negative_log_softmax_sum_impl(input, target, divisor);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::normalized_exp_difference(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const
+    requires supports_normalized_exp_difference<T, Target> {
+    if (auto status = check_class_layout(input, target, divisor); !status) {
+        return std::unexpected(status.error());
+    }
+    // CPU 在分配前检查工作区和标签，设备后端可在计算内核中校验标签。
+    if constexpr (requires { derived().check_exp_difference_input(input, target); }) {
+        if (auto status = derived().check_exp_difference_input(input, target); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    return compute_matrix<T>(input.layout_.shape(), [&](Tensor<T>& output) {
+        return derived().normalized_exp_difference_impl(input, target, divisor, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<ClassificationBatch<T>> EngineBase<Derived, Context>::log_softmax_batch(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const
+    requires supports_log_softmax_batch<T, Target> {
+    if (auto status = check_class_layout(input, target, divisor); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = input.layout_.shape();
+    if (auto status = check_kernel_size(shape); !status) {
+        return std::unexpected(status.error());
+    }
+    auto gradient = allocate<T>(shape);
+    if (!gradient) {
+        return std::unexpected(gradient.error());
+    }
+    ClassificationBatch<T> batch{{}, 0, std::move(*gradient)};
+    if (auto status = derived().log_softmax_batch_impl(input, target, divisor, batch); !status) {
+        return std::unexpected(status.error());
+    }
+    return batch;
+}
+
+template<typename Derived, DeviceContext Context>
 template<TrainingValue T>
 EngineResult<accumulator_t<T>> EngineBase<Derived, Context>::squared_distance(const Tensor<T>& a, const Tensor<T>& b, std::size_t divisor) const
     requires supports_squared_distance<T> {
@@ -770,6 +1220,9 @@ EngineResult<accumulator_t<T>> EngineBase<Derived, Context>::squared_distance(co
     }
     if (a.layout_.shape().empty()) {
         return accumulator_t<T>{};
+    }
+    if (auto status = check_kernel_size(a.layout_.shape()); !status) {
+        return std::unexpected(status.error());
     }
     return derived().squared_distance_impl(a, b, divisor);
 }
@@ -844,6 +1297,18 @@ template<typename Derived, DeviceContext Context>
 template<typename T>
 EngineResult<Tensor<T>> EngineBase<Derived, Context>::transpose_view(const Tensor<T>& input) const requires supports_storage<T> {
     return transform_view(input, [](const TensorLayout& layout) { return layout.transpose(); });
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::permute_view(const Tensor<T>& input, std::span<const std::size_t> axes) const requires supports_storage<T> {
+    return transform_view(input, [axes](const TensorLayout& layout) { return layout.permute(axes); });
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::permute_view(const Tensor<T>& input, std::initializer_list<std::size_t> axes) const requires supports_storage<T> {
+    return permute_view(input, std::span<const std::size_t>{axes});
 }
 
 template<typename Derived, DeviceContext Context>

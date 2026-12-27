@@ -64,7 +64,7 @@ std::array<float, N> read(const Engine& engine, const Tensor<float>& tensor) {
 }
 
 void check_close(float actual, float expected, const char* operation) {
-    if (!std::isfinite(actual) || std::abs(actual - expected) > 1e-5f + 1e-5f * std::abs(expected)) {
+    if (!std::isfinite(actual) || !std::isfinite(expected) || std::abs(actual - expected) > 1e-5f + 1e-5f * std::abs(expected)) {
         std::fprintf(stderr, "FAIL: %s, Metal %.9g, expected %.9g\n", operation, actual, expected);
         std::exit(EXIT_FAILURE);
     }

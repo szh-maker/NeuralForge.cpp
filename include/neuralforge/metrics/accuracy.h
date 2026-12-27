@@ -1,24 +1,16 @@
 #pragma once
 
-#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <limits>
 
 #include <neuralforge/core/precision.h>
+#include <neuralforge/core/tensor_layout.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
 namespace neuralforge {
-
-namespace detail {
-
-template<typename E, typename T, typename Target>
-concept CountsCorrect = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
-    { engine.count_correct(x, y) } -> std::same_as<EngineResult<std::size_t>>;
-};
-
-} // namespace detail
 
 // 单标签分类准确率。scores 为 [classes, batch] 的原始得分或概率。
 // target 可以是 [1, batch] 的整数类别，或与 scores 同形的概率分布。
@@ -35,6 +27,9 @@ public:
     requires detail::CountsCorrect<Engine, T, Target>
     [[nodiscard]] EngineResult<void> update(const Engine& engine, const Tensor<T>& scores, const Tensor<Target>& target);
 
+    // 复用已计算的正确数，从同形梯度取得类别数和样本数，不读取梯度数据。
+    [[nodiscard]] EngineResult<void> update(const ClassificationBatch<T>& batch) noexcept;
+
     // 返回累计正确数除以样本总数。尚无样本时返回 empty_reduction。
     [[nodiscard]] EngineResult<double> compute() const noexcept;
     [[nodiscard]] std::size_t correct() const noexcept;
@@ -42,6 +37,8 @@ public:
     void reset() noexcept;
 
 private:
+    [[nodiscard]] EngineResult<void> accumulate(const Tensor<T>& matrix, std::size_t correct) noexcept;
+
     std::size_t classes_{};
     std::size_t correct_{};
     std::size_t total_{};
@@ -66,7 +63,29 @@ EngineResult<void> Accuracy<T>::update(const Engine& engine, const Tensor<T>& sc
     if (!count) {
         return std::unexpected(count.error());
     }
-    const auto dims = scores.layout().shape().dimensions();
+    return accumulate(scores, *count);
+}
+
+template<TrainingValue T>
+EngineResult<void> Accuracy<T>::update(const ClassificationBatch<T>& batch) noexcept {
+    return accumulate(batch.gradient, batch.correct);
+}
+
+template<TrainingValue T>
+EngineResult<void> Accuracy<T>::accumulate(const Tensor<T>& matrix, std::size_t correct) noexcept {
+    if (!matrix.valid()) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_tensor});
+    }
+    const auto dims = matrix.layout().shape().dimensions();
+    if (dims.size() != 2) {
+        return std::unexpected(EngineError{EngineErrorCode::layout_error, LayoutError::rank_mismatch});
+    }
+    if (dims[0] == 0 || dims[1] == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
+    }
+    if (correct > dims[1]) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
     if (classes_ != 0 && classes_ != dims[0]) {
         return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
     }
@@ -74,7 +93,7 @@ EngineResult<void> Accuracy<T>::update(const Engine& engine, const Tensor<T>& sc
         return std::unexpected(EngineError{EngineErrorCode::size_overflow});
     }
     classes_ = dims[0];
-    correct_ += *count;
+    correct_ += correct;
     total_ += dims[1];
     return {};
 }

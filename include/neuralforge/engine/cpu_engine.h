@@ -9,14 +9,14 @@
 #include <memory>
 #include <new>
 #include <span>
-#include <stdexcept>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
 #include <neuralforge/backend/cpu/cpu_allocation.h>
 #include <neuralforge/backend/cpu/cpu_context.h>
+#include <neuralforge/backend/cpu/cpu_executor.h>
 #include <neuralforge/core/f16.h>
-#include <neuralforge/core/matrix.h>
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>
@@ -24,13 +24,13 @@
 #include <neuralforge/engine/detail/cross_entropy.h>
 #include <neuralforge/engine/detail/inplace.h>
 #include <neuralforge/engine/detail/integer.h>
+#include <neuralforge/engine/detail/matmul.h>
 #include <neuralforge/engine/detail/normalized_exp.h>
 #include <neuralforge/engine/detail/transfer.h>
 #include <neuralforge/engine/engine_base.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/storage.h>
 #include <neuralforge/engine/tensor.h>
-#include <neuralforge/ops/matrix_ops.h>
 
 namespace neuralforge {
 
@@ -43,43 +43,13 @@ class CpuEngine final : public detail::EngineBase<CpuEngine, detail::CpuContext>
     friend Base;
 
 public:
-    [[nodiscard]] static EngineResult<CpuEngine> create();
-
-    // 按目标顺序将平铺的主机数据写入连续张量。共享区间的写入值须逐位相同，
-    // 否则返回 overlapping_write。所有检查通过后才修改存储，失败时所有目标保持原值。
-    template<CpuValue T>
-    [[nodiscard]] EngineResult<void> write_many(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) const;
-
-    // 按逻辑列索引从 [M, N] 复制到独立连续的 [M, indices.size()]，保留顺序和重复列。
-    // 索引从零开始，越界返回 layout_error 并保留 index_out_of_bounds。
-    template<CpuValue T>
-    [[nodiscard]] EngineResult<Tensor<T>> gather_columns(const Tensor<T>& input, std::span<const std::size_t> indices) const;
-
-    // [classes, batch] 逐列取最大值的行号，返回独立连续的 [1, batch] 张量。类别数须大于零。
-    // 并列时取最小行号。含 NaN、正无穷或全为负无穷的列返回 invalid_argument。
-    template<TrainingValue T>
-    [[nodiscard]] EngineResult<Tensor<std::size_t>> argmax_columns(const Tensor<T>& scores) const;
-
-    // 按列比较预测与真实类别，标签约定同交叉熵。概率标签按最大值确定真实类别。
-    // 正确数与混淆矩阵均要求非空输入，支持非连续视图。
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<std::size_t> count_correct(const Tensor<T>& scores, const Tensor<Target>& target) const;
-
-    // 真实类别为行，预测类别为列。返回独立连续的 [classes, classes] 计数矩阵。
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<Tensor<std::size_t>> confusion_matrix(const Tensor<T>& scores, const Tensor<Target>& target) const;
-
-    // 沿每列计算 -sum(target * log_softmax(input))，跨列求和后除以正整数 divisor。
-    // target 为 [1, batch] 的整数类别或同形概率分布，非法标签返回 invalid_argument。
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<accumulator_t<T>> negative_log_softmax_sum(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const;
-
-    // 对每列计算 (sum(target) * softmax(input) - target) / divisor，整数类别等价于独热标签。
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<Tensor<T>> normalized_exp_difference(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const;
+    // 线程数包含调用线程。默认单线程，0 返回 invalid_argument。副本共享工作线程。
+    [[nodiscard]] static EngineResult<CpuEngine> create(std::size_t threads = 1);
 
 private:
     explicit CpuEngine(std::shared_ptr<detail::CpuContext> context) noexcept;
+
+    std::shared_ptr<detail::CpuExecutor> executor_;
 
     // 以下操作由 EngineBase 在完成归属、形状与布局检查后调用。
     template<CpuValue T>
@@ -98,16 +68,34 @@ private:
     [[nodiscard]] static EngineResult<void> write_impl(Tensor<T>& output, std::span<const T> values);
 
     template<CpuValue T>
+    [[nodiscard]] static EngineResult<void> write_many_impl(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values);
+
+    template<CpuValue T>
     [[nodiscard]] static EngineResult<void> clone_impl(const Tensor<T>& input, Tensor<T>& output);
 
     template<CpuValue T>
-    [[nodiscard]] static EngineResult<void> matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output);
+    [[nodiscard]] static EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output);
+
+    template<CpuValue T, bool Batched = false>
+    [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const;
+
+    template<CpuValue T>
+    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const;
 
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> add_column_bias_impl(const Tensor<T>& input, const Tensor<T>& bias, Tensor<T>& output);
 
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> sum_columns_impl(const Tensor<T>& input, Tensor<T>& output);
+
+    template<TrainingValue T>
+    [[nodiscard]] static EngineResult<void> argmax_columns_impl(const Tensor<T>& scores, Tensor<std::size_t>& output);
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<std::size_t> count_correct_impl(const Tensor<T>& scores, const Tensor<Target>& target);
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<void> confusion_matrix_impl(const Tensor<T>& scores, const Tensor<Target>& target, Tensor<std::size_t>& output);
 
     template<TrainingValue T>
     [[nodiscard]] static EngineResult<void> where_positive_impl(const Tensor<T>& condition, const Tensor<T>& values, Tensor<T>& output);
@@ -117,6 +105,12 @@ private:
 
     template<TrainingValue T>
     [[nodiscard]] static EngineResult<void> normalized_exp_columns_backward_impl(const Tensor<T>& input, const Tensor<T>& dy, Tensor<T>& output);
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<accumulator_t<T>> negative_log_softmax_sum_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor);
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<void> normalized_exp_difference_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor, Tensor<T>& output);
 
     template<TrainingValue T>
     [[nodiscard]] static EngineResult<accumulator_t<T>> squared_distance_impl(const Tensor<T>& a, const Tensor<T>& b, std::size_t divisor);
@@ -139,16 +133,16 @@ private:
     static void copy_to_contiguous(const Tensor<T>& input, std::span<T> destination);
 
     template<CpuValue T>
-    [[nodiscard]] static auto matrix_reader(const Tensor<T>& input);
-
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<void> check_class_layout(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const;
-
-    template<TrainingValue T, TrainingTarget<T> Target>
-    [[nodiscard]] EngineResult<void> check_class_targets(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor = 1) const;
+    [[nodiscard]] static auto matrix_reader(const Tensor<T>& input, std::size_t batch = 0);
 
     template<TrainingValue T>
     [[nodiscard]] static EngineResult<void> check_exp_capacity(const Tensor<T>& input) noexcept;
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<void> check_class_targets(const Tensor<T>& scores, const Tensor<Target>& target);
+
+    template<TrainingValue T, TrainingTarget<T> Target>
+    [[nodiscard]] static EngineResult<void> check_exp_difference_input(const Tensor<T>& input, const Tensor<Target>& target);
 
     template<bool RootProbability = false, TrainingValue T, typename Transform>
     [[nodiscard]] static EngineResult<void> transform_exp_columns(const Tensor<T>& input, Tensor<T>& output, Transform transform);
@@ -161,11 +155,20 @@ inline CpuEngine::CpuEngine(std::shared_ptr<detail::CpuContext> context) noexcep
     : Base(std::move(context)) {}
 
 // 每次创建独立上下文，复制引擎共享该上下文。
-inline EngineResult<CpuEngine> CpuEngine::create() {
+inline EngineResult<CpuEngine> CpuEngine::create(std::size_t threads) {
+    if (threads == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
     try {
-        return CpuEngine(std::make_shared<detail::CpuContext>());
+        CpuEngine engine(std::make_shared<detail::CpuContext>());
+        if (threads > 1) {
+            engine.executor_ = std::make_shared<detail::CpuExecutor>(threads);
+        }
+        return engine;
     } catch (const std::bad_alloc&) {
         return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    } catch (const std::system_error&) {
+        return std::unexpected(EngineError{EngineErrorCode::initialization_failure});
     }
 }
 
@@ -189,6 +192,16 @@ EngineResult<void> CpuEngine::read_impl(const Tensor<T>& input, std::span<T> des
 template<CpuValue T>
 EngineResult<void> CpuEngine::write_impl(Tensor<T>& output, std::span<const T> values) {
     std::ranges::copy(std::as_bytes(values), std::as_writable_bytes(contiguous_span(output)).begin());
+    return {};
+}
+
+template<CpuValue T>
+EngineResult<void> CpuEngine::write_many_impl(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) {
+    for (auto& output : outputs) {
+        const auto target = contiguous_span(output);
+        std::ranges::copy(std::as_bytes(values.first(target.size())), std::as_writable_bytes(target).begin());
+        values = values.subspan(target.size());
+    }
     return {};
 }
 
@@ -219,13 +232,22 @@ void CpuEngine::copy_to_contiguous(const Tensor<T>& input, std::span<T> destinat
 }
 
 template<CpuValue T>
-auto CpuEngine::matrix_reader(const Tensor<T>& input) {
+auto CpuEngine::matrix_reader(const Tensor<T>& input, std::size_t batch) {
     const auto& handle = storage_of(input).cpu_handle();
     const auto values = std::as_const(*handle).span();
-    const auto offset = input.layout().offset();
+    auto offset = input.layout().offset();
     const auto strides = input.layout().strides();
+    // 四维张量的两个批次轴可独立置换或广播，须先从平铺编号恢复各轴坐标。
+    if (batch != 0) {
+        const auto dims = input.layout().shape().dimensions();
+        if (dims.size() == 4) {
+            offset += static_cast<std::ptrdiff_t>(batch % dims[1]) * strides[1];
+            batch /= dims[1];
+        }
+        offset += static_cast<std::ptrdiff_t>(batch) * strides[0];
+    }
     // 布局已验证所有可达地址。保留有符号步长，支持反向切片和广播。
-    return [values, offset, row_stride = strides[0], col_stride = strides[1]](std::size_t row, std::size_t col) {
+    return [values, offset, row_stride = strides[strides.size() - 2], col_stride = strides.back()](std::size_t row, std::size_t col) {
         const auto position = offset + static_cast<std::ptrdiff_t>(row) * row_stride
                                      + static_cast<std::ptrdiff_t>(col) * col_stride;
         return values[static_cast<std::size_t>(position)];
@@ -233,120 +255,83 @@ auto CpuEngine::matrix_reader(const Tensor<T>& input) {
 }
 
 template<CpuValue T>
-EngineResult<void> CpuEngine::write_many(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) const {
-    if (auto status = check_transfer<T>(outputs, values.size()); !status || values.empty()) {
-        return status;
-    }
-
-    // 连续布局的区间已由存储容量约束。只比较同一存储的交集，避免复制整批数据。
-    auto remaining = values;
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-        const auto& output = outputs[i];
-        if (auto status = check_write_layout(output.layout()); !status) {
-            return status;
-        }
-        const auto start = static_cast<std::size_t>(output.layout().offset());
-        const auto size = output.layout().shape().numel();
-        auto previous = values;
-        for (const auto& other : outputs.first(i)) {
-            const auto block = previous.first(other.layout().shape().numel());
-            previous = previous.subspan(block.size());
-            if (storage_of(output).cpu_handle() != storage_of(other).cpu_handle()) {
-                continue;
-            }
-            const auto offset = static_cast<std::size_t>(other.layout().offset());
-            const auto first = std::max(start, offset);
-            const auto end = std::min(start + size, offset + block.size());
-            if (first >= end) {
-                continue;
-            }
-            const auto a = remaining.subspan(first - start, end - first);
-            const auto b = block.subspan(first - offset, end - first);
-            if (!std::ranges::equal(std::as_bytes(a), std::as_bytes(b))) {
-                return std::unexpected(EngineError{EngineErrorCode::overlapping_write});
-            }
-        }
-        remaining = remaining.subspan(size);
-    }
-
-    for (auto& output : outputs) {
-        const auto target = contiguous_span(output);
-        std::ranges::copy(std::as_bytes(values.first(target.size())), std::as_writable_bytes(target).begin());
-        values = values.subspan(target.size());
-    }
-    return {};
-}
-
-template<CpuValue T>
-EngineResult<Tensor<T>> CpuEngine::gather_columns(const Tensor<T>& input, std::span<const std::size_t> indices) const {
-    if (auto status = check_matrix(input); !status) {
-        return std::unexpected(status.error());
-    }
-
+EngineResult<void> CpuEngine::gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) {
     const auto dims = input.layout().shape().dimensions();
-    // 在分配输出前检查所有索引，零行矩阵也须满足列范围约束。
-    for (const auto col : indices) {
-        if (col >= dims[1]) {
-            return std::unexpected(translate(LayoutError::index_out_of_bounds));
-        }
-    }
-
-    const auto shape = Shape::create({dims[0], indices.size()});
-    if (!shape) {
-        const auto code = shape.error() == ShapeError::allocation_failure
-            ? EngineErrorCode::allocation_failure
-            : EngineErrorCode::size_overflow;
-        return std::unexpected(EngineError{code});
-    }
-    auto output = zeros<T>(*shape);
-    if (!output || shape->empty()) {
-        return output;
-    }
-
     const auto input_at = matrix_reader(input);
-    auto result = contiguous_span(*output);
+    auto result = contiguous_span(output);
     std::size_t pos = 0;
     for (std::size_t row = 0; row < dims[0]; ++row) {
         for (const auto col : indices) {
             result[pos++] = input_at(row, col);
         }
     }
-    return output;
+    return {};
 }
 
 template<CpuValue T>
-EngineResult<void> CpuEngine::matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) {
+EngineResult<void> CpuEngine::batched_matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const {
+    return matmul_impl<T, true>(left, right, output);
+}
+
+template<CpuValue T, bool Batched>
+EngineResult<void> CpuEngine::matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const {
+    // 广播视图可能只占一个元素。与 Matrix 保持相同的字节数边界，在遍历前拒绝溢出。
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(T);
+    if (left.layout().shape().numel() > limit || right.layout().shape().numel() > limit) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
     const auto a = left.layout().shape().dimensions();
-    const auto b = right.layout().shape().dimensions();
+    const auto first = Batched ? a.size() - 2 : 0;
+    const auto rows = a[first];
+    const auto inner = a[first + 1];
+    const auto cols = right.layout().shape().dimensions()[first + 1];
+    const auto dst = contiguous_span(output);
+    const auto matrix_size = Batched ? rows * cols : dst.size();
+    const auto batches = Batched ? dst.size() / matrix_size : 1;
     if constexpr (detail::CheckedInteger<T>) {
-        // 与 Matrix 路径保持相同的尺寸边界，避免遍历字节数溢出的广播视图。
-        constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(T);
-        if (left.layout().shape().numel() > limit || right.layout().shape().numel() > limit) {
-            return std::unexpected(EngineError{EngineErrorCode::size_overflow});
-        }
-        return detail::checked_matmul(matrix_reader(left), matrix_reader(right), contiguous_span(output), a[0], a[1], b[1]);
-    } else {
-        try {
-            Matrix<T> lhs(a[0], a[1]);
-            Matrix<T> rhs(b[0], b[1]);
-
-            copy_to_contiguous(left, lhs.span());
-            copy_to_contiguous(right, rhs.span());
-
-            auto product = ops::matmul(lhs, rhs);
-            if (!product) {
-                const auto code = product.error() == MatrixError::size_overflow ? EngineErrorCode::size_overflow : EngineErrorCode::shape_mismatch;
-                return std::unexpected(EngineError{code});
+        for (std::size_t batch = 0; batch < batches; ++batch) {
+            const auto out = dst.subspan(batch * matrix_size, matrix_size);
+            const auto status = detail::checked_matmul(matrix_reader(left, batch), matrix_reader(right, batch), out, rows, inner, cols);
+            if (!status) {
+                return status;
             }
-
-            std::ranges::copy(product->span(), contiguous_span(output).begin());
-            return {};
-        } catch (const std::length_error&) {
-            return std::unexpected(EngineError{EngineErrorCode::size_overflow});
-        } catch (const std::bad_alloc&) {
-            return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+        }
+    } else {
+        constexpr bool tiled = std::floating_point<T> && std::same_as<T, accumulator_t<T>>;
+        const auto compute = [&](std::size_t batch, std::size_t begin, std::size_t end) noexcept {
+            const auto lhs = matrix_reader(left, batch);
+            const auto rhs = matrix_reader(right, batch);
+            const auto out = dst.subspan(batch * matrix_size, matrix_size);
+            if constexpr (tiled) {
+                if (cols == 1) {
+                    detail::tiled_matvec(lhs, rhs, out, inner);
+                } else {
+                    detail::tiled_matmul_columns(lhs, rhs, out, rows, inner, cols, begin, end);
+                }
+            } else {
+                detail::scalar_matmul(lhs, rhs, out, rows, inner, cols);
+            }
+        };
+        // 每个任务独占一张矩阵或其列块，不拆分点积。按总输出量判断阈值以免乘以 K 溢出。
+        constexpr std::size_t threshold = 4 * 1024 * 1024;
+        constexpr auto width = detail::matmul_tile_cols<T>;
+        const auto blocks = tiled ? std::max<std::size_t>(1, cols / width) : 1;
+        if (executor_ && batches * blocks > 1 && dst.size() > (threshold - 1) / inner) {
+            const auto task = [&](std::size_t i) noexcept {
+                const auto batch = Batched ? i / blocks : 0;
+                const auto block = i - batch * blocks;
+                const auto end = block + 1 == blocks ? cols : (block + 1) * width;
+                compute(batch, block * width, end);
+            };
+            if (executor_->parallel_for(batches * blocks, task)) {
+                return {};
+            }
+        }
+        for (std::size_t batch = 0; batch < batches; ++batch) {
+            compute(batch, 0, cols);
         }
     }
+    return {};
 }
 
 template<CpuValue T>
@@ -394,52 +379,11 @@ EngineResult<void> CpuEngine::sum_columns_impl(const Tensor<T>& input, Tensor<T>
     return {};
 }
 
-template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<void> CpuEngine::check_class_layout(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const {
-    if (auto status = check_matrix(input); !status) {
-        return status;
-    }
-    if (auto status = check_matrix(target); !status) {
-        return status;
-    }
-    const auto dims = input.layout().shape().dimensions();
-    const auto labels = target.layout().shape().dimensions();
-    if (labels[0] != (std::integral<Target> ? 1 : dims[0]) || labels[1] != dims[1]) {
-        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
-    }
-    if (divisor == 0 || input.layout().shape().empty()) {
-        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
-    }
-    return {};
-}
-
-template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<void> CpuEngine::check_class_targets(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const {
-    if (auto status = check_class_layout(input, target, divisor); !status) {
-        return status;
-    }
-    return detail::check_target_values(matrix_reader(target), input.layout().shape().dimensions());
-}
-
 template<TrainingValue T>
-EngineResult<Tensor<std::size_t>> CpuEngine::argmax_columns(const Tensor<T>& scores) const {
-    if (auto status = check_matrix(scores); !status) {
-        return std::unexpected(status.error());
-    }
+EngineResult<void> CpuEngine::argmax_columns_impl(const Tensor<T>& scores, Tensor<std::size_t>& output) {
     const auto dims = scores.layout().shape().dimensions();
-    if (dims[0] == 0) {
-        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
-    }
-    auto shape = Shape::create({1, dims[1]});
-    if (!shape) {
-        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
-    }
-    auto output = zeros<std::size_t>(*shape);
-    if (!output || dims[1] == 0) {
-        return output;
-    }
     const auto at = matrix_reader(scores);
-    auto result = contiguous_span(*output);
+    auto result = contiguous_span(output);
     for (std::size_t col = 0; col < dims[1]; ++col) {
         const auto best = detail::column_argmax(at, dims[0], col);
         if (!best) {
@@ -447,17 +391,19 @@ EngineResult<Tensor<std::size_t>> CpuEngine::argmax_columns(const Tensor<T>& sco
         }
         result[col] = *best;
     }
-    return output;
+    return {};
 }
 
 template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<std::size_t> CpuEngine::count_correct(const Tensor<T>& scores, const Tensor<Target>& target) const {
-    if (auto status = check_class_targets(scores, target); !status) {
+EngineResult<std::size_t> CpuEngine::count_correct_impl(const Tensor<T>& scores, const Tensor<Target>& target) {
+    const auto dims = scores.layout().shape().dimensions();
+    const auto target_at = matrix_reader(target);
+    if (auto status = detail::check_target_values(target_at, dims); !status) {
         return std::unexpected(status.error());
     }
     std::size_t correct = 0;
     const auto count = [&](std::size_t truth, std::size_t prediction) { correct += truth == prediction; };
-    const auto status = detail::visit_class_pairs(matrix_reader(scores), matrix_reader(target), scores.layout().shape().dimensions(), count);
+    const auto status = detail::visit_class_pairs(matrix_reader(scores), target_at, dims, count);
     if (!status) {
         return std::unexpected(status.error());
     }
@@ -465,36 +411,13 @@ EngineResult<std::size_t> CpuEngine::count_correct(const Tensor<T>& scores, cons
 }
 
 template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<Tensor<std::size_t>> CpuEngine::confusion_matrix(const Tensor<T>& scores, const Tensor<Target>& target) const {
-    if (auto status = check_class_layout(scores, target); !status) {
-        return std::unexpected(status.error());
-    }
+EngineResult<void> CpuEngine::confusion_matrix_impl(const Tensor<T>& scores, const Tensor<Target>& target, Tensor<std::size_t>& output) {
     const auto dims = scores.layout().shape().dimensions();
     const auto classes = dims[0];
-    // 广播视图的逻辑类别数可以极大。先检查 C × C 个计数的字节数，再访问标签。
-    if (classes > std::numeric_limits<std::size_t>::max() / sizeof(std::size_t) / classes) {
-        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
-    }
-    const auto target_at = matrix_reader(target);
-    if (auto status = detail::check_target_values(target_at, dims); !status) {
-        return std::unexpected(status.error());
-    }
-    auto shape = Shape::create({classes, classes});
-    if (!shape) {
-        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
-        return std::unexpected(EngineError{code});
-    }
-    auto output = zeros<std::size_t>(*shape);
-    if (!output) {
-        return output;
-    }
-    auto counts = contiguous_span(*output);
+    auto counts = contiguous_span(output);
+    std::ranges::fill(counts, std::size_t{});
     const auto count = [&](std::size_t truth, std::size_t prediction) { ++counts[truth * classes + prediction]; };
-    const auto status = detail::visit_class_pairs(matrix_reader(scores), target_at, dims, count);
-    if (!status) {
-        return std::unexpected(status.error());
-    }
-    return output;
+    return detail::visit_class_pairs(matrix_reader(scores), matrix_reader(target), dims, count);
 }
 
 template<TrainingValue T>
@@ -575,31 +498,34 @@ EngineResult<void> CpuEngine::transform_exp_columns(const Tensor<T>& input, Tens
 }
 
 template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<accumulator_t<T>> CpuEngine::negative_log_softmax_sum(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const {
-    if (auto status = check_class_targets(input, target, divisor); !status) {
+EngineResult<accumulator_t<T>> CpuEngine::negative_log_softmax_sum_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) {
+    const auto dims = input.layout().shape().dimensions();
+    const auto y_at = matrix_reader(target);
+    if (auto status = detail::check_target_values(y_at, dims); !status) {
         return std::unexpected(status.error());
     }
-    return detail::negative_log_softmax_sum(matrix_reader(input), matrix_reader(target), input.layout().shape().dimensions(), divisor);
+    return detail::negative_log_softmax_sum(matrix_reader(input), y_at, dims, divisor);
 }
 
 template<TrainingValue T, TrainingTarget<T> Target>
-EngineResult<Tensor<T>> CpuEngine::normalized_exp_difference(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor) const {
-    if (auto status = check_class_layout(input, target, divisor); !status) {
-        return std::unexpected(status.error());
-    }
+EngineResult<void> CpuEngine::check_class_targets(const Tensor<T>& scores, const Tensor<Target>& target) {
+    return detail::check_target_values(matrix_reader(target), scores.layout().shape().dimensions());
+}
+
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<void> CpuEngine::check_exp_difference_input(const Tensor<T>& input, const Tensor<Target>& target) {
     // 广播标签可能极大。先检查输出和单列工作区的容量，再逐个校验标签。
     if (auto status = check_exp_capacity(input); !status) {
-        return std::unexpected(status.error());
+        return status;
     }
+    return check_class_targets(input, target);
+}
+
+template<TrainingValue T, TrainingTarget<T> Target>
+EngineResult<void> CpuEngine::normalized_exp_difference_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor, Tensor<T>& output) {
     const auto y_at = matrix_reader(target);
-    if (auto status = detail::check_target_values(y_at, input.layout().shape().dimensions()); !status) {
-        return std::unexpected(status.error());
-    }
-    const auto transform = [&](auto p, std::size_t col, const auto& stats) {
+    return transform_exp_columns(input, output, [&](auto p, std::size_t col, const auto& stats) {
         detail::apply_target_difference(p, stats, [&](std::size_t row) { return y_at(row, col); }, divisor);
-    };
-    return compute_matrix<T>(input.layout().shape(), [&](Tensor<T>& output) {
-        return transform_exp_columns(input, output, transform);
     });
 }
 

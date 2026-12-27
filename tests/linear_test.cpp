@@ -16,12 +16,14 @@
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>
 #include <neuralforge/engine/cpu_engine.h>
+#include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
 namespace {
 
 using neuralforge::CpuEngine;
 using neuralforge::EngineErrorCode;
+using neuralforge::EngineResult;
 using neuralforge::LayoutError;
 using neuralforge::Linear;
 using neuralforge::LinearGradients;
@@ -37,6 +39,27 @@ static_assert(!std::is_nothrow_copy_assignable_v<Linear<float>>);
 static_assert(std::is_nothrow_move_assignable_v<Linear<float>>);
 static_assert(!std::is_nothrow_copy_assignable_v<LinearGradients<float>>);
 static_assert(std::is_nothrow_move_assignable_v<LinearGradients<float>>);
+
+// 仅实现带偏置的乘法，确保融合路径不依赖分步原语或 ReLU。
+struct BiasOnly {
+    const CpuEngine& cpu;
+    EngineResult<Tensor<float>> matmul_bias(const Tensor<float>& weight, const Tensor<float>& input, const Tensor<float>& bias) const;
+};
+
+EngineResult<Tensor<float>> BiasOnly::matmul_bias(const Tensor<float>& weight, const Tensor<float>& input, const Tensor<float>& bias) const {
+    auto product = cpu.matmul(weight, input);
+    if (!product) {
+        return product;
+    }
+    return cpu.add_column_bias(*product, bias);
+}
+
+template<typename E>
+concept HasForwardReLU = requires(const E& engine, const Linear<float>& layer, const Tensor<float>& x) {
+    layer.forward_relu(engine, x);
+};
+
+static_assert(!HasForwardReLU<CpuEngine> && !HasForwardReLU<BiasOnly>);
 
 void check(bool ok, const char* message) {
     if (!ok) {
@@ -80,6 +103,9 @@ void test_rectangular_layer(const CpuEngine& cpu) {
     check_values(cpu, grad.dx, std::array<T, 6>{-2, -2, 2, 4, 9, 12}, "input gradient");
     check_values(cpu, grad.dw, std::array<T, 6>{5, 11, 17, 11, 25, 39}, "weight gradient");
     check_values(cpu, grad.db, std::array<T, 2>{3, 7}, "bias gradient sums both samples");
+    const auto [dw, db] = take(layer.backward_parameters(cpu, x, dy));
+    check_values(cpu, dw, std::array<T, 6>{5, 11, 17, 11, 25, 39}, "weight gradient without dx");
+    check_values(cpu, db, std::array<T, 2>{3, 7}, "bias gradient without dx");
 
     auto empty = take(cpu.zeros<T>(shape(3, 0)));
     auto empty_y = take(layer.forward(cpu, empty));
@@ -88,6 +114,17 @@ void test_rectangular_layer(const CpuEngine& cpu) {
           "zero batch preserves feature counts");
     check_values(cpu, empty_grad.dw, std::array<T, 6>{}, "zero batch weight gradient");
     check_values(cpu, empty_grad.db, std::array<T, 2>{}, "zero batch bias gradient");
+}
+
+void test_fused_bias(const CpuEngine& cpu) {
+    const auto w = take(cpu.from_host<float>(shape(1, 2), std::array{2.f, -1.f}));
+    const auto b = take(cpu.from_host<float>(shape(1, 1), std::array{3.f}));
+    const auto layer = take(Linear<float>::create(cpu, w, b));
+    const auto x = take(cpu.from_host<float>(shape(2, 2), std::array{-2.f, 3.f, 1.f, 4.f}));
+    const BiasOnly engine{cpu};
+    check_values(cpu, take(layer.forward(engine, x)), std::array{-2.f, 5.f}, "fused bias preserves signed output");
+    const auto invalid = layer.forward(engine, b);
+    check(!invalid && invalid.error().code == EngineErrorCode::shape_mismatch, "propagate fused affine errors");
 }
 
 void test_assignment(const CpuEngine& cpu) {
@@ -142,22 +179,24 @@ void test_errors(const CpuEngine& cpu) {
                                                  take(cpu.zeros<float>(shape(2, 1)))));
     auto dy = take(cpu.zeros<float>(shape(2, 4)));
     auto wrong_features = take(cpu.zeros<float>(shape(3, 4)));
+    const auto check_backward_error = [&](const auto& input, const auto& gradient) {
+        const auto full = layer.backward(cpu, input, gradient);
+        const auto params = layer.backward_parameters(cpu, input, gradient);
+        check(!full && !params && full.error().code == params.error().code && full.error().layout == params.error().layout,
+              "backward paths reject invalid operands identically");
+        return full.error();
+    };
     auto y = layer.forward(cpu, wrong_features);
-    auto grad = layer.backward(cpu, wrong_features, dy);
     check(!y && y.error().code == EngineErrorCode::shape_mismatch
-          && !grad && grad.error().code == EngineErrorCode::shape_mismatch,
+          && check_backward_error(wrong_features, dy).code == EngineErrorCode::shape_mismatch,
           "square weights still require the correct input feature count");
-    auto wrong_batch = layer.backward(cpu, dy, take(cpu.zeros<float>(shape(2, 3))));
-    check(!wrong_batch && wrong_batch.error().code == EngineErrorCode::shape_mismatch,
+    check(check_backward_error(dy, take(cpu.zeros<float>(shape(2, 3)))).code == EngineErrorCode::shape_mismatch,
           "upstream gradient must match the input batch");
-    auto wrong_rows = layer.backward(cpu, dy, take(cpu.zeros<float>(shape(3, 4))));
-    check(!wrong_rows && wrong_rows.error().code == EngineErrorCode::shape_mismatch,
+    check(check_backward_error(dy, wrong_features).code == EngineErrorCode::shape_mismatch,
           "upstream gradient must match the output features");
     auto scalar = take(cpu.zeros<float>(Shape{}));
-    auto bad_input = layer.backward(cpu, scalar, dy);
-    auto bad_dy = layer.backward(cpu, dy, scalar);
-    check(!bad_input && bad_input.error().layout == LayoutError::rank_mismatch &&
-          !bad_dy && bad_dy.error().layout == LayoutError::rank_mismatch, "check both ranks before indexing");
+    check(check_backward_error(scalar, dy).layout == LayoutError::rank_mismatch &&
+          check_backward_error(dy, scalar).layout == LayoutError::rank_mismatch, "check both ranks before indexing");
 
     // This view stores only one scalar. Computing dX first would overflow its element count.
     const auto huge = std::numeric_limits<std::size_t>::max() / 2 + 1;
@@ -168,12 +207,14 @@ void test_errors(const CpuEngine& cpu) {
     check(!oversized_batch && oversized_batch.error().code == EngineErrorCode::shape_mismatch,
           "reject an oversized mismatched batch before computing dX");
     auto other = take(CpuEngine::create());
-    auto foreign = layer.backward(cpu, take(other.zeros<float>(shape(2, 4))), dy);
-    check(!foreign && foreign.error().code == EngineErrorCode::device_mismatch,
+    const auto foreign = take(other.zeros<float>(shape(2, 4)));
+    check(check_backward_error(foreign, dy).code == EngineErrorCode::device_mismatch,
           "propagate input context mismatch");
-    auto foreign_dy = layer.backward(cpu, dy, take(other.zeros<float>(shape(2, 4))));
-    check(!foreign_dy && foreign_dy.error().code == EngineErrorCode::device_mismatch,
+    check(check_backward_error(dy, foreign).code == EngineErrorCode::device_mismatch,
           "propagate gradient context mismatch");
+    const auto wrong_engine = layer.backward_parameters(other, foreign, foreign);
+    check(!wrong_engine && wrong_engine.error().code == EngineErrorCode::device_mismatch,
+          "check the weight context even without computing dx");
 }
 
 void test_finite_differences(const CpuEngine& cpu) {
@@ -228,6 +269,7 @@ int main() {
     test_rectangular_layer<float>(cpu);
     test_rectangular_layer<double>(cpu);
     test_rectangular_layer<f16>(cpu);
+    test_fused_bias(cpu);
     test_creation(cpu);
     test_assignment(cpu);
     test_errors(cpu);

@@ -18,6 +18,7 @@
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>
 #include <neuralforge/engine/cpu_engine.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
@@ -28,6 +29,7 @@ template<typename T, typename U>
 concept AcceptsTarget = requires(const CrossEntropyLoss<T>& loss, const CpuEngine& cpu, const Tensor<T>& x, const Tensor<U>& y) {
     { loss.forward(cpu, x, y) } -> std::same_as<EngineResult<accumulator_t<T>>>;
     { loss.backward(cpu, x, y) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { loss.forward_backward(cpu, x, y) } -> std::same_as<EngineResult<ClassificationBatch<T>>>;
 };
 
 static_assert(std::is_empty_v<CrossEntropyLoss<float>>);
@@ -58,6 +60,68 @@ std::array<T, N> read(const CpuEngine& cpu, const Tensor<T>& tensor) {
     return values;
 }
 
+// 仅整数标签提供融合原语，软标签走同一引擎的分步路径。
+struct BatchProbe {
+    const CpuEngine& cpu;
+    mutable std::size_t fused = 0;
+    mutable std::size_t separate = 0;
+    bool fail = false;
+
+    EngineResult<ClassificationBatch<float>> log_softmax_batch(const Tensor<float>& x, const Tensor<int>& y, std::size_t divisor) const;
+    auto negative_log_softmax_sum(const Tensor<float>& x, const auto& y, std::size_t divisor) const;
+    auto normalized_exp_difference(const Tensor<float>& x, const auto& y, std::size_t divisor) const;
+    auto count_correct(const Tensor<float>& x, const auto& y) const;
+};
+
+EngineResult<ClassificationBatch<float>> BatchProbe::log_softmax_batch(const Tensor<float>& x, const Tensor<int>& y, std::size_t divisor) const {
+    ++fused;
+    check(divisor == x.layout().shape().dimensions()[1], "pass the sample count to the batch kernel");
+    if (fail) {
+        return std::unexpected(EngineError{EngineErrorCode::execution_failure});
+    }
+    return CrossEntropyLoss<float>{}.forward_backward(cpu, x, y);
+}
+
+auto BatchProbe::negative_log_softmax_sum(const Tensor<float>& x, const auto& y, std::size_t divisor) const {
+    ++separate;
+    return cpu.negative_log_softmax_sum(x, y, divisor);
+}
+
+auto BatchProbe::normalized_exp_difference(const Tensor<float>& x, const auto& y, std::size_t divisor) const {
+    ++separate;
+    return cpu.normalized_exp_difference(x, y, divisor);
+}
+
+auto BatchProbe::count_correct(const Tensor<float>& x, const auto& y) const {
+    ++separate;
+    return cpu.count_correct(x, y);
+}
+
+void test_batch_dispatch(const CpuEngine& cpu) {
+    const CrossEntropyLoss<float> loss;
+    const auto scores = take(cpu.zeros<float>(matrix(2, 3)));
+    const auto labels = take(cpu.from_host<int>(matrix(1, 3), std::array{0, 1, 0}));
+    BatchProbe engine{cpu};
+    const auto batch = take(loss.forward_backward(engine, scores, labels));
+    check(engine.fused == 1 && engine.separate == 0, "prefer one fused call");
+    check(batch.correct == 2 && batch.loss == take(loss.forward(cpu, scores, labels)) &&
+          read<6>(cpu, batch.gradient) == read<6>(cpu, take(loss.backward(cpu, scores, labels))), "mean loss and gradient, raw count");
+
+    engine.fail = true;
+    const auto failure = loss.forward_backward(engine, scores, labels);
+    check(!failure && failure.error().code == EngineErrorCode::execution_failure && engine.fused == 2 && engine.separate == 0,
+          "a failed batch kernel is never retried");
+    const auto soft = take(cpu.from_host<float>(matrix(2, 3), std::array{0.5f, 0.25f, 1.f, 0.5f, 0.75f, 0.f}));
+    const auto fallback = take(loss.forward_backward(engine, scores, soft));
+    check(engine.fused == 2 && engine.separate == 3, "choose batch support per label type");
+    check(fallback.correct == 2 && fallback.loss == take(loss.forward(cpu, scores, soft)) &&
+          read<6>(cpu, fallback.gradient) == read<6>(cpu, take(loss.backward(cpu, scores, soft))), "soft labels and first-row ties");
+    const auto empty = take(cpu.zeros<float>(matrix(2, 0)));
+    const auto rejected = loss.forward_backward(engine, empty, labels);
+    check(!rejected && rejected.error().code == EngineErrorCode::empty_reduction && engine.fused == 2 && engine.separate == 3,
+          "validate the batch size before dispatch");
+}
+
 void test_targets(const CpuEngine& cpu) {
     const CrossEntropyLoss<double> loss;
     const auto s = matrix(3, 2);
@@ -70,6 +134,9 @@ void test_targets(const CpuEngine& cpu) {
         auto dx = take(loss.backward(cpu, x, target));
         check(dx.layout().shape() == s && dx.layout().is_contiguous(), "gradient has the logits shape");
         const auto g = read<6>(cpu, dx);
+        const auto batch = take(loss.forward_backward(cpu, x, target));
+        check(batch.correct == 1 && batch.loss == take(loss.forward(cpu, x, target)) && read<6>(cpu, batch.gradient) == g,
+              "batch results match separate reductions on strided views");
         constexpr std::array expected{-0.25, 1. / 12, 0.125, 0.25, 0.125, -1. / 3};
         for (std::size_t i = 0; i < g.size(); ++i) {
             check(std::abs(g[i] - expected[i]) < 1e-14, "divide gradients by the number of samples");
@@ -123,6 +190,9 @@ void test_precision(const CpuEngine& cpu) {
     const auto pair = matrix(2, 1);
     const auto far = take(cpu.from_host<f16>(pair, std::array<f16, 2>{-40000, 40000}));
     check(take(half.forward(cpu, far, label)) == 80000.f, "promote logits before subtraction");
+    const auto result = take(half.forward_backward(cpu, far, label));
+    check(result.loss == 80000.f && result.correct == 0 && read<2>(cpu, result.gradient) == std::array<f16, 2>{-1, 1},
+          "batch loss preserves the accumulator type");
     const auto close = take(cpu.from_host<f16>(pair, std::array<f16, 2>{0, -9}));
     const auto g = read<2>(cpu, take(half.backward(cpu, close, label)));
     const float small = 1.f / (1.f + std::exp(9.f));
@@ -215,6 +285,9 @@ void test_nonfinite(const CpuEngine& cpu) {
     check(take(loss.forward(cpu, masked, hard)) == 0 && take(loss.forward(cpu, masked, soft)) == inf,
           "only positive target mass at negative infinity gives infinite loss");
     check(read<2>(cpu, take(loss.backward(cpu, masked, soft))) == std::array{0.25f, -0.25f}, "masked gradient");
+    const auto batch = take(loss.forward_backward(cpu, masked, soft));
+    check(batch.loss == inf && batch.correct == 1 && read<2>(cpu, batch.gradient) == std::array{0.25f, -0.25f},
+          "a finite maximum allows a masked score even when the loss is infinite");
     const std::array logits{nan, inf, -inf, 0.f, 1.f, 1.f, -inf, 0.f};
     const auto x = take(cpu.from_host<float>(matrix(2, 4), logits));
     const auto ids = take(cpu.zeros<int>(matrix(1, 4)));
@@ -222,6 +295,10 @@ void test_nonfinite(const CpuEngine& cpu) {
     const auto g = read<8>(cpu, take(loss.backward(cpu, x, ids)));
     for (std::size_t i = 0; i < 3; ++i) {
         check(std::isnan(g[i]) && std::isnan(g[i + 4]), "invalid logits affect the entire column");
+        const auto scores = take(cpu.slice_view(x, 1, i, 1));
+        const auto target = take(cpu.slice_view(ids, 1, i, 1));
+        const auto invalid = loss.forward_backward(cpu, scores, target);
+        check(!invalid && invalid.error().code == EngineErrorCode::invalid_argument, "batch rejects unclassifiable scores");
     }
     check(g[3] == -0.125f && g[7] == 0.125f, "other columns retain finite gradients");
 }
@@ -233,7 +310,8 @@ void test_gradient_size(const CpuEngine& cpu) {
     constexpr auto max = std::numeric_limits<std::size_t>::max();
     const auto tall = take(cpu.broadcast_view(scalar, matrix(max / sizeof(double) + 1, 1)));
     const auto workspace = loss.backward(cpu, tall, tall);
-    check(!workspace && workspace.error().code == EngineErrorCode::size_overflow,
+    const auto training = loss.forward_backward(cpu, tall, tall);
+    check(!workspace && workspace.error().code == EngineErrorCode::size_overflow && !training && training.error().code == workspace.error().code,
           "check the column workspace before scanning broadcast probability labels");
 
     const auto batch = matrix(1, max / sizeof(float) + 1);
@@ -249,9 +327,12 @@ void test_errors(const CpuEngine& cpu) {
     const auto reject = [&](const auto& x, const auto& targets, EngineErrorCode code) {
         const auto value = loss.forward(cpu, x, targets);
         const auto grad = loss.backward(cpu, x, targets);
-        check(!value && !grad && value.error().code == code && grad.error().code == code, "reject invalid input");
+        const auto batch = loss.forward_backward(cpu, x, targets);
+        check(!value && !grad && !batch && value.error().code == code && grad.error().code == code && batch.error().code == code,
+              "reject invalid input");
         if (code == EngineErrorCode::layout_error) {
-            check(value.error().layout == LayoutError::rank_mismatch && grad.error().layout == value.error().layout,
+            check(value.error().layout == LayoutError::rank_mismatch && grad.error().layout == value.error().layout &&
+                  batch.error().layout == value.error().layout,
                   "preserve rank mismatch");
         }
     };
@@ -296,13 +377,15 @@ void test_errors(const CpuEngine& cpu) {
     const auto valid = std::move(moved_cpu);
     const auto value = loss.forward(moved_cpu, x, ids);
     const auto grad = loss.backward(moved_cpu, x, ids);
-    check(valid.valid() && !value && !grad && value.error().code == EngineErrorCode::invalid_engine &&
-          grad.error().code == EngineErrorCode::invalid_engine, "reject a moved-from engine");
+    const auto batch = loss.forward_backward(moved_cpu, x, ids);
+    check(valid.valid() && !value && !grad && !batch && value.error().code == EngineErrorCode::invalid_engine &&
+          grad.error().code == value.error().code && batch.error().code == value.error().code, "reject a moved-from engine");
 }
 } // namespace
 
 int main() {
     const auto cpu = take(CpuEngine::create());
+    test_batch_dispatch(cpu);
     test_targets(cpu);
     test_gradient(cpu);
     test_precision(cpu);

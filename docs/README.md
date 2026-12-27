@@ -11,6 +11,7 @@
 | [代码规范](development/coding-standards.md) | 泛型、header-only、命名、所有权与接口规则 |
 | [错误处理](development/error-handling.md) | expected、optional、断言的边界，以及构造失败的待决事项 |
 | [测试与优化](development/testing-and-performance.md) | 如何验证正确性，何时开始性能优化 |
+| [矩阵乘法基准](development/testing-and-performance.md#矩阵乘法基准) | 用相同输入比较 CPU 和 Metal 的延迟、吞吐量和数值误差 |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
 | [矩阵算子](components/matrix-ops.md) | 表达式、矩阵乘法、偏置广播与归约的形状和数值契约 |
 | [Storage 与引擎设计草案](components/storage.md) | CPU/GPU 统一存储、引擎访问边界、共享视图和跨设备复制例子 |
@@ -37,7 +38,7 @@
 - [Linear 全连接层](../include/neuralforge/nn/linear.h) 可按输入和输出宽度初始化，通过 CpuEngine 执行前向与反向计算，返回输入、权重和偏置的梯度。
 - [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活。[Softmax](components/softmax.md) 逐列计算类别概率和输入梯度。
 - [MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。[CrossEntropyLoss](../include/neuralforge/nn/cross_entropy_loss.h) 接收原始分类得分和类别索引或概率标签，按样本数取平均。
-- [Accuracy](../include/neuralforge/metrics/accuracy.h) 支持单批和跨批准确率。CPU 引擎可按列取最大得分的类别编号，统计正确数与混淆矩阵。
+- CPU 和 Metal 都支持按列预测类别、统计正确数和生成[混淆矩阵](components/classification-metrics.md#读取混淆矩阵)。[Accuracy](../include/neuralforge/metrics/accuracy.h) 可计算单批和跨批准确率。
 - [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
 - [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
 - [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear、ReLU 和 Softmax，支持按尺寸初始化或复用已有层。
@@ -47,7 +48,7 @@
 
 上述功能均有测试，仿射前后向公式已有多样本有限差分验证。[Storage 公共头文件](../include/neuralforge/engine/storage.h) 和 [Tensor 公共头文件](../include/neuralforge/engine/tensor.h) 均参与独立编译检查。CPU 存储例子和 [Tensor 绑定例子](../examples/tensor_binding_example.cpp) 随常规测试运行。[CPU 引擎原型](../examples/tensor_engine_design.h) 展示同步宿主读写、共享视图、独立克隆和 CPU 上下文间复制。
 
-Storage 可持有 CPU 和 Metal 分配的资源。[GpuEngine](components/storage.md#gpu-张量传输) 支持张量读写、视图、跨引擎复制和 [Metal 单精度矩阵运算](components/storage.md#metal-矩阵运算)。[Sequential 训练测试](../tests/metal_activation_test.cpp) 组合 Linear、ReLU 和 Softmax，用 MSE 计算损失和梯度，再通过 SGD 更新参数。
+Storage 可持有 CPU 和 Metal 分配的资源。[GpuEngine](components/storage.md#gpu-张量传输) 支持张量读写、视图、跨引擎复制和 [Metal 单精度矩阵运算](components/storage.md#metal-矩阵运算)。`Sequential<float>` 可在 Metal 上使用[均方误差](../tests/metal_activation_test.cpp)或[交叉熵](../tests/metal_cross_entropy_test.cpp)计算梯度，再通过 SGD 更新参数。
 
 ## 运行设计例子
 

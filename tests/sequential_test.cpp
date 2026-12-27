@@ -58,6 +58,87 @@ Shape shape(std::size_t rows, std::size_t cols) {
     return take(Shape::create({rows, cols}));
 }
 
+// 通过 CPU 模拟融合原语，统计模型在引擎边界实际发起的调用。
+struct EngineProbe {
+    const CpuEngine& cpu;
+    mutable std::size_t products = 0;
+    mutable std::size_t affine = 0;
+    mutable std::size_t affine_relu = 0;
+    mutable std::size_t selections = 0;
+
+    auto check_matrix(const Tensor<float>& x) const;
+    auto transpose_view(const Tensor<float>& x) const;
+    auto matmul(const Tensor<float>& a, const Tensor<float>& b) const;
+    auto add_column_bias(const Tensor<float>& x, const Tensor<float>& b) const;
+    auto matmul_bias(const Tensor<float>& w, const Tensor<float>& x, const Tensor<float>& b) const;
+    auto matmul_bias_positive(const Tensor<float>& w, const Tensor<float>& x, const Tensor<float>& b) const;
+    auto sum_columns(const Tensor<float>& x) const;
+    auto where_positive(const Tensor<float>& x, const Tensor<float>& dy) const;
+    auto normalized_exp_columns(const Tensor<float>& x) const;
+    auto normalized_exp_columns_backward(const Tensor<float>& x, const Tensor<float>& dy) const;
+};
+
+auto EngineProbe::check_matrix(const Tensor<float>& x) const {
+    return cpu.check_matrix(x);
+}
+
+auto EngineProbe::transpose_view(const Tensor<float>& x) const {
+    return cpu.transpose_view(x);
+}
+
+auto EngineProbe::matmul(const Tensor<float>& a, const Tensor<float>& b) const {
+    ++products;
+    return cpu.matmul(a, b);
+}
+
+auto EngineProbe::add_column_bias(const Tensor<float>& x, const Tensor<float>& b) const {
+    return cpu.add_column_bias(x, b);
+}
+
+auto EngineProbe::matmul_bias(const Tensor<float>& w, const Tensor<float>& x, const Tensor<float>& b) const {
+    ++affine;
+    auto product = cpu.matmul(w, x);
+    return product ? cpu.add_column_bias(*product, b) : std::move(product);
+}
+
+auto EngineProbe::matmul_bias_positive(const Tensor<float>& w, const Tensor<float>& x, const Tensor<float>& b) const {
+    ++affine_relu;
+    auto product = cpu.matmul(w, x);
+    if (!product) {
+        return product;
+    }
+    auto z = cpu.add_column_bias(*product, b);
+    return z ? cpu.where_positive(*z, *z) : std::move(z);
+}
+
+auto EngineProbe::sum_columns(const Tensor<float>& x) const {
+    return cpu.sum_columns(x);
+}
+
+auto EngineProbe::where_positive(const Tensor<float>& x, const Tensor<float>& dy) const {
+    ++selections;
+    return cpu.where_positive(x, dy);
+}
+
+auto EngineProbe::normalized_exp_columns(const Tensor<float>& x) const {
+    return cpu.normalized_exp_columns(x);
+}
+
+auto EngineProbe::normalized_exp_columns_backward(const Tensor<float>& x, const Tensor<float>& dy) const {
+    return cpu.normalized_exp_columns_backward(x, dy);
+}
+
+template<typename T>
+void compare_parameters(const CpuEngine& cpu, const std::vector<Tensor<T>>& actual, const std::vector<Tensor<T>>& expected) {
+    check(actual.size() == expected.size(), "parameter gradient count");
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto& dims = expected[i].layout().shape();
+        std::vector<T> a(dims.numel()), b(dims.numel());
+        check(actual[i].layout().shape() == dims && cpu.read(actual[i], a) && cpu.read(expected[i], b) && a == b,
+              "parameter gradients match full backward in shape, order and value");
+    }
+}
+
 template<typename T, std::size_t N>
 void expect(const CpuEngine& cpu, const Tensor<T>& tensor, const Shape& s,
             const std::array<T, N>& values, const char* name) {
@@ -94,6 +175,7 @@ void test_training(const CpuEngine& cpu) {
 
     // The first pass must retain its own input, activations and derivative mask.
     const auto g = take(model.backward(cpu, first, dy));
+    compare_parameters(cpu, take(model.backward_parameters(cpu, first, dy)), g.dparams);
     check(g.dparams.size() == 4, "two gradients per linear layer");
     expect(cpu, g.dx, batch, std::array<T, 4>{-1, 7, -5, -7}, "dx");
     expect(cpu, g.dparams[0], shape(3, 2), std::array<T, 6>{3, 6, -2, -4, 14, -7}, "dw1");
@@ -108,6 +190,67 @@ void test_training(const CpuEngine& cpu) {
 
     check(cpu.zero_inplace(w2).has_value(), "update shared weights");
     expect(cpu, take(model.forward(cpu, x)), batch, std::array<T, 4>{1, 1, -3, -3}, "observe updated weights");
+}
+
+void test_parameter_backward(const CpuEngine& cpu) {
+    std::mt19937_64 rng{42};
+    const auto model = take(Sequential<float>::create(cpu, rng, LinearSpec{3, 4}, ReLU<float>{}, LinearSpec{4, 2}));
+    const auto x = take(cpu.from_host<float>(shape(3, 2), std::array{1.f, -1.f, 2.f, 3.f, -2.f, 1.f}));
+    const auto dy = take(cpu.from_host<float>(shape(2, 2), std::array{1.f, 3.f, 0.f, -2.f}));
+    const auto pass = take(model.forward_train(cpu, x));
+    EngineProbe probe{cpu};
+    const auto full = take(model.backward(probe, pass, dy));
+    check(probe.products == 4, "full backward computes two dx and two dw products");
+    probe.products = 0;
+    compare_parameters(cpu, take(model.backward_parameters(probe, pass, dy)), full.dparams);
+    check(probe.products == 3, "training omits only the first dx product");
+
+    const auto prefix = take(Sequential<float>::create(cpu, rng, ReLU<float>{}, LinearSpec{3, 2}));
+    const auto cached = take(prefix.forward_train(cpu, x));
+    probe.products = 0;
+    compare_parameters(cpu, take(prefix.backward_parameters(probe, cached, dy)), take(prefix.backward(cpu, cached, dy)).dparams);
+    check(probe.products == 1, "the first linear layer can follow an activation");
+}
+
+void test_fused_forward(const CpuEngine& cpu) {
+    using Model = Sequential<float>;
+    const auto scalar = [&](float v) { return take(cpu.from_host<float>(shape(1, 1), std::array{v})); };
+    const auto layer = [&](float w, float b) { return take(Linear<float>::create(cpu, scalar(w), scalar(b))); };
+    const auto model = take(Model::create(cpu, layer(2, 0), ReLU<float>{}, layer(-1, 1), ReLU<float>{}, layer(-3, 1)));
+    const auto batch = shape(1, 5);
+    const auto x = take(cpu.from_host<float>(batch, std::array{-1.f, 0.f, 0.25f, 0.5f, 1.f}));
+    const auto dy = take(cpu.from_host<float>(batch, std::array{1.f, -1.f, 2.f, 3.f, -2.f}));
+    EngineProbe train{cpu};
+    const auto pass = take(model.forward_train(train, x));
+    check(train.products == 0 && train.affine == 1 && train.affine_relu == 2 && train.selections == 0,
+          "two hidden activations and one final bias are fused");
+    expect(cpu, pass.output, batch, std::array{-2.f, -2.f, -0.5f, 1.f, 1.f}, "fused hidden layers preserve signed output");
+    const auto reference = take(model.backward(cpu, take(model.forward_train(cpu, x)), dy));
+    const auto actual = take(model.backward(train, pass, dy));
+    expect(cpu, actual.dx, batch, std::array{0.f, 0.f, 12.f, 0.f, 0.f}, "positive, negative and zero activation masks");
+    compare_parameters(cpu, actual.dparams, reference.dparams);
+    compare_parameters(cpu, take(model.backward_parameters(train, pass, dy)), reference.dparams);
+    check(model.layers().size() == 5 && std::holds_alternative<ReLU<float>>(model.layers()[1]) &&
+          std::holds_alternative<ReLU<float>>(model.layers()[3]), "fusion preserves the original layer sequence");
+
+    // 最后一层是 ReLU 时，推理仍可融合，训练须防止可写输出与缓存共享存储。
+    const auto terminal = take(Model::from_layers(cpu, model.layers().first(4)));
+    EngineProbe inference{cpu};
+    expect(cpu, take(terminal.forward(inference, x)), batch, std::array{1.f, 1.f, 0.5f, 0.f, 0.f}, "fused inference");
+    check(inference.affine_relu == 2 && inference.affine == 0 && inference.selections == 0, "inference fuses the last ReLU");
+    EngineProbe training{cpu};
+    auto cached = take(terminal.forward_train(training, x));
+    check(training.affine_relu == 1 && training.affine == 1 && training.selections == 1, "training keeps the last ReLU separate");
+    const auto expected = take(terminal.backward(cpu, take(terminal.forward_train(cpu, x)), dy));
+    check(cpu.write(cached.output, std::array{0.f, 0.f, 0.f, 1.f, 1.f}).has_value(), "overwrite training output");
+    const auto backward = take(terminal.backward(training, cached, dy));
+    expect(cpu, backward.dx, batch, std::array{0.f, 0.f, -4.f, 0.f, 0.f}, "output writes cannot change cached ReLU signs");
+    compare_parameters(cpu, backward.dparams, expected.dparams);
+
+    EngineProbe invalid{cpu};
+    const auto bad = model.forward_train(invalid, take(cpu.zeros<float>(shape(2, 1))));
+    check(!bad && bad.error().code == EngineErrorCode::shape_mismatch && invalid.affine_relu == 1 && invalid.products == 0 &&
+          invalid.affine == 0, "propagate fusion errors without retrying");
 }
 
 void test_gradient(const CpuEngine& cpu) {
@@ -196,6 +339,7 @@ void test_softmax_training(const CpuEngine& cpu) {
     const auto dy = take(cpu.from_host<double>(batch, std::array{2., -4.}));
     const auto pass = take(rebuilt.forward_train(cpu, x));
     const auto g = take(rebuilt.backward(cpu, pass, dy));
+    compare_parameters(cpu, take(rebuilt.backward_parameters(cpu, pass, dy)), g.dparams);
     check(take(rebuilt.make_parameters(cpu)).size() == 4 && g.dparams.size() == 4, "Softmax has no parameters");
     const auto near = [&]<std::size_t N>(const Tensor<double>& tensor, const Shape& dims, const std::array<double, N>& expected, const char* name) {
         std::array<double, N> values{};
@@ -283,6 +427,8 @@ void test_pass_ownership(const CpuEngine& cpu) {
     auto pass = take(model.forward_train(cpu, x));
     const auto foreign = other.backward(cpu, pass, dy);
     check(!foreign && foreign.error().code == EngineErrorCode::invalid_argument, "reject another model's pass");
+    const auto foreign_parameters = other.backward_parameters(cpu, pass, dy);
+    check(!foreign_parameters && foreign_parameters.error().code == foreign.error().code, "parameter backward checks ownership");
     const auto shared = model;
     check(shared.backward(cpu, pass, dy).has_value(), "a model copy shares the original network");
     auto& alias = pass;
@@ -291,6 +437,8 @@ void test_pass_ownership(const CpuEngine& cpu) {
     auto moved = std::move(pass);
     const auto stale = model.backward(cpu, pass, dy);
     check(!stale && stale.error().code == EngineErrorCode::invalid_argument, "reject moved-from pass");
+    const auto stale_parameters = model.backward_parameters(cpu, pass, dy);
+    check(!stale_parameters && stale_parameters.error().code == stale.error().code, "parameter backward rejects moved-from pass");
     check(model.backward(cpu, moved, dy).has_value(), "move transfers a valid pass");
     auto assigned = take(other.forward_train(cpu, x));
     assigned = std::move(moved);
@@ -309,6 +457,9 @@ void test_activation_only(const CpuEngine& cpu) {
     auto engine = cpu;
     const auto retained = std::move(engine);
     check(take(model.make_parameters(retained)).empty() && g.dparams.empty(), "activation has no parameters");
+    check(take(model.backward_parameters(cpu, pass, dy)).empty(), "activation-only parameter gradients");
+    const auto wrong = model.backward_parameters(engine, pass, dy);
+    check(!wrong && wrong.error().code == EngineErrorCode::invalid_engine, "parameter-free models still validate backward inputs");
     const auto invalid = model.make_parameters(engine);
     check(!invalid && invalid.error().code == EngineErrorCode::invalid_engine, "validate engine even without parameters");
     expect(cpu, pass.output, s, std::array{0.f, 0.f, 2.f}, "activation-only output");
@@ -324,6 +475,7 @@ void test_inputs(const CpuEngine& cpu) {
     const auto pass = take(model.forward_train(cpu, x));
     check(pass.output.layout().shape() == shape(2, 0), "empty output preserves output features");
     const auto g = take(model.backward(cpu, pass, pass.output));
+    compare_parameters(cpu, take(model.backward_parameters(cpu, pass, pass.output)), g.dparams);
     check(g.dx.layout().shape() == shape(1, 0), "empty dx preserves input features");
     check(g.dparams.size() == 4, "empty batch gradient count");
     expect(cpu, g.dparams[0], shape(3, 1), std::array<float, 3>{}, "empty dw1");
@@ -348,8 +500,13 @@ void test_inputs(const CpuEngine& cpu) {
     check(!bad_input && bad_input.error().code == EngineErrorCode::shape_mismatch, "wrong input width");
     const auto bad_batch = model.backward(cpu, pass, wrong);
     check(!bad_batch && bad_batch.error().code == EngineErrorCode::shape_mismatch, "wrong gradient batch");
-    const auto bad_dy = model.backward(cpu, pass, take(other.zeros<float>(shape(2, 0))));
+    const auto wrong_batch = model.backward_parameters(cpu, pass, wrong);
+    check(!wrong_batch && wrong_batch.error().code == bad_batch.error().code, "parameter backward checks gradient shape");
+    const auto dy = take(other.zeros<float>(shape(2, 0)));
+    const auto bad_dy = model.backward(cpu, pass, dy);
     check(!bad_dy && bad_dy.error().code == EngineErrorCode::device_mismatch, "foreign gradient");
+    const auto foreign_dy = model.backward_parameters(cpu, pass, dy);
+    check(!foreign_dy && foreign_dy.error().code == bad_dy.error().code, "parameter backward checks gradient context");
 }
 } // namespace
 
@@ -358,6 +515,8 @@ int main() {
     test_training<float>(cpu);
     test_training<double>(cpu);
     test_training<f16>(cpu);
+    test_parameter_backward(cpu);
+    test_fused_forward(cpu);
     test_gradient(cpu);
     test_parameter_order(cpu);
     test_softmax_training(cpu);

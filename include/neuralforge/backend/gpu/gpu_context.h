@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <new>
@@ -53,22 +54,38 @@ private:
     struct State;
     using StateHandle = std::unique_ptr<State, void (*)(State*)>;
     struct Buffer;
-    using BufferHandle = std::unique_ptr<Buffer, void (*)(Buffer*)>;
+    // 批内缓存和当前分配可同时持有缓冲区，借用者只通过 GpuAllocation 访问。
+    using BufferHandle = std::shared_ptr<Buffer>;
     using BufferResult = std::expected<BufferHandle, AllocationError>;
 
     struct BufferView {
         const Buffer& buffer;
         const TensorLayout& layout;
     };
-    enum class ComputeError { size_overflow, initialization_failure, execution_failure };
+    // index_bytes 为零时标签是与得分同形的 float 权重，其他情况按整数类型读取。
+    struct TargetView {
+        BufferView values;
+        std::uint32_t index_bytes;
+        bool signed_index;
+    };
+    struct BatchTotals {
+        double weighted_loss = 0;
+        std::size_t correct = 0;
+        std::size_t total = 0;
+    };
+    enum class ComputeError { size_overflow, invalid_argument, allocation_failure, initialization_failure, execution_failure };
     using ComputeResult = std::expected<void, ComputeError>;
 
     // 每个上下文借用一张静态操作表。仅在设备提交或映射时分派，内核中没有间接调用。
     struct Operations {
         std::size_t max_kernel_elements;
         BufferResult (*allocate)(State&, std::size_t);
-        std::span<std::byte> (*map)(Buffer*, std::size_t) noexcept;
+        std::span<std::byte> (*map)(State&, Buffer*, std::size_t) noexcept;
+        ComputeResult (*with_command_batch)(State&, void*, void (*)(void*), BatchTotals*);
+        ComputeResult (*gather_columns)(State&, BufferView, std::span<const std::size_t>, std::size_t, Buffer&);
         ComputeResult (*matmul_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*matmul_bias_f32)(State&, BufferView, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*add_column_bias_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*sum_columns_f32)(State&, BufferView, Buffer&);
         ComputeResult (*where_positive_f32)(State&, BufferView, BufferView, Buffer&);
@@ -76,6 +93,13 @@ private:
         ComputeResult (*squared_distance_f32)(State&, BufferView, BufferView, std::size_t, Buffer&);
         ComputeResult (*softmax_f32)(State&, BufferView, Buffer&);
         ComputeResult (*softmax_backward_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*argmax_columns_f32)(State&, BufferView, Buffer&);
+        ComputeResult (*count_correct_f32)(State&, BufferView, TargetView, Buffer&);
+        ComputeResult (*confusion_matrix_f32)(State&, BufferView, TargetView, Buffer&);
+        ComputeResult (*negative_log_softmax_sum_f32)(State&, BufferView, TargetView, std::size_t, Buffer&);
+        ComputeResult (*normalized_exp_difference_f32)(State&, BufferView, TargetView, std::size_t, Buffer&);
+        ComputeResult (*log_softmax_batch_f32)(State&, BufferView, TargetView, std::size_t, Buffer&, float&, std::size_t&);
+        ComputeResult (*enqueue_log_softmax_batch_f32)(State&, BufferView, TargetView, Buffer&);
         ComputeResult (*add_scaled_inplace_f32)(State&, Buffer&, const TensorLayout&, BufferView, float);
     };
 
@@ -84,7 +108,7 @@ private:
     [[nodiscard]] BufferResult allocate(std::size_t bytes) const;
     [[nodiscard]] std::span<std::byte> map(Buffer* buffer, std::size_t bytes) const noexcept;
 
-    // 输入视图和输出缓冲区须属于当前上下文。命令执行期间借用，返回前完成设备访问。
+    // 输入和输出须属于当前上下文。批量提交时，后端持有命令依赖的资源直至执行完成。
     template<auto Operation, typename... Args>
     [[nodiscard]] ComputeResult run(Args&&... args) const;
 
@@ -136,7 +160,7 @@ inline GpuContext::BufferResult GpuContext::allocate(std::size_t bytes) const {
 }
 
 inline std::span<std::byte> GpuContext::map(Buffer* buffer, std::size_t bytes) const noexcept {
-    return operations_.map(buffer, bytes);
+    return operations_.map(*state_, buffer, bytes);
 }
 
 template<auto Operation, typename... Args>

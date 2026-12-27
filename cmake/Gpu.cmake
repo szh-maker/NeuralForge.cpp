@@ -22,25 +22,39 @@ find_library(NEURALFORGE_COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
 set(metal_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal")
 set(metal_common "${metal_dir}/metal_common.h")
 set(metal_kernels
+    "${metal_dir}/matmul.metal"
     "${metal_dir}/matrix_ops.metal"
+    "${metal_dir}/gather.metal"
     "${metal_dir}/activation.metal"
-    "${metal_dir}/softmax.metal")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_common}" ${metal_kernels})
+    "${metal_dir}/softmax.metal"
+    "${metal_dir}/classification.metal"
+    "${metal_dir}/cross_entropy.metal")
+set(simdgroup_kernel "${metal_dir}/matmul_simdgroup.metal")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_common}" ${metal_kernels} "${simdgroup_kernel}")
 
 file(READ "${metal_common}" common_source)
 string(REGEX REPLACE "(^|\n)[ \t]*#[ \t]*pragma[ \t]+once[ \t]*[\r\n]*" "\\1"
-    neuralforge_matrix_source "${common_source}")
-string(APPEND neuralforge_matrix_source "\n")
-foreach(kernel_path IN LISTS metal_kernels)
-    file(READ "${kernel_path}" kernel_source)
-    string(REGEX REPLACE "(^|\n)[ \t]*#[ \t]*include[ \t]*\"metal_common[.]h\"[ \t]*[\r\n]*" "\\1"
-        kernel_source "${kernel_source}")
-    string(APPEND neuralforge_matrix_source "${kernel_source}\n")
-endforeach()
+    common_source "${common_source}")
+
+function(neuralforge_embed_metal output)
+    set(source "${common_source}\n")
+    foreach(kernel_path IN LISTS ARGN)
+        file(READ "${kernel_path}" kernel_source)
+        string(REGEX REPLACE "(^|\n)[ \t]*#[ \t]*include[ \t]*\"metal_common[.]h\"[ \t]*[\r\n]*" "\\1"
+            kernel_source "${kernel_source}")
+        string(APPEND source "${kernel_source}\n")
+    endforeach()
+    set("${output}" "${source}" PARENT_SCOPE)
+endfunction()
+
+# Devices without SIMD-group matrix instructions still compile the base library.
+neuralforge_embed_metal(neuralforge_matrix_source ${metal_kernels})
+neuralforge_embed_metal(neuralforge_simdgroup_source "${simdgroup_kernel}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/metal/matrix_source.h" CONTENT [=[
 #pragma once
 namespace neuralforge::detail {
 inline constexpr char matrix_source[] = R"metal(@neuralforge_matrix_source@)metal";
+inline constexpr char simdgroup_source[] = R"metal(@neuralforge_simdgroup_source@)metal";
 }
 ]=] @ONLY)
 
@@ -48,6 +62,9 @@ if(neuralforge_build_tests)
     # Check each translation unit and the exact source sent to newLibraryWithSource.
     set(embedded_shader "${CMAKE_CURRENT_BINARY_DIR}/metal/embedded.metal")
     file(CONFIGURE OUTPUT "${embedded_shader}" CONTENT "@neuralforge_matrix_source@" @ONLY)
+    set(embedded_simdgroup "${CMAKE_CURRENT_BINARY_DIR}/metal/embedded_simdgroup.metal")
+    file(CONFIGURE OUTPUT "${embedded_simdgroup}" CONTENT "@neuralforge_simdgroup_source@" @ONLY)
+    set(shader_checks ${metal_kernels} "${embedded_shader}" "${simdgroup_kernel}" "${embedded_simdgroup}")
     set(NEURALFORGE_METAL_COMPILER "" CACHE FILEPATH "Optional path to metal for the shader syntax test")
     if(NEURALFORGE_METAL_COMPILER)
         set(metal_command "${NEURALFORGE_METAL_COMPILER}")
@@ -59,7 +76,7 @@ if(neuralforge_build_tests)
     endif()
     add_test(NAME metal_source_test COMMAND ${metal_command}
         -fsyntax-only -fno-fast-math "-fmodules-cache-path=${CMAKE_CURRENT_BINARY_DIR}/metal/cache"
-        ${metal_kernels} "${embedded_shader}")
+        ${shader_checks})
     if(NOT NEURALFORGE_METAL_COMPILER)
         set_tests_properties(metal_source_test PROPERTIES
             SKIP_REGULAR_EXPRESSION "missing Metal Toolchain|unable to find utility \"metal\"")

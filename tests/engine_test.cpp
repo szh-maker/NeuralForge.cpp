@@ -167,14 +167,27 @@ concept HasStep = requires(const E& engine, const neuralforge::SGD<T>& optimizer
     optimizer.step(engine, p);
 };
 
-template<typename E, typename Target>
-concept HasCrossEntropy = requires(const E& engine, const Tensor<float>& x, const Tensor<Target>& y) {
-    neuralforge::CrossEntropyLoss<float>{}.forward(engine, x, y);
+template<typename E, typename T, typename Target>
+concept HasCrossEntropy = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
+    { neuralforge::CrossEntropyLoss<T>{}.forward(engine, x, y) } -> std::same_as<EngineResult<neuralforge::accumulator_t<T>>>;
+    { neuralforge::CrossEntropyLoss<T>{}.backward(engine, x, y) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { neuralforge::CrossEntropyLoss<T>{}.forward_backward(engine, x, y) } -> std::same_as<EngineResult<neuralforge::ClassificationBatch<T>>>;
 };
 
-template<typename E>
-concept HasAccuracy = requires(const E& engine, const Tensor<float>& x, const Tensor<int>& y) {
-    neuralforge::Accuracy<float>{}.forward(engine, x, y);
+template<typename E, typename T>
+concept HasArgmax = requires(const E& engine, const Tensor<T>& x) {
+    { engine.argmax_columns(x) } -> std::same_as<EngineResult<Tensor<std::size_t>>>;
+};
+
+template<typename E, typename T, typename Target>
+concept HasConfusionMatrix = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
+    { engine.confusion_matrix(x, y) } -> std::same_as<EngineResult<Tensor<std::size_t>>>;
+};
+
+template<typename E, typename T, typename Target>
+concept HasAccuracy = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
+    { neuralforge::Accuracy<T>{}.forward(engine, x, y) } -> std::same_as<EngineResult<double>>;
+    { neuralforge::Accuracy<T>{}.update(engine, x, y) } -> std::same_as<EngineResult<void>>;
 };
 
 using Dataset = neuralforge::TensorDataset<float, int>;
@@ -182,17 +195,17 @@ using Callback = EngineResult<void>(const Tensor<float>&, const Tensor<int>&);
 
 template<typename E>
 concept HasGather = requires(const E& engine, const Dataset& data) {
-    data.gather(engine, {});
+    { data.gather(engine, {}) } -> std::same_as<EngineResult<Dataset>>;
 };
 
 template<typename E>
 concept HasShuffle = requires(const E& engine, const Dataset& data, std::mt19937_64& rng, Callback& fn) {
-    neuralforge::for_each_shuffled_batch(engine, data, 1, rng, fn);
+    { neuralforge::for_each_shuffled_batch(engine, data, 1, rng, fn) } -> std::same_as<EngineResult<void>>;
 };
 
 template<typename E>
 concept HasSplit = requires(const E& engine, const Dataset& data, std::mt19937_64& rng) {
-    neuralforge::train_test_split(engine, data, 1, rng);
+    { neuralforge::train_test_split(engine, data, 1, rng) } -> std::same_as<EngineResult<std::pair<Dataset, Dataset>>>;
 };
 
 static_assert(HasLinearForward<CpuEngine, double> && HasLinearForward<GpuEngine, float>);
@@ -200,12 +213,23 @@ static_assert(HasLinearForward<ForwardOnly, float> && !HasLinearBackward<Forward
 static_assert(!HasLinearForward<GpuEngine, double> && !HasLinearForward<TransferOnly<CpuContext>, float>);
 static_assert(HasTrainingPass<GpuEngine, float> && !HasTrainingPass<GpuEngine, double>);
 static_assert(HasStep<GpuEngine, float> && !HasStep<GpuEngine, double>);
-static_assert(HasCrossEntropy<CpuEngine, int> && HasCrossEntropy<CpuEngine, float>);
-static_assert(!HasCrossEntropy<GpuEngine, int> && !HasCrossEntropy<GpuEngine, float>);
-static_assert(HasAccuracy<CpuEngine> && !HasAccuracy<GpuEngine>);
-static_assert(HasGather<CpuEngine> && !HasGather<GpuEngine>);
-static_assert(HasShuffle<CpuEngine> && !HasShuffle<GpuEngine>);
-static_assert(HasSplit<CpuEngine> && !HasSplit<GpuEngine>);
+static_assert(HasCrossEntropy<CpuEngine, float, int> && HasCrossEntropy<CpuEngine, float, float>);
+static_assert(HasCrossEntropy<CpuEngine, double, double> && HasCrossEntropy<CpuEngine, neuralforge::f16, int>);
+static_assert(HasCrossEntropy<GpuEngine, float, int> && HasCrossEntropy<GpuEngine, float, float>);
+static_assert(!HasCrossEntropy<GpuEngine, double, int> && !HasCrossEntropy<GpuEngine, neuralforge::f16, int>);
+static_assert(!HasCrossEntropy<GpuEngine, float, bool> && !HasCrossEntropy<TransferOnly<CpuContext>, float, float>);
+static_assert(HasArgmax<CpuEngine, double> && HasArgmax<GpuEngine, float> && !HasArgmax<TransferOnly<CpuContext>, float>);
+static_assert(!HasArgmax<GpuEngine, double> && !HasArgmax<GpuEngine, neuralforge::f16> && !HasArgmax<GpuEngine, int>);
+static_assert(HasConfusionMatrix<CpuEngine, double, int> && HasConfusionMatrix<CpuEngine, neuralforge::f16, neuralforge::f16>);
+static_assert(HasConfusionMatrix<GpuEngine, float, int> && HasConfusionMatrix<GpuEngine, float, float>);
+static_assert(!HasConfusionMatrix<TransferOnly<CpuContext>, float, float>);
+static_assert(HasAccuracy<CpuEngine, double, int> && HasAccuracy<CpuEngine, neuralforge::f16, neuralforge::f16>);
+static_assert(HasAccuracy<GpuEngine, float, int> && HasAccuracy<GpuEngine, float, float>);
+static_assert(!HasAccuracy<GpuEngine, double, int> && !HasAccuracy<GpuEngine, neuralforge::f16, int>);
+static_assert(!HasAccuracy<GpuEngine, float, bool> && !HasAccuracy<TransferOnly<CpuContext>, float, float>);
+static_assert(HasGather<CpuEngine> && HasGather<GpuEngine> && !HasGather<TransferOnly<CpuContext>>);
+static_assert(HasShuffle<CpuEngine> && HasShuffle<GpuEngine> && !HasShuffle<TransferOnly<CpuContext>>);
+static_assert(HasSplit<CpuEngine> && HasSplit<GpuEngine> && !HasSplit<TransferOnly<CpuContext>>);
 static_assert(requires(const GpuEngine& engine, const Dataset& data, Callback& fn) {
     data.subset(engine, 0, 1);
     neuralforge::for_each_batch(engine, data, 1, fn);
@@ -256,8 +280,16 @@ void test_reduction_validation(const CpuEngine& cpu, const CpuEngine& other) {
     const auto reject = [&](const Tensor<float>& rhs, EngineErrorCode code) {
         const auto distance = cpu.squared_distance(*input, rhs, 0);
         const auto gradient = cpu.normalized_exp_columns_backward(*input, rhs);
+        const auto loss = cpu.negative_log_softmax_sum(*input, rhs, 0);
+        const auto difference = cpu.normalized_exp_difference(*input, rhs, 0);
+        const auto correct = cpu.count_correct(*input, rhs);
+        const auto confusion = cpu.confusion_matrix(*input, rhs);
         check(!distance && distance.error().code == code, "validate both operands before the divisor");
         check(!gradient && gradient.error().code == code, "validate both operands before the row count");
+        check(!loss && !difference && loss.error().code == code && difference.error().code == code,
+              "validate logits and targets before the cross entropy reduction");
+        check(!correct && !confusion && correct.error().code == code && confusion.error().code == code,
+              "validate scores and targets before counting");
     };
     reject(*foreign, EngineErrorCode::device_mismatch);
     reject(*transposed, EngineErrorCode::shape_mismatch);

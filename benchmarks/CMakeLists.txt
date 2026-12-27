@@ -1,0 +1,191 @@
+add_executable(matmul_benchmark matmul_benchmark.cpp)
+target_link_libraries(matmul_benchmark PRIVATE neuralforge::gpu)
+target_include_directories(matmul_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+if(NEURALFORGE_ENABLE_METAL)
+    target_compile_definitions(neuralforge_metal PRIVATE NEURALFORGE_METAL_BENCHMARK=1)
+endif()
+target_compile_definitions(matmul_benchmark PRIVATE
+    NEURALFORGE_BENCHMARK_BUILD="$<CONFIG> ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}")
+
+if(neuralforge_build_tests)
+    add_executable(benchmark_test ../tests/benchmark_test.cpp)
+    target_include_directories(benchmark_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(benchmark_test PRIVATE neuralforge::neuralforge)
+    add_test(NAME benchmark_test COMMAND benchmark_test)
+
+    add_executable(metal_matmul_probe_test ../tests/metal_matmul_probe_test.cpp)
+    target_include_directories(metal_matmul_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+    target_link_libraries(metal_matmul_probe_test PRIVATE neuralforge::neuralforge)
+    add_test(NAME metal_matmul_probe_test COMMAND metal_matmul_probe_test)
+
+    set(smoke_args --shape 7x67x19 --shape 17x67x19 --layout all --warmup 1 --iterations 2)
+    set(epilogue_args --shape 33x17x65 --layout all --epilogue all --ops-per-sample 3 --warmup 1 --iterations 2)
+    set(batch_args --shape 17x7x33 --layout all --warmup 0 --iterations 2)
+    add_test(NAME matmul_benchmark_cpu COMMAND matmul_benchmark --backend cpu ${smoke_args})
+    add_test(NAME matmul_benchmark_group COMMAND matmul_benchmark --backend cpu ${smoke_args} --ops-per-sample 3 --threads 2)
+    add_test(NAME matmul_benchmark_parallel COMMAND matmul_benchmark --shape 128x513x65 --iterations 2 --warmup 0 --threads 4)
+    add_test(NAME matmul_benchmark_epilogues COMMAND matmul_benchmark --backend cpu ${epilogue_args})
+    add_test(NAME matmul_benchmark_batch COMMAND matmul_benchmark --batch 3 ${batch_args})
+    add_test(NAME matmul_benchmark_heads COMMAND matmul_benchmark --batch 2x3 --ops-per-sample 2 ${batch_args})
+    add_test(NAME matmul_benchmark_attention COMMAND matmul_benchmark --batch 1x1 --warmup 0 --iterations 1)
+    set_tests_properties(matmul_benchmark_attention PROPERTIES PASS_REGULAR_EXPRESSION
+        "batch=1 +heads=1[^\r\n]*[\r\n]+[^\r\n]*[\r\n]+cpu +contiguous +128 +64 +128 +[^\r\n]*[\r\n]+cpu +contiguous +128 +128 +64 +")
+    add_test(NAME matmul_benchmark_linear COMMAND matmul_benchmark --linear --shape 7x17x19 --warmup 0 --iterations 1)
+    # Distinct M, K and N expose mistakes in the two gradient products.
+    string(CONCAT linear_rows
+        "cpu +contiguous +7 +17 +19 +[^\r\n]* +bias *[\r\n]+"
+        "cpu +contiguous +7 +17 +19 +[^\r\n]* +bias-relu *[\r\n]+"
+        "cpu +transpose-left +17 +7 +19 +[^\r\n]* +none *[\r\n]+"
+        "cpu +transpose-right +7 +19 +17 +[^\r\n]* +none")
+    set_tests_properties(matmul_benchmark_linear PROPERTIES PASS_REGULAR_EXPRESSION "${linear_rows}")
+    add_test(NAME matmul_benchmark_invalid_threads COMMAND matmul_benchmark --threads 0)
+    add_test(NAME matmul_benchmark_invalid_group COMMAND matmul_benchmark --ops-per-sample 0)
+    add_test(NAME matmul_benchmark_invalid_shape COMMAND matmul_benchmark --shape 7x0x19)
+    add_test(NAME matmul_benchmark_invalid_kernel COMMAND matmul_benchmark --backend metal --kernel unknown)
+    add_test(NAME matmul_benchmark_cpu_kernel COMMAND matmul_benchmark --backend cpu --kernel all --shape 7x3x5)
+    add_test(NAME matmul_benchmark_cpu_profile COMMAND matmul_benchmark --backend cpu --profile --shape 7x3x5)
+    add_test(NAME matmul_benchmark_cpu_schedule COMMAND matmul_benchmark --backend cpu --schedule all --shape 7x3x5)
+    add_test(NAME matmul_benchmark_invalid_schedule COMMAND matmul_benchmark --backend metal --schedule unknown)
+    add_test(NAME matmul_benchmark_command_without_schedule COMMAND matmul_benchmark --backend metal --ops-per-command 1)
+    add_test(NAME matmul_benchmark_command_merged COMMAND matmul_benchmark --backend metal --schedule merged --ops-per-command 8)
+    add_test(NAME matmul_benchmark_command_zero COMMAND matmul_benchmark --backend metal --schedule sync --ops-per-command 0)
+    add_test(NAME matmul_benchmark_command_oversize COMMAND matmul_benchmark --backend metal --schedule async
+        --ops-per-command 9 --ops-per-sample 8)
+    add_test(NAME matmul_benchmark_window_zero COMMAND matmul_benchmark --backend metal --schedule async --max-in-flight 0)
+    add_test(NAME matmul_benchmark_window_without_schedule COMMAND matmul_benchmark --backend metal --max-in-flight 2)
+    add_test(NAME matmul_benchmark_window_sync COMMAND matmul_benchmark --backend metal --schedule sync --max-in-flight 2)
+    add_test(NAME matmul_benchmark_window_merged COMMAND matmul_benchmark --backend metal --schedule merged --max-in-flight 2)
+    add_test(NAME matmul_benchmark_cpu_reuse COMMAND matmul_benchmark --backend cpu --buffer-reuse on)
+    add_test(NAME matmul_benchmark_invalid_reuse COMMAND matmul_benchmark --backend metal --buffer-reuse unknown)
+    add_test(NAME matmul_benchmark_invalid_epilogue COMMAND matmul_benchmark --shape 7x3x5 --epilogue unknown)
+    add_test(NAME matmul_benchmark_linear_layout COMMAND matmul_benchmark --shape 7x3x5 --linear --layout contiguous)
+    add_test(NAME matmul_benchmark_linear_epilogue COMMAND matmul_benchmark --shape 7x3x5 --epilogue none --linear)
+    add_test(NAME matmul_benchmark_invalid_batch COMMAND matmul_benchmark --shape 7x3x5 --batch 2x0)
+    add_test(NAME matmul_benchmark_batch_overflow COMMAND matmul_benchmark --shape 1x1x1 --batch 4294967296x4294967296)
+    add_test(NAME matmul_benchmark_batch_linear COMMAND matmul_benchmark --shape 7x3x5 --linear --batch 1)
+    add_test(NAME matmul_benchmark_batch_epilogue COMMAND matmul_benchmark --shape 7x3x5 --batch 1x1 --epilogue none)
+    set_tests_properties(matmul_benchmark_invalid_shape matmul_benchmark_invalid_group
+        matmul_benchmark_invalid_threads matmul_benchmark_invalid_kernel matmul_benchmark_cpu_kernel matmul_benchmark_cpu_profile
+        matmul_benchmark_cpu_schedule matmul_benchmark_invalid_schedule matmul_benchmark_command_without_schedule
+        matmul_benchmark_command_merged matmul_benchmark_command_zero matmul_benchmark_command_oversize
+        matmul_benchmark_window_zero matmul_benchmark_window_without_schedule matmul_benchmark_window_sync matmul_benchmark_window_merged
+        matmul_benchmark_cpu_reuse matmul_benchmark_invalid_reuse
+        matmul_benchmark_invalid_epilogue matmul_benchmark_linear_layout matmul_benchmark_linear_epilogue
+        matmul_benchmark_invalid_batch matmul_benchmark_batch_overflow matmul_benchmark_batch_linear matmul_benchmark_batch_epilogue
+        PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME matmul_benchmark_help COMMAND matmul_benchmark --help)
+    set_tests_properties(matmul_benchmark_help PROPERTIES PASS_REGULAR_EXPRESSION
+        "--kernel auto[|]naive[|]tiled[|]register_tiled[|]register_tiled_4x4[|]simdgroup[|]all")
+    add_test(NAME matmul_benchmark_profile_help COMMAND matmul_benchmark --help)
+    set_tests_properties(matmul_benchmark_profile_help PROPERTIES PASS_REGULAR_EXPRESSION "--profile")
+    add_test(NAME matmul_benchmark_schedule_help COMMAND matmul_benchmark --help)
+    set_tests_properties(matmul_benchmark_schedule_help PROPERTIES PASS_REGULAR_EXPRESSION
+        "--schedule sync[|]merged[|]async[|]all[^\r\n]*[\r\n]+[^\r\n]*--ops-per-command N[^\r\n]*[\r\n]+[^\r\n]*--max-in-flight N")
+    add_test(NAME matmul_benchmark_reuse_help COMMAND matmul_benchmark --help)
+    set_tests_properties(matmul_benchmark_reuse_help PROPERTIES PASS_REGULAR_EXPRESSION "--buffer-reuse off[|]on[|]both")
+    if(NEURALFORGE_ENABLE_METAL)
+        add_executable(metal_matmul_fusion_test ../tests/metal_matmul_fusion_test.cpp)
+        target_include_directories(metal_matmul_fusion_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+        target_link_libraries(metal_matmul_fusion_test PRIVATE neuralforge::gpu)
+        add_test(NAME metal_matmul_fusion_test COMMAND metal_matmul_fusion_test)
+        set_tests_properties(metal_matmul_fusion_test PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_test(NAME matmul_benchmark_metal COMMAND matmul_benchmark --backend both ${smoke_args})
+        add_test(NAME matmul_benchmark_group_metal COMMAND matmul_benchmark --backend both ${smoke_args} --ops-per-sample 3)
+        add_test(NAME matmul_benchmark_schedule_all COMMAND matmul_benchmark --backend both --schedule all
+            --batch 2x4 --shape 17x8x19 --layout transpose-right --warmup 1 --iterations 2)
+        string(CONCAT schedule_rows
+            "ops_per_sample=32 +[^\r\n]*schedule=all +ops_per_command=8[\r\n]+"
+            "[^\r\n]*schedule +commits +waits[\r\n]+"
+            "cpu +[^\r\n]* +- +- +-[\r\n]+"
+            "metal +[^\r\n]* +sync +4 +4[\r\n]+"
+            "metal +[^\r\n]* +merged +1 +1[\r\n]+"
+            "metal +[^\r\n]* +async +4 +1[\r\n]+")
+        set_tests_properties(matmul_benchmark_schedule_all PROPERTIES PASS_REGULAR_EXPRESSION "${schedule_rows}")
+        add_test(NAME matmul_benchmark_schedule_tail COMMAND matmul_benchmark --backend metal --profile --schedule async
+            --ops-per-sample 7 --ops-per-command 3 --shape 17x8x19 --warmup 1 --iterations 2)
+        set_tests_properties(matmul_benchmark_schedule_tail PROPERTIES PASS_REGULAR_EXPRESSION
+            "metal +[^\r\n]* +async +3 +1[\r\n]+ +profile [^\r\n]*new_buffers=0 +reused_buffers=14")
+        add_test(NAME matmul_benchmark_schedule_equal COMMAND matmul_benchmark --backend metal --schedule sync
+            --ops-per-command 2 --ops-per-sample 2 --shape 7x3x5 --warmup 0 --iterations 1)
+        set_tests_properties(matmul_benchmark_schedule_equal PROPERTIES PASS_REGULAR_EXPRESSION "metal +[^\r\n]* +sync +1 +1")
+        set(window_args --backend metal --shape 17x8x19 --warmup 1 --iterations 2 --ops-per-sample 7)
+        add_test(NAME matmul_benchmark_window_limited COMMAND matmul_benchmark ${window_args}
+            --schedule all --ops-per-command 2 --max-in-flight 2)
+        string(CONCAT window_rows
+            "schedule=all +ops_per_command=2 +max_in_flight=2[\r\n]+[^\r\n]+[\r\n]+"
+            "metal +[^\r\n]* +sync +4 +4[\r\n]+"
+            "metal +[^\r\n]* +merged +1 +1[\r\n]+"
+            "metal +[^\r\n]* +async +4 +3[\r\n]+")
+        set_tests_properties(matmul_benchmark_window_limited PROPERTIES PASS_REGULAR_EXPRESSION "${window_rows}")
+        add_test(NAME matmul_benchmark_window_default COMMAND matmul_benchmark ${window_args} --schedule async --ops-per-command 1)
+        set_tests_properties(matmul_benchmark_window_default PROPERTIES PASS_REGULAR_EXPRESSION "metal +[^\r\n]* +async +7 +1")
+        add_test(NAME matmul_benchmark_window_large COMMAND matmul_benchmark ${window_args}
+            --schedule async --ops-per-command 2 --max-in-flight 64)
+        set_tests_properties(matmul_benchmark_window_large PROPERTIES PASS_REGULAR_EXPRESSION "metal +[^\r\n]* +async +4 +1")
+        add_test(NAME matmul_benchmark_profile_metal COMMAND matmul_benchmark --backend metal --profile
+            --shape 33x17x65 --warmup 0 --iterations 1)
+        add_test(NAME matmul_benchmark_profile_group COMMAND matmul_benchmark --backend both --profile
+            --batch 2x4 --shape 128x64x128 --layout transpose-right --ops-per-sample 3 --warmup 1 --iterations 2)
+        string(CONCAT profile_row
+            "metal +[^\r\n]+[\r\n]+ +profile mean_us/op +alloc=[^\r\n]+ +plan=[^\r\n]+ +encode=[^\r\n]+"
+            " +commit=[^\r\n]+ +wait=[^\r\n]+ +other=[^\r\n]+ +total=[^\r\n]+ +gpu=[^\r\n]+ +gap=[^\r\n]+")
+        set_tests_properties(matmul_benchmark_profile_metal PROPERTIES PASS_REGULAR_EXPRESSION
+            "${profile_row} +new_buffers=1 +reused_buffers=0")
+        set_tests_properties(matmul_benchmark_profile_group PROPERTIES PASS_REGULAR_EXPRESSION
+            "${profile_row} +new_buffers=0 +reused_buffers=6")
+        add_test(NAME matmul_benchmark_reuse_both COMMAND matmul_benchmark --backend both --profile --buffer-reuse both
+            --batch 2x4 --shape 17x8x19 --layout transpose-right --schedule async --max-in-flight 2
+            --ops-per-sample 7 --ops-per-command 2 --warmup 1 --iterations 2)
+        string(CONCAT reuse_rows
+            "buffer_reuse=both[\r\n]+[^\r\n]*schedule +commits +waits +reuse[\r\n]+"
+            "cpu +[^\r\n]* +- +- +- +-[\r\n]+"
+            "metal +[^\r\n]* +async +4 +3 +off[\r\n]+ +profile [^\r\n]*new_buffers=14 +reused_buffers=0[\r\n]+"
+            "metal +[^\r\n]* +async +4 +3 +on[\r\n]+ +profile [^\r\n]*new_buffers=0 +reused_buffers=14")
+        set_tests_properties(matmul_benchmark_reuse_both PROPERTIES PASS_REGULAR_EXPRESSION "${reuse_rows}")
+        # Each schedule starts cold even when the preceding row used the same buffer sizes.
+        add_test(NAME matmul_benchmark_reuse_cold COMMAND matmul_benchmark --backend metal --profile --buffer-reuse on
+            --shape 17x8x19 --schedule all --ops-per-sample 4 --ops-per-command 2 --warmup 0 --iterations 2)
+        set(cold_counts "on[\r\n]+ +profile [^\r\n]*new_buffers=4 +reused_buffers=4")
+        set_tests_properties(matmul_benchmark_reuse_cold PROPERTIES PASS_REGULAR_EXPRESSION
+            "sync +2 +2 +${cold_counts}[\r\n]+metal +[^\r\n]* +merged +1 +1 +${cold_counts}[\r\n]+metal +[^\r\n]* +async +2 +1 +${cold_counts}")
+        set(single_args --backend metal --profile --shape 7x3x5 --warmup 1 --iterations 2)
+        add_test(NAME matmul_benchmark_reuse_off COMMAND matmul_benchmark ${single_args} --buffer-reuse off)
+        set_tests_properties(matmul_benchmark_reuse_off PROPERTIES PASS_REGULAR_EXPRESSION
+            "metal +[^\r\n]* +off[\r\n]+ +profile [^\r\n]*new_buffers=2 +reused_buffers=0")
+        add_test(NAME matmul_benchmark_reuse_on COMMAND matmul_benchmark ${single_args} --buffer-reuse on)
+        set_tests_properties(matmul_benchmark_reuse_on PROPERTIES PASS_REGULAR_EXPRESSION
+            "metal +[^\r\n]* +on[\r\n]+ +profile [^\r\n]*new_buffers=0 +reused_buffers=2")
+        add_test(NAME matmul_benchmark_reuse_limit COMMAND matmul_benchmark --backend metal --profile --buffer-reuse on
+            --shape 7x3x5 --ops-per-sample 65 --warmup 1 --iterations 1)
+        set_tests_properties(matmul_benchmark_reuse_limit PROPERTIES PASS_REGULAR_EXPRESSION "new_buffers=1 +reused_buffers=64")
+        add_test(NAME matmul_benchmark_auto COMMAND matmul_benchmark --backend metal --kernel auto
+            --shape 128x784x64 --shape 128x784x128 --shape 128x784x256 --shape 257x17x257 --ops-per-sample 3 --iterations 2)
+        add_test(NAME matmul_benchmark_all_kernels COMMAND matmul_benchmark --backend metal --kernel all --ops-per-sample 8 ${smoke_args})
+        add_test(NAME matmul_benchmark_epilogues_metal COMMAND matmul_benchmark --backend both --kernel all ${epilogue_args})
+        add_test(NAME matmul_benchmark_batch_metal COMMAND matmul_benchmark --backend metal --batch 3 ${batch_args})
+        add_test(NAME matmul_benchmark_heads_metal COMMAND matmul_benchmark --backend both --kernel all
+            --batch 2x3 --ops-per-sample 2 ${batch_args})
+        add_test(NAME matmul_benchmark_linear_metal COMMAND matmul_benchmark --backend metal --kernel all
+            --linear --shape 32x17x64 --warmup 0 --iterations 1)
+        add_test(NAME matmul_benchmark_linear_auto COMMAND matmul_benchmark --backend metal --kernel auto --linear
+            --shape 128x784x64 --shape 128x784x128 --shape 128x784x256 --ops-per-sample 2 --warmup 0 --iterations 1)
+        add_test(NAME matmul_benchmark_tiled COMMAND matmul_benchmark --backend both --kernel tiled --shape 3x4x5 --warmup 0 --iterations 1)
+        add_test(NAME matmul_benchmark_register_tiled COMMAND matmul_benchmark --backend metal --kernel register_tiled
+            --shape 32x16x32 --shape 33x17x65 --shape 49x15x63 --layout all --ops-per-sample 3 --warmup 1 --iterations 2)
+        add_test(NAME matmul_benchmark_register_tiled_4x4 COMMAND matmul_benchmark --backend metal --kernel register_tiled_4x4
+            --shape 64x16x64 --shape 65x17x129 --shape 63x15x49 --layout all --ops-per-sample 3 --warmup 1 --iterations 2)
+        add_test(NAME matmul_benchmark_simdgroup COMMAND matmul_benchmark --backend metal --kernel simdgroup
+            --shape 1x1x1 --shape 32x16x32 --shape 33x17x65 --shape 49x15x63 --layout all --ops-per-sample 3 --warmup 1 --iterations 2)
+        set_tests_properties(matmul_benchmark_metal matmul_benchmark_group_metal matmul_benchmark_auto
+            matmul_benchmark_schedule_all matmul_benchmark_schedule_tail matmul_benchmark_schedule_equal
+            matmul_benchmark_window_limited matmul_benchmark_window_default matmul_benchmark_window_large
+            matmul_benchmark_profile_metal matmul_benchmark_profile_group
+            matmul_benchmark_reuse_both matmul_benchmark_reuse_cold matmul_benchmark_reuse_limit
+            matmul_benchmark_reuse_off matmul_benchmark_reuse_on
+            matmul_benchmark_all_kernels matmul_benchmark_epilogues_metal matmul_benchmark_batch_metal matmul_benchmark_heads_metal
+            matmul_benchmark_linear_metal
+            matmul_benchmark_linear_auto matmul_benchmark_tiled matmul_benchmark_register_tiled
+            matmul_benchmark_register_tiled_4x4 matmul_benchmark_simdgroup PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()

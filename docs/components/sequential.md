@@ -42,16 +42,22 @@ EngineResult<Sequential<double>> make_xor(const CpuEngine& cpu) {
 | `model.make_parameters(cpu)` | `params` 共享模型的参数值，每次调用分配独立的零梯度 |
 | `model.parameter_values(cpu)` | 按相同顺序返回共享参数值的 Tensor 句柄，保留原布局，供[权重保存与加载](serialization.md)使用 |
 | `model.forward(cpu, x)` | 推理输出张量 |
-| `model.forward_train(cpu, x)` | `pass.output` 为预测，`pass` 同时保存本批次反向所需的层输入 |
+| `model.forward_train(cpu, x)` | `pass.output` 为预测，`pass` 同时保存本批次反向所需的张量 |
 | `model.backward(cpu, pass, dy)` | `g.dx` 为输入梯度，`g.dparams` 为本次参数梯度，`dy` 与预测同形 |
+| `model.backward_parameters(cpu, pass, dy)` | 只返回与 `g.dparams` 顺序相同的参数梯度列表，跳过首个 Linear 的输入梯度和更早的激活层反传 |
 
 `Linear::make_parameters` 和 `Sequential::make_parameters` 要求同一组参数的值连续且互不重叠。同一存储中的相邻切片可以分别训练。两个位置共享部分或全部元素时，单独执行 SGD 会重复更新共享元素，所以绑定返回 `overlapping_write`。推理和 `parameter_values` 仍支持共享权重。
 
 `forward_train` 的成功结果是只能移动的 `SequentialTrainingPass<T>`，`backward` 的成功结果是 `SequentialGradients<T>`。也可以继续使用 `Sequential<T>::TrainingPass` 和 `Sequential<T>::Gradients` 这两个别名。
 
+引擎支持[融合原语](storage.md#metal-矩阵运算)时，`Sequential` 可用 `Linear::forward_relu` 一次计算相邻的 Linear 和 ReLU。训练时，隐藏层的 ReLU 输出保留正值和 NaN 的位置，既作下一层输入，也用于反向传播。若 ReLU 是末层，训练时分开执行两层，保证改写 `pass.output` 不影响反向缓存。推理时末层也可融合。融合保持 `model.layers()` 的层序列、参数顺序和梯度公式不变。
+
 把训练缓存移动到另一对象后，只有目标对象可用于反向传播。对缓存自身做移动赋值会保留原值。即使模型只包含激活层，`make_parameters` 也要求引擎有效，否则返回 `invalid_engine`。
 
-**参数和梯度都按前向顺序排列。** 每个 Linear 依次贡献权重和偏置，ReLU 和 Softmax 不占参数位置。XOR 模型的 `params` 顺序为 `[W₁, b₁, W₂, b₂]`，对应的 `g.dparams` 为 `[dW₁, db₁, dW₂, db₂]`。训练前创建一次 `params`。每批先清零梯度，完成反向传播后依次调用 `params[i].accumulate_grad(cpu, g.dparams[i])`，再用 [SGD](../../include/neuralforge/optim/sgd.h) 原地更新各个 [Parameter](../../include/neuralforge/nn/parameter.h)。
+**参数和梯度都按前向顺序排列。** 每个 Linear 依次贡献权重和偏置，ReLU 和 Softmax 不占参数位置。XOR 模型的 `params` 顺序为 `[W₁, b₁, W₂, b₂]`，对应的 `g.dparams` 为 `[dW₁, db₁, dW₂, db₂]`。训练前创建一次 `params`，按需选择 [SGD](../../include/neuralforge/optim/sgd.h) 的更新方式。
+
+- 每批更新一次时，将 `backward_parameters` 返回的列表记为 `grads`，逐个调用 `sgd.step(cpu, params[i], grads[i])`。`params[i].grad()` 保持原值。
+- 累积多个批次时，先调用 `params[i].zero_grad(cpu)`，每批反向后调用 `params[i].accumulate_grad(cpu, g.dparams[i])`，全部完成后调用 `sgd.step(cpu, params[i])`。
 
 **每次训练前向持有独立缓存。** 只有原模型及其共享副本可使用对应的 `pass` 反传。重新创建的同形模型不能使用这份缓存。缓存共享输入存储，在相关反向都结束前，调用方须保持输入和参数值不变。若要提前覆写输入缓冲，可先用 `cpu.clone(x)` 制作独立副本，再将副本交给训练前向。
 

@@ -13,7 +13,10 @@ namespace {
 
 using neuralforge::Shape;
 using neuralforge::TensorLayout;
+using neuralforge::detail::metal::batched_matmul_params;
+using neuralforge::detail::metal::gather_params;
 using neuralforge::detail::metal::inplace_params;
+using neuralforge::detail::metal::matmul_bias_params;
 using neuralforge::detail::metal::matmul_params;
 using neuralforge::detail::metal::matrix_layout;
 using neuralforge::detail::metal::matrix_pair;
@@ -38,11 +41,56 @@ void test_layouts() {
           "preserve offset and negative strides");
     check(params->right.offset == 7 && params->right.row_stride == 0 && params->right.col_stride == 0,
           "preserve broadcast and normalize an unused stride");
+    const auto gather = gather_params(*left, 5, sizeof(double));
+    check(gather && gather->columns == 5 && gather->element_bytes == sizeof(double) &&
+          gather->input.cols == 3 && gather->input.col_stride == -2 && gather->input.offset == 4,
+          "preserve source layout and independent gather output width");
     const auto transposed = left->transpose();
     check(transposed.has_value(), "transpose the input to match the bias");
     const auto bias = matrix_pair(*transposed, *right);
     check(bias && bias->left.rows == 3 && bias->left.cols == 2 && bias->left.row_stride == -2
           && bias->right.offset == 7 && bias->right.row_stride == 0, "encode transposed input and broadcast bias");
+    const auto fused = matmul_bias_params(*transposed, *left, *right, true);
+    check(fused && fused->inputs.left.row_stride == -2 && fused->inputs.right.col_stride == -2 &&
+          fused->bias.offset == 7 && fused->bias.row_stride == 0 && fused->bias.col_stride == 0 && fused->positive == 1,
+          "encode a transposed product with broadcast bias and positive selection");
+}
+
+void test_batched_params() {
+    const auto a = Shape::create({2, 3, 5, 7});
+    const auto b = Shape::create({2, 3, 7, 4});
+    check(a && b, "create multi-head shapes");
+    const auto left = TensorLayout::strided(*a, {-105, 7, 21, -1}, 111);
+    const auto right = TensorLayout::strided(*b, {0, -28, 1, 7}, 58);
+    check(left && right, "create interleaved and broadcast views");
+    const auto p = batched_matmul_params(*left, *right);
+    check(p && p->matrices == 6 && p->heads == 3, "one grid slice per batch and head");
+    check(p->left.offset == 111 && p->left.batch_stride == -105 && p->left.head_stride == 7
+          && p->right.offset == 58 && p->right.batch_stride == 0 && p->right.head_stride == -28,
+          "encode separate signed batch and head strides");
+    check(p->inputs.left.offset == 0 && p->inputs.right.offset == 0 && p->inputs.left.rows == 5
+          && p->inputs.left.cols == 7 && p->inputs.left.row_stride == 21 && p->inputs.left.col_stride == -1
+          && p->inputs.right.rows == 7 && p->inputs.right.cols == 4 && p->inputs.right.row_stride == 1
+          && p->inputs.right.col_stride == 7, "matrix strides are relative to each slice origin");
+
+    constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+    const auto single = Shape::create({1, 1, 1});
+    const auto batch = Shape::create({2, 1, 1});
+    const auto huge = Shape::create({2, 32768, 32768});
+    check(single && batch && huge, "create batch boundary shapes");
+    const auto unused = TensorLayout::strided(*single, {std::numeric_limits<std::ptrdiff_t>::min(), 0, 0});
+    check(unused.has_value(), "create a batch with an unused stride");
+    const auto one = batched_matmul_params(*unused, *unused);
+    check(one && one->matrices == 1 && one->heads == 1 && one->left.batch_stride == 0 && one->right.head_stride == 0,
+          "normalize singleton and absent axes before narrowing");
+    const auto repeated = TensorLayout::strided(*huge, {0, 0, 0});
+    check(repeated && !batched_matmul_params(*repeated, *repeated), "check total output across all batches");
+    if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
+        const auto valid = TensorLayout::strided(*batch, {1, 0, 0}, limit - 1);
+        const auto beyond = TensorLayout::strided(*batch, {1, 0, 0}, limit);
+        check(valid && beyond && batched_matmul_params(*valid, *valid) && !batched_matmul_params(*valid, *beyond)
+              && !batched_matmul_params(*beyond, *valid), "check the last batch address of each input");
+    }
 }
 
 void test_inplace_params() {
@@ -78,12 +126,15 @@ void test_index_limits() {
     check(a && b && c && d, "create broadcast layouts");
     check(!matmul_params(*a, *b), "reject an oversized inner dimension");
     check(!matmul_params(*c, *d), "reject an oversized output before narrowing");
+    check(!matmul_bias_params(*c, *d, *c, true), "reject an oversized fused output before narrowing");
     check(!matrix_layout(*a) && !matrix_layout(*b), "reject oversized dimensions even on broadcast axes");
     const auto large = Shape::create({65536, 32768});
     check(large.has_value(), "create large broadcast shape");
     const auto repeated = TensorLayout::strided(*large, {0, 0});
     check(repeated && matrix_layout(*repeated) && !matrix_pair(*repeated, *c) && !matrix_pair(*repeated, *repeated),
           "a column sum can index each axis separately but matrix pairs need a flat index");
+    check(gather_params(*repeated, 1, 4) && !gather_params(*repeated, 32768, 4) && !gather_params(*a, 1, 4),
+          "gather needs a flat output and addressable input axes, not a flat input");
 
     if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
         const auto last = TensorLayout::strided(*tall, {-1, 0}, limit);
@@ -93,6 +144,12 @@ void test_index_limits() {
         const auto scalar = TensorLayout::contiguous(*unit);
         check(scalar && matmul_params(*last, *scalar), "allow the largest signed index");
         check(!matmul_params(*beyond, *scalar), "reject physical addresses beyond the index range");
+        const auto fused = matmul_bias_params(*c, *scalar, *last, false);
+        check(fused && fused->bias.offset == limit && fused->bias.row_stride == -1 && fused->positive == 0,
+              "preserve a reversed bias at the largest signed index without activation");
+        check(!matmul_bias_params(*c, *scalar, *beyond, false), "check the entire bias address range");
+        check(gather_params(*last, 1, 8) && !gather_params(*beyond, 1, 8),
+              "validate the gather source address before narrowing");
         check(matrix_pair(*last, *last) && !matrix_pair(*last, *beyond) && !matrix_pair(*beyond, *last),
               "check the address range of both elementwise operands");
     }
@@ -102,6 +159,7 @@ void test_index_limits() {
 
 int main() {
     test_layouts();
+    test_batched_params();
     test_inplace_params();
     test_index_limits();
     std::puts("Metal matrix parameter checks passed");

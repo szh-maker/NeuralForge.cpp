@@ -67,7 +67,7 @@ Storage 没有原始指针或 span 访问器。引擎在核验资源类型与上
 
 `CpuAllocation::belongs_to` 接受 `const CpuContext&`，`GpuAllocation::belongs_to` 接受 `const GpuContext&`。Storage 先检查 variant 中的资源类型，再调用对应 allocation 的 CRTP 接口。无效存储、设备类型不符或上下文对象不同都会返回 false。
 
-第一版接口采用同步完成契约：成功返回时，本次操作完成，宿主输入可以释放，read 的输出可以读取。GPU 后端即使执行失败，也须等已提交工作不再访问资源后才回收。未来增加异步接口时，提交记录必须持有输入、输出和临时 allocation 到任务完成；Tensor 引用计数归零不等于 GPU 已停止使用 buffer。
+引擎默认同步完成。显式使用 [Metal 命令批处理](#metal-命令批处理)时，多个算子可共用一次提交。命令缓冲区持有已绑定的资源直至执行结束，即使中间张量提前离开作用域也能安全使用。
 
 ## 所有权和对象状态
 
@@ -122,6 +122,7 @@ Storage 原型采用私有默认构造产生内部 invalid 状态。移动构造
 | `add_inplace(dst, src)` | 同形逐元素累加到连续目标，所有共享视图均可见 |
 | `add_scaled_inplace(dst, src, alpha)` | 执行 `dst += alpha * src`，不改变目标布局 |
 | `write(output, values)` | 按逻辑行主序覆盖既有存储，保留 allocation 身份；数量必须相等 |
+| `write_many(outputs, values)` | 校验全部目标、总长度和重叠区间后批量写入，失败时所有目标保留原值。详见[宿主读写](tensor.md#公共引擎的宿主读写) |
 | `matmul(a, b)` | 二维矩阵乘法，输出独立连续存储 |
 | `add_column_bias(input, bias)` | 将 `(M,1)` 偏置加到 `(M,N)` 的每一列，返回独立连续的 `(M,N)` 张量 |
 | `sum_columns(input)` | 对 `(M,N)` 的每行按逻辑列顺序求和，返回独立连续的 `(M,1)` 张量 |
@@ -232,17 +233,44 @@ EngineResult<Tensor<float>> round_trip(const CpuEngine& cpu, const Tensor<float>
 
 ## Metal 矩阵运算
 
-`gpu.matmul(left, right)` 接收同一上下文内的两个 `Tensor<float>`，计算 `(M,K) × (K,N)`，返回独立连续的 `(M,N)` 张量。其他元素类型在编译期排除。形状、归属检查和空维度规则与 [CpuEngine](tensor.md) 相同。空输出或空内积不提交计算命令。
+`gpu.matmul(left, right)` 接收同一上下文内的两个 `Tensor<float>`，计算 `(M,K) × (K,N)`，返回独立连续的 `(M,N)` 张量。其他元素类型在编译期排除。形状、归属检查和空维度规则与 [CpuEngine](tensor.md) 相同。空输出或空内积不提交计算命令。即使 `K = 0`，Metal 也会在分配输出前检查 `M × N`，超过 `INT32_MAX` 个元素时返回 `size_overflow`。
+
+`gpu.batched_matmul(left, right)` 支持 [三维和四维输入](tensor.md#批量矩阵乘法)，元素类型为 `float`。每次非空乘法只派发一次，线程组网格的 Z 轴覆盖全部 `B × H` 个矩阵，三维输入按 `H = 1` 处理。每个输入用各自的偏移、批次步长和头步长定位当前矩阵。共享分配的两个视图只绑定一次输入缓冲区。所有矩阵的输出元素总数和每个输入的最大可达地址都必须落在 32 位有符号索引范围内。
+
+批量入口按单个矩阵的尺寸和末两轴步长判断布局，按同一次派发中所有矩阵的输出块总数估算并行度。批次轴或头轴上的反向切片与广播不改变单个矩阵的布局。头之间交错存放时，末两轴可能带有间隔，此时按实际步长选择内核。
 
 `gpu.add_column_bias(input, bias)` 即使在空批次也会检查偏置形状。两个输入都可以是非连续视图。`gpu.sum_columns(input)` 让每个线程按逻辑列顺序对一行做单精度累加，广播出的列都参与求和。输入为 `(M,0)` 时返回全零的 `(M,1)` 张量。
 
-对于 `Linear<float>`，前向用矩阵乘法和列偏置加法计算输出。反向通过转置视图和矩阵乘法计算 `dx`、`dw`，通过 `sum_columns(dy)` 计算 `db`。
+`Linear<float>::forward` 优先调用可选原语 `engine.matmul_bias(W, X, b)` 计算 `W × X + b`。`engine.matmul_bias_positive(W, X, b)` 还会应用 ReLU，保留 NaN。Metal 通常用一次内核调用完成计算。若内维 K 为零或三个输入中任意两个共享分配，引擎改用矩阵乘法、列偏置加法和按需执行的 ReLU。空内积仍会加上偏置。
 
-[Metal 内核](../../src/backend/metal/matrix_ops.metal) 用一个线程计算一个输出元素，按输入的元素偏移量和有符号步长读取，支持转置、切片和广播。两个视图共享同一分配时，单独的内核入口只绑定一次输入缓冲区，遵循 [Metal 着色语言规范第 5.2 节](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=134) 的参数约束。
+反向通过转置视图和矩阵乘法计算 `dx`、`dw`，通过 `sum_columns(dy)` 计算 `db`。只需参数梯度时，`layer.backward_parameters(gpu, x, dy)` 跳过 `dx`，依次返回 `dw` 和 `db`。
 
-三个 `.metal` 文件各自包含 [metal_common.h](../../src/backend/metal/metal_common.h)，共享矩阵布局、索引计算和补偿求和，可以独立编译。[CMake](../../cmake/Gpu.cmake) 将公共定义放在生成源码的开头，移除各文件对该头文件的引用，保留 `<metal_stdlib>`。修改公共头或任一内核后，下次构建会自动更新 `metal/matrix_source.h`。发布程序无需携带着色器源文件。
+[矩阵乘法内核](../../src/backend/metal/matmul.metal) 按输入的元素偏移量和有符号步长读取，支持转置、切片和广播。两个视图共享同一分配时，单独的内核入口只绑定一次输入缓冲区，遵循 [Metal 着色语言规范第 5.2 节](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=134) 的参数约束。
 
-[Metal 上下文](../../src/backend/metal/metal_context.mm) 首次计算时[编译内嵌源码](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28source%3Aoptions%3A%29)，按需缓存计算管线。每次提交后[等待命令完成](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted%28%29)并检查状态，成功后可立即读回结果或将其用于下一次计算。计算失败时不发布新张量，也不自动改用 CPU。
+[矩阵乘法派发计划](../../src/backend/metal/matmul_plan.h) 记录内核、偏置和激活方式、每组覆盖的输出块、线程组尺寸和组数。普通乘法和两种融合操作共用选择逻辑。Metal 上下文按需查询候选管线的线程限制，按计划绑定缓冲区并编码命令。
+
+自动选择时，共享输入走 `shared`。独立输入的 M、N、K 任一维小于 16 时使用通用内核 `naive`。其余形状按 `G = B × H × ⌈M / 32⌉ × ⌈N / 32⌉` 估算输出并行度，缺省轴取 1。最终派发的 X、Y 组数由选中内核的输出块尺寸决定，Z 组数固定为 `B × H`。
+
+| 输出块数 G | 连续输入，普通乘法或偏置加 ReLU | 连续输入，仅加偏置 | 单侧转置，普通乘法 |
+| --- | --- | --- | --- |
+| 1–7 | `tiled` | `tiled` | `tiled` |
+| 8 | `tiled` | `register_tiled` | `tiled` |
+| 9–31 | `register_tiled` | `register_tiled` | `tiled` |
+| ≥ 32 | `simdgroup` | `simdgroup` | `simdgroup` |
+
+单侧转置要求一个输入为行主序连续矩阵，另一个输入的行步长为 1，列步长等于逻辑行数。两者都允许非零偏移。双侧转置、带融合的转置，以及矩阵末两轴上带间隔的切片、负步长和广播仍用 `tiled`。
+
+这些阈值依据连续方阵和 [Linear 分组吞吐量测试](../development/testing-and-performance.md#矩阵乘法基准) 选取。转置乘法与连续乘法共用 32 块的 SIMD-group 阈值。实际测过的首层梯度有 50 至 200 个输出块，其他尺寸的表现需结合目标设备验证。
+
+首选 `simdgroup` 时，若设备不支持、可选库编译失败或管线不满足线程要求，且 M、N 均至少为 256，先尝试 `register_tiled_4x4`。随后依次尝试 `register_tiled` 和 `tiled`。`tiled` 的线程容量不足时改用 `naive`，保留偏置和激活语义。每次回退都按实际管线重新计算派发尺寸。基础管线创建失败会返回 `initialization_failure`，命令执行失败不会重试。
+
+[矩阵乘法基准](../development/testing-and-performance.md#矩阵乘法基准) 可为独立输入的普通乘法、偏置融合和偏置加 ReLU 融合指定同一组候选内核。两种寄存器分块内核共用一个编译期模板，线程组均为 16 × 16，沿 K 轴每次加载 16 项。`register_tiled` 为每个线程分配两个 `float2` 累加器，每组覆盖 32 × 32 个输出。`register_tiled_4x4` 使用四个 `float4` 累加器，每组覆盖 64 × 64 个输出。同一线程负责的行和列各相隔 16 个元素，所有线程完成同步后才按边界写回。融合入口在写回前按行读取偏置并按需应用 ReLU。
+
+[SIMD-group 内核](../../src/backend/metal/matmul_simdgroup.metal) 将 128 个线程分成四个 SIMD-group，每组负责 32 × 32 输出块的一个 16 × 16 象限。每个象限用四个 8 × 8 矩阵累加结果。普通乘法的完整输出块直接写回。边缘块和融合操作先写入线程组内存，同步后按逻辑行列处理并写回有效元素。开启 Metal 时，CMake 会单独嵌入这份源码。每个上下文首次需要时检查设备能力，普通和融合入口共用编译好的库，分别缓存管线的创建结果。
+
+各 `.metal` 文件都包含 [metal_common.h](../../src/backend/metal/metal_common.h)，共享矩阵布局、索引计算和补偿求和，可以独立编译。[CMake](../../cmake/Gpu.cmake) 将公共定义放在生成源码的开头，移除各文件对该头文件的引用，保留 `<metal_stdlib>`。修改公共头或任一内核后，下次构建会自动更新 `metal/matrix_source.h`。发布程序无需携带着色器源文件。
+
+[Metal 上下文](../../src/backend/metal/metal_context.mm) 首次计算时[编译内嵌源码](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28source%3Aoptions%3A%29)，按需缓存计算管线。默认每次提交后[等待命令完成](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted%28%29)并检查状态。计算失败时不会自动改用 CPU。
 
 | 非空计算失败条件 | 错误 |
 | --- | --- |
@@ -250,21 +278,58 @@ EngineResult<Tensor<float>> round_trip(const CpuEngine& cpu, const Tensor<float>
 | 编译着色器或创建计算管线失败 | `initialization_failure` |
 | 创建命令缓冲区、编码器或执行命令失败 | `execution_failure` |
 
+## Metal 命令批处理
+
+`gpu.with_command_batch([&]() -> EngineResult<void> { ... })` 合并当前线程、同一上下文的连续计算命令。引擎副本可共用这一批命令，其他上下文仍同步执行。同一线程嵌套调用返回 `invalid_argument`，内层回调不会执行。
+
+宿主读写缓冲区、读回标量或校验标签时会提交并等待此前的命令。回调结束后，引擎等待剩余命令完成。调用方须检查整个批次的返回值，其他线程应等调用结束后再访问相关张量。回调返回错误或抛出异常时，已编码的操作仍会提交，参数更新不会回滚。
+
+[命令调度规则](../../src/backend/metal/command_schedule.h) 决定何时提交或同步。[Metal 上下文](../../src/backend/metal/metal_context.mm) 在同一队列上提交命令，保留每条在途命令的引用。达到在途上限后，下次提交前只等待并回收最早的一条。完整同步时，即使当前没有待提交的操作，也会等待队列中最后一次提交并逐条检查剩余命令的状态。单独回收一条命令不会触发训练汇总或缓冲区复用。
+
+普通批处理的[缓冲区缓存](../../src/backend/metal/buffer_cache.h)最多保留 64 个缓冲区，合计不超过 32 MiB。完整同步成功后，只有缓存独占的缓冲区才可用于字节数完全相同的新请求。尺寸变化时可以淘汰空闲条目。超过上限的请求仍正常分配。
+
+同一 Metal 上下文的连续批次通过 [BufferPool](../../src/backend/metal/buffer_pool.h) 交接缓存。上一批的结果可能在回调结束后才释放，因此下一批开始时会重新检查所有权，移除仍由张量或视图持有的条目。普通批处理和延迟汇总使用不同的缓存分组，切换时清空旧缓存。未进入批处理的同步操作不参与复用。
+
+批次重叠时，各自使用独立缓存。只有上下文中最后结束的批次可以留下缓存，GPU 执行失败、延迟汇总失败或回调抛出异常时丢弃本批缓存。设备内存申请失败时，引擎会释放空闲缓存和当前批次的缓存引用，再重试一次。
+
+## Metal 延迟汇总
+
+[`gpu.with_deferred_metrics(fn)`](../../include/neuralforge/engine/gpu_engine.h) 合并训练命令并分组收集分类指标。回调 `fn()` 返回 `EngineResult<void>`，作用范围与 `with_command_batch` 相同，限当前线程和同一上下文。两个接口都不能在同一线程内嵌套或相互嵌套。
+
+在回调中，每次 [`loss.backward_deferred(gpu, logits, target)`](cross-entropy-loss.md#批次训练接口) 返回一个设备端梯度，并在设备上记录本批平均损失和正确数。仅这些调用计入汇总。`forward_backward` 仍同步返回单批结果。
+
+- 每组最多 16 条延迟统计记录，最多 4 条命令在途。编码组内第 5、9、13 条记录前，先提交此前的工作，宿主可继续编码。第 17 条记录开始新组，编码前先提交并等待上一组完成，读回统计。切分点按统计记录确定，可能包含下一批已编码的前向操作。
+- 回调结束时处理剩余记录。中途调用 `gpu.read`、映射缓冲区写入或同步读取标量会提前等待和汇总，下一条记录从新组开始。
+- `gpu.with_deferred_metrics` 返回 `EngineResult<GpuEngine::BatchTotals>`。宿主将各批的单精度平均损失乘以实际样本数，按批次顺序用 `double` 累加到 `weighted_loss`，同时累计正确数 `correct` 和样本数 `total`。当 `total > 0` 时，平均损失为 `weighted_loss / total`，准确率为 `static_cast<double>(correct) / total`。
+- 设备发现标签非法、得分无法分类或批平均损失非有限时，会跳过从该批开始的 `add_inplace` 和 `add_scaled_inplace` 写入，包括 SGD 参数更新。错误可能到下一次同步才报告，必须检查 `with_deferred_metrics` 的返回值。失败不会回滚之前的更新。
+- 延迟模式使用 16 个缓存，每个最多保留 32 个缓冲区、4 MiB 数据。整组最多保留 512 个缓冲区，合计不超过 64 MiB。整组成功完成后才可按上述规则复用。连续训练轮次之间只保留缓冲区，每轮重新初始化统计记录和校验标记。这些上限只约束缓存。
+
 ## Metal 激活函数与损失
 
-以下算子都支持 `float` 和非连续的二维输入。矩阵输出为独立的连续张量。ReLU、Softmax 和 MSELoss 直接复用公共引擎接口。
+以下算子都支持 `float` 和非连续的二维输入。矩阵输出为独立的连续张量。
 
 | 组件 | 引擎算子 | Metal 实现 |
 | --- | --- | --- |
 | ReLU | `where_positive` | 前向选择输入，反向选择上游梯度。条件非正时写入零，条件为 NaN 时传播 NaN |
 | Softmax | `normalized_exp_columns`、`normalized_exp_columns_backward` | 一个线程处理一个样本列，按列减最大值并补偿求和，反向从原始得分重算 |
 | MSELoss | `squared_distance`、`scaled_difference` | 前向在设备上归约平方差并读回一个标量，反向逐元素计算梯度 |
+| [CrossEntropyLoss](cross-entropy-loss.md) | `negative_log_softmax_sum`、`normalized_exp_difference` | 前向在设备上归约损失，反向每个线程计算一列梯度。两者都在内核中校验整数类别或 `float` 概率标签 |
+| [`CrossEntropyLoss::forward_backward`](cross-entropy-loss.md#批次训练接口) | `log_softmax_batch` | 单次调度，按列校验并写出梯度，在同一线程组内并行归约损失和正确数 |
+| [`CrossEntropyLoss::backward_deferred`](#metal-延迟汇总) | `enqueue_log_softmax_batch` | 复用同一个融合内核，每批写入独立的统计记录，整组共用校验标记 |
+
+`gpu.log_softmax_batch(input, target, divisor = 1)` 返回 `EngineResult<ClassificationBatch<float>>`。总损失和梯度都除以 `divisor`，正确数保持原值。损失层传入本批样本数，直接传入零会返回 `empty_reduction`。这个同步接口每批读回 [12 字节](../../src/backend/metal/matrix_params.h)，校验标记、单精度损失和正确数各占 4 字节。梯度留在设备上供模型反向传播使用。
 
 [平方差归约](../../src/backend/metal/activation.metal) 使用一个最多 256 个线程的线程组。各线程跨步处理输入，再做树形求和。极大差值先除以除数再乘回差值，避免可表示的均值因中间平方溢出而丢失。逻辑元素数超过 `INT32_MAX` 时返回 `size_overflow`。GPU 使用单精度，和 CPU 的高精度累加结果可能有舍入差异。
+
+## Metal 分类评估
+
+[分类内核](../../src/backend/metal/classification.metal) 按列处理 `float` 得分。`argmax_columns` 将预测编号写入设备上的 `Tensor<std::size_t>`。`count_correct` 直接归约正确数，无需分配整批预测张量。[`Accuracy<float>`](classification-metrics.md#跨批次计算准确率) 在宿主端累计正确数和样本数。`confusion_matrix` 在设备上生成[真实类别对应各预测类别的计数矩阵](classification-metrics.md#读取混淆矩阵)。
 
 ## Metal 参数初始化与更新
 
 `Linear<float>::create(gpu, in_features, out_features, rng)` 使用现有的 [He 初始化器](initializer.md) 和零偏置，也可传入同一 GPU 上下文中的权重和偏置。非零初始化通过 `gpu.generate<T>` 调用宿主生成器，直接写入共享缓冲区。空张量、分配失败或映射失败都不会推进随机流。生成器抛出的异常会直接传播。
+
+每批独立更新时，可直接用 `optimizer.step(gpu, param, gradient)` 应用本批梯度，保留 `param.grad()` 中的原值。[MNIST 示例](mnist.md) 采用这条路径。需要跨批累积时，按以下顺序操作。
 
 1. 调用一次 `layer.make_parameters(gpu)`，让参数共享层的权重和偏置，各自持有独立的零梯度。
 2. 在 `forward` 和 `backward` 后，用 `param.accumulate_grad(gpu, delta)` 累加梯度。多次反向传播期间参数值应保持不变。
@@ -293,13 +358,13 @@ EngineResult<Tensor<float>> round_trip(const CpuEngine& cpu, const Tensor<float>
 
 [`GpuAllocation<T>::create(context, count)`](../../include/neuralforge/backend/gpu/gpu_allocation.h) 检查上下文所有权和字节数溢出，接受无 cv 限定的算术类型（排除 `bool`）及 `f16`。元素类型能存入缓冲区并不保证某个算子支持该精度。零元素分配保留上下文，跳过原生缓冲区创建。
 
-[Metal 实现](../../src/backend/metal/metal_context.mm) 检查 `maxBufferLength`，超限返回 `size_overflow`。非空分配使用 [Metal 共享存储模式](https://developer.apple.com/documentation/metal/mtlresourceoptions/storagemodeshared)，创建缓冲区失败返回 `allocation_failure`。缓冲区先于上下文释放。Storage 不公开原生句柄或宿主视图，后续读写需要在 CPU 与 GPU 访问之间完成同步。
+[Metal 实现](../../src/backend/metal/metal_context.mm) 检查 `maxBufferLength`，超限返回 `size_overflow`。非空分配使用 [Metal 共享存储模式](https://developer.apple.com/documentation/metal/mtlresourceoptions/storagemodeshared)，创建缓冲区失败返回 `allocation_failure`。`GpuAllocation` 和[批处理缓存](#metal-命令批处理)可以共同持有缓冲区。批次结束时，仍由张量持有的缓冲区继续有效。Storage 不公开原生句柄或宿主视图。
 
 ## 文件边界和实现验收
 
 `core/` 定义设备信息、上下文约束和 [Allocation 基类](../../include/neuralforge/core/allocation.h)。`backend/cpu/` 实现 [CpuContext](../../include/neuralforge/backend/cpu/cpu_context.h) 与 [CpuAllocation](../../include/neuralforge/backend/cpu/cpu_allocation.h)。使用这些内部类型的后端代码需直接包含对应头文件。`engine/` 组合 Storage、Tensor 和 CpuEngine。后端资源层不依赖 Tensor 或神经网络算法。
 
-`backend/gpu/` 定义 GPU 上下文和资源接口。原生设备和队列由独立编译的适配器持有。CPU 与 Metal 共用[按布局打包的实现](../../include/neuralforge/engine/detail/transfer.h)。当前 GPU 计算同步完成，尚未开放异步提交接口。
+`backend/gpu/` 定义 GPU 上下文和资源接口。原生设备和队列由独立编译的适配器持有。CPU 与 Metal 共用[按布局打包的实现](../../include/neuralforge/engine/detail/transfer.h)。
 
 实现时至少覆盖：共享视图写入可见性、clone 独立性、跨设备往返数值、非连续复制的逻辑顺序、标量与零元素、元素数及字节数溢出、上下文不匹配、失败前校验、资源析构次数和引擎外观先销毁后的释放。GPU 测试使用真实设备；设备缺失时明确跳过设备测试，不能以 CPU 模拟结果声称 GPU 已通过。
 

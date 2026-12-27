@@ -31,6 +31,10 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 后续序列模型若将样本与时间步展平到列，采用 `column = batch_index * sequence_length + time_index`。相关测试必须包含多个样本，避免 batch 为 1 时掩盖索引错误。
 
+## 多头矩阵布局
+
+[批量矩阵乘法](../components/tensor.md#批量矩阵乘法) 将批次 B 和可选的头 H 放在矩阵轴之前。输入 `[B,T,H,D]` 可通过 `permute_view` 变成 `[B,H,T,D]`，每个头的行步长仍为 `H × D`。矩阵首元素的位置为 `offset + b × batch_stride + h × head_stride`，不能假定相邻的头在存储中相隔一整张矩阵。输出使用新的连续存储。
+
 ## 数据集与批次遍历
 
 [`TensorDataset<T, Target = T>`](../../include/neuralforge/data/tensor_dataset.h) 把输入矩阵和标签矩阵的第 `i` 列配成一个样本。`create(engine, inputs, targets)` 检查两个矩阵是否属于当前引擎、列数是否相等。输入和标签的行数可以不同。`size()` 返回样本数，`empty()` 表示样本数为零。
@@ -41,6 +45,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 `gather(engine, indices)` 对输入和标签使用同一组索引，调用 [`gather_columns`](../components/tensor.md#按索引复制列) 生成独立连续的副本。索引相对于当前数据集。例如在上面的三列子集中按 `{2, 0, 2}` 取样，得到原数据集的第 3、1、3 列和对应标签。空索引返回空数据集。
 
+`engine` 可以是 `CpuEngine` 或 `GpuEngine`。使用 Metal 时，`TensorDataset::gather`、`for_each_shuffled_batch` 和 `train_test_split` 都在设备上复制样本。随机排列由宿主生成，每次采样只上传所需的列索引，输入和标签留在设备上。
+
 `subset` 和顺序分批产生的视图与当前数据集共享存储，其他别名的写入对它们可见。`inputs()` 和 `targets()` 返回数据集内的只读引用。需要延长视图的生命周期时按值复制 Tensor，需要单个张量的独立副本时使用 `engine.clone()`。
 
 [`for_each_batch`](../../include/neuralforge/data/batch.h) 支持直接传入两个张量，也可以使用 `for_each_batch(cpu, dataset, batch_size, callback)`。回调按列顺序接收两个只读张量，返回 `EngineResult<void>`。批大小必须为正，最后一批保留剩余样本。空数据集不触发回调。回调失败时停止遍历并返回原错误，之前的参数更新仍然有效。
@@ -49,13 +55,13 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 [`make_shuffled_indices(N, rng)`](../../include/neuralforge/data/shuffle.h) 生成 `[0, N)` 的随机排列。样本数为 0 或 1 时不消耗随机数。调用方在训练循环外创建 `std::mt19937_64`，每轮复用同一个生成器。固定种子可以在相同的标准库实现下重放各轮顺序。
 
-`for_each_shuffled_batch(cpu, dataset, batch_size, rng, callback)` 每次调用生成一轮排列，按批切分索引并用 `gather` 同步复制输入和标签。每个样本恰好出现一次，原始数据顺序不变。遍历过程只需保存 N 个索引和当前批次的数据。尾批、空集和回调错误的处理与顺序分批相同。
+`for_each_shuffled_batch(engine, dataset, batch_size, rng, callback)` 每次调用生成一轮排列，按批切分索引并用 `gather` 同步复制输入和标签。每个样本恰好出现一次，原始数据顺序不变。遍历过程只需保存 N 个索引和当前批次的数据。尾批、空集和回调错误的处理与顺序分批相同。
 
 批大小为零或引擎与数据集不匹配时，函数在打乱前返回错误。打乱后若复制样本或执行回调失败，函数立即返回原错误，随机数生成器保留已推进的状态。
 
 ### 训练集与测试集划分
 
-[`train_test_split(cpu, dataset, test_count, rng)`](../../include/neuralforge/data/split.h) 将当前数据集的 N 列随机排列一次。前 `N - test_count` 列用于训练，最后 `test_count` 列用于测试。每个原始列索引恰好出现一次，输入和标签始终配对。两个结果都由 `gather` 生成，各自拥有独立的连续存储，原始数据保持不变。
+[`train_test_split(engine, dataset, test_count, rng)`](../../include/neuralforge/data/split.h) 将当前数据集的 N 列随机排列一次。前 `N - test_count` 列用于训练，最后 `test_count` 列用于测试。每个原始列索引恰好出现一次，输入和标签始终配对。两个结果都由 `gather` 生成，各自拥有独立的连续存储，原始数据保持不变。
 
 `test_count` 按样本数指定，须满足 `0 < test_count < N`，否则返回 `invalid_argument`。划分成功后，调用方的随机数生成器前进一次完整排列所需的步数。校验或复制失败时返回原错误，随机数状态保持不变。
 
@@ -64,13 +70,13 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 ```cpp
 std::mt19937_64 split_rng{42};
 std::mt19937_64 shuffle_rng{17};
-const auto split = train_test_split(cpu, dataset, test_count, split_rng);
+const auto split = train_test_split(engine, dataset, test_count, split_rng);
 if (!split) {
     return std::unexpected(split.error());
 }
 const auto& [train_set, test_set] = *split;
 for (std::size_t epoch = 0; epoch < epochs; ++epoch) {
-    if (auto status = for_each_shuffled_batch(cpu, train_set, batch_size, shuffle_rng, train_batch); !status) {
+    if (auto status = for_each_shuffled_batch(engine, train_set, batch_size, shuffle_rng, train_batch); !status) {
         return status;
     }
 }

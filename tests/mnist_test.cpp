@@ -11,6 +11,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -199,7 +200,18 @@ void test_errors(const CpuEngine& cpu, const fs::path& dir) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // CTest 在构建目录中复用三样本数据，训练和评估都包含一个尾批。
+    if (argc == 3 && std::string_view{argv[1]} == "--write-fixture") {
+        const fs::path dir{argv[2]};
+        fs::create_directories(dir);
+        write_file(dir / "train-images-idx3-ubyte", images());
+        write_file(dir / "train-labels-idx1-ubyte", labels());
+        write_file(dir / "t10k-images-idx3-ubyte", images());
+        write_file(dir / "t10k-labels-idx1-ubyte", labels());
+        return EXIT_SUCCESS;
+    }
+    check(argc == 1, "unexpected arguments");
     static const TestDirectory dir;
     const auto cpu = take(CpuEngine::create());
     test_loading(cpu, dir.path);

@@ -39,7 +39,7 @@ concept CanLoadWeights = requires(const E& engine, Sequential<float>& model, con
     load_weights(engine, model, path);
 };
 
-static_assert(CanLoadWeights<CpuEngine> && !CanLoadWeights<GpuEngine>);
+static_assert(CanLoadWeights<CpuEngine> && CanLoadWeights<GpuEngine>);
 static_assert(requires(const GpuEngine& engine, const Sequential<float>& model, const fs::path& path) {
     save_weights(engine, model, path);
 });

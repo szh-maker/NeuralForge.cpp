@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
 #include <limits>
+#include <optional>
 #include <random>
 #include <utility>
+#include <vector>
 
 #include <neuralforge/core/device.h>
 #include <neuralforge/core/f16.h>
@@ -75,6 +78,51 @@ void test_transfers(const GpuEngine& gpu, const GpuEngine& other) {
     const auto moved = std::move(shared);
     check_error(shared.read(*matrix, out), EngineErrorCode::invalid_engine, "reject moved-from engine");
     check(out == unchanged && moved.read(*matrix, out) && out == values, "copied and moved engines retain access");
+}
+
+void test_write_many(const GpuEngine& gpu, const GpuEngine& other) {
+    const auto shape = Shape::create({3, 2});
+    check(shape.has_value(), "create batch write shape");
+    const auto matrix = gpu.zeros<f16>(*shape);
+    const auto scalar = gpu.zeros<f16>(Shape{});
+    const auto foreign = other.zeros<f16>(*shape);
+    check(matrix && scalar && foreign, "create batch write targets");
+    const auto head = gpu.slice_view(*matrix, 0, 0, 2);
+    const auto tail = gpu.slice_view(*matrix, 0, 1, 2);
+    const auto empty = gpu.slice_view(*matrix, 0, 3, 0);
+    const auto transposed = gpu.transpose_view(*matrix);
+    check(head && tail && empty && transposed, "create batch write views");
+    std::array targets{*scalar, *tail, *empty, *head};
+    check(gpu.write_many<f16>({}, {}) && gpu.write_many<f16>({&targets[2], 1}, {}), "empty batch writes");
+
+    // 两个切片以相反顺序写入，中间一行重叠，NaN 和负零均须逐位相同。
+    const auto nan = f16::from_bits(0x7e13);
+    std::array<f16, 9> values{9, nan, -0.f, 5, 6, 1, 2, nan, -0.f};
+    const auto verify = [&] {
+        std::array<f16, 1> one{};
+        std::array<f16, 6> out{};
+        check(gpu.read(*scalar, one) && one[0] == f16{9} && gpu.read(*matrix, out) &&
+              out[0] == f16{1} && out[1] == f16{2} && out[2].bits() == nan.bits() &&
+              out[3].bits() == 0x8000 && out[4] == f16{5} && out[5] == f16{6}, "preserve all batch write targets");
+    };
+    check(gpu.write_many<f16>(targets, values).has_value(), "matching partial overlaps");
+    verify();
+    values[0] = values[4] = f16{10};
+    values.back() = f16{0.f};
+    check_error(gpu.write_many<f16>(targets, values), EngineErrorCode::overlapping_write, "opposite signed zeros conflict");
+    verify();
+    values.back() = f16{-0.f};
+    values[7] = f16::from_bits(0x7e14);
+    check_error(gpu.write_many<f16>(targets, values), EngineErrorCode::overlapping_write, "different NaN payloads conflict");
+    verify();
+
+    const auto reject = [&](const Tensor<f16>& last, EngineErrorCode code) {
+        std::array outputs{*scalar, last};
+        check_error(gpu.write_many<f16>(outputs, std::array<f16, 7>{}), code, "reject invalid final target");
+        verify();
+    };
+    reject(*foreign, EngineErrorCode::device_mismatch);
+    reject(*transposed, EngineErrorCode::unsupported_layout);
 }
 
 template<typename Source, typename Destination>
@@ -152,7 +200,7 @@ template<std::size_t Count>
 void check_close(const std::array<float, Count>& actual, const std::array<float, Count>& expected, std::size_t cols, const char* operation) {
     for (std::size_t i = 0; i < Count; ++i) {
         const auto tolerance = 1e-5f + 1e-5f * std::abs(expected[i]);
-        if (!std::isfinite(actual[i]) || std::abs(actual[i] - expected[i]) > tolerance) {
+        if (!std::isfinite(actual[i]) || !std::isfinite(expected[i]) || std::abs(actual[i] - expected[i]) > tolerance) {
             std::fprintf(stderr, "FAIL: %s[%zu, %zu] Metal %.9g, CPU %.9g\n",
                          operation, i / cols, i % cols, actual[i], expected[i]);
             std::exit(EXIT_FAILURE);
@@ -211,6 +259,70 @@ void test_matmul_and_columns(const CpuEngine& cpu, const GpuEngine& gpu) {
     check_close(actual_sums, expected_sums, 1, "sum_columns");
 }
 
+void test_training_matmul(const CpuEngine& cpu, const GpuEngine& gpu) {
+    std::mt19937_64 rng{42};
+    const auto matrix = [&](std::size_t rows, std::size_t cols) {
+        const auto shape = Shape::create({rows, cols});
+        check(shape.has_value(), "create training matrix shape");
+        // 取 1/16 的整数倍，784 项以内的乘积和可在 float 中精确表示。
+        auto tensor = gpu.generate<float>(*shape, [&] { return (static_cast<float>(rng() % 33) - 16.f) / 16.f; });
+        check(tensor.has_value(), "generate training matrix");
+        return std::move(*tensor);
+    };
+    const auto compare = [&](const Tensor<float>& left, const Tensor<float>& right, const char* operation) {
+        const auto a = cpu.copy_from(gpu, left);
+        const auto b = cpu.copy_from(gpu, right);
+        check(a && b, "copy logical operands to CPU");
+        const auto reference = cpu.matmul(*a, *b);
+        const auto result = run_matmul(gpu, left, right);
+        check(reference && result.layout().shape() == reference->layout().shape() && result.layout().is_contiguous(), operation);
+        std::vector<float> expected(result.layout().shape().numel()), actual(expected.size());
+        check(cpu.read(*reference, expected) && gpu.read(result, actual) && actual == expected, operation);
+
+        // 选取带偏移的偏置列，对照 CPU 分步计算，覆盖分块、尾块和共享输入。
+        const auto rows = result.layout().shape().dimensions()[0];
+        const auto bias = gpu.slice_view(matrix(rows, 2), 1, 1, 1);
+        check(bias.has_value(), "select strided bias");
+        const auto host_bias = cpu.copy_from(gpu, *bias);
+        check(host_bias.has_value(), "copy reference bias");
+        const auto shifted = cpu.add_column_bias(*reference, *host_bias);
+        const auto fused = gpu.matmul_bias(left, right, *bias);
+        check(shifted && fused && fused->layout().is_contiguous() && fused->layout().shape() == result.layout().shape()
+              && cpu.read(*shifted, expected) && gpu.read(*fused, actual) && actual == expected, "W * X + b");
+        const auto positive = cpu.where_positive(*shifted, *shifted);
+        const auto activated = gpu.matmul_bias_positive(left, right, *bias);
+        check(positive && activated && activated->layout().is_contiguous() && activated->layout().shape() == result.layout().shape()
+              && cpu.read(*positive, expected) && gpu.read(*activated, actual) && actual == expected, "ReLU(W * X + b)");
+    };
+
+    const auto weights = matrix(128, 784);
+    const auto input = matrix(784, 16);
+    const auto dy = matrix(128, 16);
+    const auto wt = gpu.transpose_view(weights);
+    const auto xt = gpu.transpose_view(input);
+    check(wt && xt, "transpose MNIST operands");
+    compare(weights, input, "MNIST forward W * X");
+    compare(*wt, dy, "MNIST input gradient W^T * dY");
+    compare(dy, *xt, "MNIST weight gradient dY * X^T");
+    compare(matrix(10, 64), matrix(64, 16), "ten-class output layer");
+
+    // 关闭基准时也要检查自动调度、分块尾部和同形状的融合乘法。
+    compare(matrix(65, 17), matrix(17, 65), "automatic register tile with partial outputs");
+    compare(matrix(128, 17), matrix(17, 256), "automatic selection at 32 output tiles");
+    compare(matrix(257, 17), matrix(17, 257), "large product with tails on all three axes");
+
+    // [17, 65] × [65, 17] 的三个轴均剩一项。分别使用共享存储和独立存储。
+    const auto base = matrix(130, 17);
+    const auto reversed = gpu.slice_view(base, 0, 129, 65, -2);
+    check(reversed.has_value(), "create a negative row stride");
+    const auto transposed = gpu.transpose_view(*reversed);
+    check(transposed.has_value(), "transpose a strided operand");
+    const auto separate = gpu.clone(*transposed);
+    check(separate.has_value(), "clone a strided operand");
+    compare(*transposed, *reversed, "shared matrix product with reversed strides");
+    compare(*separate, *reversed, "independent matrix product with partial tiles");
+}
+
 void test_matmul_views(const GpuEngine& gpu) {
     const auto shape = Shape::create({3, 2});
     check(shape.has_value(), "create matmul view shape");
@@ -226,6 +338,13 @@ void test_matmul_views(const GpuEngine& gpu) {
 
     const auto column = gpu.slice_view(product, 1, 1, 1);
     check(column.has_value(), "select the second column of the product");
+    const auto identity = gpu.from_host<float>(product.layout().shape(), std::array{1.f, 0.f, 0.f, 1.f});
+    check(identity.has_value(), "create identity for aliased bias");
+    const auto left_bias = gpu.matmul_bias(product, *identity, *column);
+    const auto right_bias = gpu.matmul_bias_positive(*identity, product, *column);
+    constexpr std::array shifted{79.f, 70.f, 100.f, 88.f};
+    check(left_bias && right_bias && gpu.read(*left_bias, out) && out == shifted && gpu.read(*right_bias, out) && out == shifted,
+          "bias may share either matrix allocation");
     const auto repeated = gpu.broadcast_view(*column, product.layout().shape());
     check(repeated.has_value(), "broadcast the column with nonzero offset");
     const auto next = run_matmul(gpu, *input, *repeated);
@@ -255,6 +374,51 @@ void test_empty_matmul(const GpuEngine& gpu, const GpuEngine& other) {
     const auto no_cols = gpu.matmul(*product, *left);
     check(no_rows && no_rows->layout().shape() == *rhs_shape && gpu.read(*no_rows, {}), "preserve zero rows");
     check(no_cols && no_cols->layout().shape() == *lhs_shape && gpu.read(*no_cols, {}), "preserve zero columns");
+
+    const auto column = Shape::create({2, 1});
+    check(column.has_value(), "create bias shape");
+    const auto bias = gpu.from_host<float>(*column, std::array{-2.f, 1.f});
+    const auto foreign_bias = other.zeros<float>(*column);
+    const auto empty_bias = gpu.slice_view(*right, 1, 0, 1);
+    check(bias && foreign_bias && empty_bias, "create bias operands");
+    const auto shifted = gpu.matmul_bias(*left, *right, *bias);
+    const auto positive = gpu.matmul_bias_positive(*left, *right, *bias);
+    check(shifted && gpu.read(*shifted, out) && out == std::array{-2.f, -2.f, 1.f, 1.f}, "empty dot product retains bias");
+    check(positive && gpu.read(*positive, out) && out == std::array{0.f, 0.f, 1.f, 1.f}, "apply ReLU to bias");
+    const auto rows = gpu.matmul_bias(*right, *product, *empty_bias);
+    const auto cols = gpu.matmul_bias_positive(*product, *left, *bias);
+    check(rows && cols && rows->layout().shape() == *rhs_shape && cols->layout().shape() == *lhs_shape, "empty fused results");
+    check_error(gpu.matmul_bias(*left, *foreign, *bias), EngineErrorCode::device_mismatch, "reject foreign input");
+    check_error(gpu.matmul_bias_positive(*product, *left, *foreign_bias), EngineErrorCode::device_mismatch, "reject foreign bias");
+    check_error(gpu.matmul_bias(*left, *product, *bias), EngineErrorCode::shape_mismatch, "reject wrong inner dimension");
+    check_error(gpu.matmul_bias_positive(*left, *right, *product), EngineErrorCode::shape_mismatch, "require a column bias");
+    check_error(gpu.matmul_bias(*product, *product, *scalar), EngineErrorCode::layout_error, "reject scalar bias");
+}
+
+void test_nonfinite_matmul_bias(const GpuEngine& gpu, std::size_t rows, std::size_t inner, std::size_t cols) {
+    const auto lhs = Shape::create({rows, inner});
+    const auto rhs = Shape::create({inner, cols});
+    const auto column = Shape::create({rows, 1});
+    check(lhs && rhs && column && rows > 0 && inner > 0 && cols >= 4, "create nonfinite product shapes");
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    // 非有限值只放在 K 轴最后一项。权重全为 1，避免零乘无穷掩盖尾块错误。
+    std::vector<float> input(inner * cols, 0.f);
+    input[(inner - 1) * cols] = std::numeric_limits<float>::quiet_NaN();
+    input[(inner - 1) * cols + 1] = inf;
+    input.back() = -inf;
+    const auto w = gpu.generate<float>(*lhs, [] { return 1.f; });
+    const auto x = gpu.from_host<float>(*rhs, input);
+    const auto b = gpu.generate<float>(*column, [] { return -1.f; });
+    check(w && x && b, "upload nonfinite operands");
+    const auto shifted = gpu.matmul_bias(*w, *x, *b);
+    const auto activated = gpu.matmul_bias_positive(*w, *x, *b);
+    std::vector<float> out(rows * cols);
+    const auto last = (rows - 1) * cols;
+    check(shifted && gpu.read(*shifted, out) && std::isnan(out[last]) && out[last + 1] == inf
+          && out[last + 2] == -1.f && out.back() == -inf, "fused bias preserves NaN and infinities");
+    check(activated && gpu.read(*activated, out) && std::isnan(out[last]) && out[last + 1] == inf
+          && out[last + 2] == 0.f && out.back() == 0.f && !std::signbit(out.back()),
+          "fused ReLU propagates NaN and masks negative infinity with positive zero");
 }
 
 void test_column_views(const GpuEngine& gpu) {
@@ -411,6 +575,110 @@ void test_inplace(const GpuEngine& gpu, const GpuEngine& other) {
     check_error(gpu.add_scaled_inplace(*empty, *foreign, 1.f), EngineErrorCode::device_mismatch, "validate empty source");
 }
 
+void test_command_batch(const GpuEngine& gpu, const GpuEngine& other) {
+    const auto shape = Shape::create({2, 2});
+    const auto row = Shape::create({1, 2});
+    check(shape && row, "create batch shapes");
+    constexpr std::array values{1.f, 2.f, 3.f, 4.f};
+    const auto input = gpu.from_host<float>(*shape, values);
+    const auto invalid = gpu.from_host<int>(*row, std::array{0, 2});
+    auto dst = gpu.zeros<float>(*shape);
+    auto independent = other.from_host<float>(*shape, values);
+    check(input && invalid && dst && independent, "create command batch operands");
+    const auto shared = gpu;
+    std::array<float, 4> out{};
+    const auto completed = gpu.with_command_batch([&]() -> EngineResult<void> {
+        bool called = false;
+        const auto nested = shared.with_command_batch([&]() -> EngineResult<void> {
+            called = true;
+            return {};
+        });
+        check_error(nested, EngineErrorCode::invalid_argument, "reject nested batch on a copied engine");
+        check(!called, "never invoke a rejected callback");
+        {
+            // 索引和中间张量都在读回结果前离开作用域。
+            std::array<std::size_t, 2> order{1, 0};
+            const auto swapped = gpu.gather_columns(*input, order);
+            order.fill(0);
+            check(swapped.has_value(), "enqueue column gather");
+            const auto product = run_matmul(shared, *input, *swapped);
+            check(gpu.add_inplace(*dst, product).has_value(), "consume temporary product");
+        }
+        check(other.add_inplace(*independent, *independent) && other.read(*independent, out)
+              && out == std::array{2.f, 4.f, 6.f, 8.f}, "independent context remains synchronous");
+        check(shared.read(*dst, out) && out == std::array{10.f, 7.f, 22.f, 15.f}, "read waits for preceding commands");
+        check(shared.add_inplace(*dst, *input) && gpu.write(*dst, values), "host write follows pending update");
+        return shared.add_inplace(*dst, *input);
+    });
+    check(completed && gpu.read(*dst, out) && out == std::array{2.f, 4.f, 6.f, 8.f}, "finish remaining work at batch exit");
+
+    const auto rejected = gpu.with_command_batch([&]() -> EngineResult<void> {
+        const auto labels = gpu.gather_columns(*invalid, std::array<std::size_t, 2>{1, 0});
+        check(labels.has_value(), "enqueue invalid labels");
+        const auto gradient = shared.normalized_exp_difference(*dst, *labels);
+        check_error(gradient, EngineErrorCode::invalid_argument, "validate labels before returning a gradient");
+        return std::unexpected(gradient.error());
+    });
+    check_error(rejected, EngineErrorCode::invalid_argument, "propagate invalid labels");
+    const auto failed = gpu.with_command_batch([&]() -> EngineResult<void> {
+        check(gpu.add_inplace(*dst, *input).has_value(), "enqueue update before callback error");
+        return std::unexpected(neuralforge::EngineError{EngineErrorCode::io_error});
+    });
+    check_error(failed, EngineErrorCode::io_error, "propagate callback error");
+    check(gpu.read(*dst, out) && out == std::array{3.f, 6.f, 9.f, 12.f}, "a failed callback does not roll back work");
+
+    struct Stop {};
+    try {
+        static_cast<void>(gpu.with_command_batch([&]() -> EngineResult<void> {
+            check(shared.add_inplace(*dst, *input).has_value(), "enqueue update before exception");
+            throw Stop{};
+        }));
+        check(false, "propagate callback exception");
+    } catch (const Stop&) {
+        check(gpu.read(*dst, out) && out == std::array{4.f, 8.f, 12.f, 16.f}, "complete pending work before rethrowing");
+    }
+    const auto resumed = shared.with_command_batch([&] { return gpu.add_inplace(*dst, *input); });
+    check(resumed && gpu.read(*dst, out) && out == std::array{5.f, 10.f, 15.f, 20.f}, "run another batch after an exception");
+
+    const auto zero = gpu.zeros<float>(*shape);
+    check(zero.has_value(), "create reference zeros");
+    std::optional<Tensor<float>> retained;
+    const auto kept = gpu.with_command_batch([&]() -> EngineResult<void> {
+        // 第一次同步后只剩切片持有乘积，等长输出不能复用它的缓冲区。
+        const auto slice = gpu.slice_view(run_matmul(gpu, *input, *input), 0, 1, 1);
+        std::array<float, 2> saved{};
+        check(slice && shared.read(*slice, saved) && saved == std::array{15.f, 22.f}, "read a view of a temporary product");
+        const auto replacement = run_matmul(shared, *input, *zero);
+        check(gpu.read(replacement, out) && out == std::array<float, 4>{}, "compute a second product after synchronization");
+        check(gpu.read(*slice, saved) && saved == std::array{15.f, 22.f}, "preserve storage retained by a live view");
+        retained = *slice;
+        return {};
+    });
+    check(kept.has_value(), "retain a view across command boundaries");
+    const auto next = shared.with_command_batch([&]() -> EngineResult<void> {
+        const auto replacement = run_matmul(gpu, *input, *zero);
+        check(gpu.read(replacement, out) && out == std::array<float, 4>{}, "write an equal-sized result in the next batch");
+        std::array<float, 2> saved{};
+        check(retained && gpu.read(*retained, saved) && saved == std::array{15.f, 22.f}, "keep an escaped slice across batches");
+        return {};
+    });
+    check(next.has_value(), "share the buffer pool between engine copies");
+
+    // 临时张量在提交前销毁。连续批次反复申请相同大小的缓冲区，结果应只依赖本轮输入。
+    for (const int steps : {7, 4, 7}) {
+        check(gpu.zero_inplace(*dst).has_value(), "clear accumulated products");
+        const auto status = gpu.with_command_batch([&]() -> EngineResult<void> {
+            for (int i = 1; i <= steps; ++i) {
+                const auto temporary = gpu.scaled_difference(*input, *zero, static_cast<float>(i));
+                check(temporary && gpu.add_inplace(*dst, *temporary), "consume each temporary before releasing it");
+            }
+            return {};
+        });
+        const auto sum = static_cast<float>(steps * (steps + 1) / 2);
+        check(status && gpu.read(*dst, out) && out == std::array{sum, 2 * sum, 3 * sum, 4 * sum}, "reuse storage across batches");
+    }
+}
+
 template<typename Engine>
 auto run_sgd_step(const Engine& engine) {
     std::mt19937_64 rng(1234);
@@ -454,6 +722,20 @@ void test_index_limit(const GpuEngine& gpu) {
     check_error(gpu.sum_columns(*left), EngineErrorCode::size_overflow, "reject oversized column count");
     check_error(gpu.add_column_bias(*left, *input), EngineErrorCode::size_overflow, "reject oversized bias output");
     check_error(gpu.sum_columns(*right), EngineErrorCode::size_overflow, "reject oversized reduction output");
+
+    // 两侧均为空，偏置只占一个元素。输出各维可索引，但总元素数超限。
+    constexpr auto extent = std::size_t{1} << 28;
+    const auto lhs_shape = Shape::create({extent, 0});
+    const auto rhs_shape = Shape::create({0, extent});
+    const auto bias_shape = Shape::create({extent, 1});
+    check(lhs_shape && rhs_shape && bias_shape, "create shapes for an oversized empty dot product");
+    const auto lhs = gpu.zeros<float>(*lhs_shape);
+    const auto rhs = gpu.zeros<float>(*rhs_shape);
+    const auto bias = gpu.broadcast_view(*input, *bias_shape);
+    check(lhs && rhs && bias, "create empty operands and a broadcast bias");
+    check_error(gpu.matmul(*lhs, *rhs), EngineErrorCode::size_overflow, "reject oversized zero-filled output");
+    check_error(gpu.matmul_bias(*lhs, *rhs, *bias), EngineErrorCode::size_overflow, "reject oversized bias fallback");
+    check_error(gpu.matmul_bias_positive(*lhs, *rhs, *bias), EngineErrorCode::size_overflow, "reject oversized ReLU fallback");
 }
 
 } // namespace
@@ -469,18 +751,23 @@ int main() {
     const auto other = GpuEngine::create(metal);
     check(cpu && other, "create CPU and independent Metal engines");
     test_transfers(*gpu, *other);
+    test_write_many(*gpu, *other);
     test_copies(*gpu, *other);
     test_copies(*cpu, *gpu);
     test_copies(*gpu, *cpu);
     test_scalar_and_empty(*cpu, *gpu, *other);
     test_matmul_and_columns(*cpu, *gpu);
+    test_training_matmul(*cpu, *gpu);
     test_matmul_views(*gpu);
     test_empty_matmul(*gpu, *other);
+    test_nonfinite_matmul_bias(*gpu, 1, 1, 4);
+    test_nonfinite_matmul_bias(*gpu, 17, 17, 17);
     test_column_views(*gpu);
     test_column_boundaries(*gpu, *other);
     test_linear(*gpu);
     test_generate(*gpu);
     test_inplace(*gpu, *other);
+    test_command_batch(*gpu, *other);
     const auto [expected_before, expected_after] = run_sgd_step(*cpu);
     const auto [before, after] = run_sgd_step(*gpu);
     check_close(before, expected_before, 2, "seeded Linear forward");

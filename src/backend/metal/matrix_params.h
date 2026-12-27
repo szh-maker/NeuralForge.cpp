@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -25,9 +26,60 @@ struct MatrixPair {
     MatrixLayout right;
 };
 
+struct MatmulBiasParams {
+    MatrixPair inputs;
+    MatrixLayout bias;
+    std::uint32_t positive;
+};
+
+struct MatrixBatch {
+    std::int32_t offset;
+    std::int32_t batch_stride;
+    std::int32_t head_stride;
+};
+
+struct BatchedMatmulParams {
+    MatrixPair inputs;
+    MatrixBatch left;
+    MatrixBatch right;
+    std::uint32_t heads;
+    std::uint32_t matrices;
+};
+
+struct GatherParams {
+    MatrixLayout input;
+    std::int32_t columns;
+    std::uint32_t element_bytes;
+};
+
 struct ScaledPair {
     MatrixPair inputs;
     float factor;
+};
+
+struct ClassificationParams {
+    MatrixPair inputs;
+    std::uint32_t index_bytes;
+    std::uint32_t signed_index;
+};
+
+struct CrossEntropyParams {
+    ClassificationParams classes;
+    float divisor;
+};
+
+// slot 为零时读回单批统计，延迟模式下第零项只保存整组校验标记。
+struct BatchParams {
+    CrossEntropyParams loss;
+    std::uint32_t slot;
+};
+static_assert(sizeof(BatchParams) == 56 && offsetof(BatchParams, slot) == 52);
+
+// 对应 cross_entropy.metal 的 BatchStats，所有列的计数不超过 matrix_index_limit。
+struct BatchStats {
+    std::uint32_t invalid;
+    float loss;
+    std::uint32_t correct;
 };
 
 struct InplaceParams {
@@ -39,7 +91,14 @@ struct InplaceParams {
 
 static_assert(sizeof(MatrixLayout) == 5 * sizeof(std::int32_t));
 static_assert(sizeof(MatrixPair) == 2 * sizeof(MatrixLayout));
+static_assert(sizeof(MatmulBiasParams) == sizeof(MatrixPair) + sizeof(MatrixLayout) + sizeof(std::uint32_t));
+static_assert(sizeof(MatrixBatch) == 3 * sizeof(std::int32_t));
+static_assert(sizeof(BatchedMatmulParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + 2 * sizeof(std::uint32_t));
+static_assert(sizeof(GatherParams) == sizeof(MatrixLayout) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(ScaledPair) == sizeof(MatrixPair) + sizeof(float));
+static_assert(sizeof(ClassificationParams) == sizeof(MatrixPair) + 2 * sizeof(std::uint32_t));
+static_assert(sizeof(CrossEntropyParams) == sizeof(ClassificationParams) + sizeof(float));
+static_assert(sizeof(BatchStats) == 12 && offsetof(BatchStats, loss) == 4 && offsetof(BatchStats, correct) == 8);
 static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
 
 // 两个连续视图可以是任意秩。线程索引按元素平铺，需同时检查偏移后的末尾地址。
@@ -54,19 +113,34 @@ static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
                          static_cast<std::int32_t>(src.offset()), alpha};
 }
 
-// 输入是已绑定的非空二维视图。广播后的逻辑尺寸可能远大于实际地址跨度。
-[[nodiscard]] inline std::optional<MatrixLayout> matrix_layout(const TensorLayout& layout) noexcept {
-    const auto dims = layout.shape().dimensions();
-    assert(dims.size() == 2 && !layout.shape().empty());
+// 末两轴定义矩阵。地址上限覆盖整张视图，包括批次和头维度的偏移。
+[[nodiscard]] inline std::optional<MatrixLayout> trailing_matrix_layout(const TensorLayout& layout) noexcept {
+    assert(layout.shape().rank() >= 2 && !layout.shape().empty());
+    const auto dims = layout.shape().dimensions().last<2>();
     if (dims[0] > matrix_index_limit || dims[1] > matrix_index_limit || layout.address_bounds()->last > matrix_index_limit) {
         return std::nullopt;
     }
     // 非单例轴的步长绝对值不超过地址跨度，单例轴的步长可能任意大。
-    const auto strides = layout.strides();
+    const auto strides = layout.strides().last<2>();
     return MatrixLayout{static_cast<std::int32_t>(dims[0]), static_cast<std::int32_t>(dims[1]),
                         static_cast<std::int32_t>(layout.offset()),
                         dims[0] == 1 ? 0 : static_cast<std::int32_t>(strides[0]),
                         dims[1] == 1 ? 0 : static_cast<std::int32_t>(strides[1])};
+}
+
+[[nodiscard]] inline std::optional<MatrixLayout> matrix_layout(const TensorLayout& layout) noexcept {
+    assert(layout.shape().rank() == 2);
+    return trailing_matrix_layout(layout);
+}
+
+// 输入按步长寻址，只有输出用平铺索引。允许从大广播视图中抽取少量列。
+[[nodiscard]] inline std::optional<GatherParams> gather_params(const TensorLayout& input, std::size_t columns, std::size_t element_bytes) noexcept {
+    assert(columns != 0 && element_bytes != 0);
+    const auto layout = matrix_layout(input);
+    if (!layout || columns > matrix_index_limit / input.shape().dimensions()[0] || element_bytes > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return GatherParams{*layout, static_cast<std::int32_t>(columns), static_cast<std::uint32_t>(element_bytes)};
 }
 
 [[nodiscard]] inline std::optional<MatrixPair> matmul_params(const TensorLayout& left, const TensorLayout& right) noexcept {
@@ -77,6 +151,41 @@ static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
     }
     assert(a->cols == b->rows);
     return MatrixPair{*a, *b};
+}
+
+// EngineBase 已验证相同批次前缀和非空内积。三维输入等同于每批只有一个头。
+[[nodiscard]] inline std::optional<BatchedMatmulParams> batched_matmul_params(const TensorLayout& left, const TensorLayout& right) noexcept {
+    const auto dims = left.shape().dimensions();
+    assert((dims.size() == 3 || dims.size() == 4) && dims.size() == right.shape().rank());
+    auto a = trailing_matrix_layout(left);
+    auto b = trailing_matrix_layout(right);
+    const auto heads = dims.size() == 4 ? dims[1] : 1;
+    const auto rows = dims[dims.size() - 2];
+    const auto cols = right.shape().dimensions().back();
+    if (!a || !b || dims[0] > static_cast<std::size_t>(matrix_index_limit) / heads / rows / cols) {
+        return std::nullopt;
+    }
+    // 先把完整的有符号偏移算到矩阵首元素，再按相对步长读取，避免反向视图重复加偏移。
+    const auto batch = [dims](const TensorLayout& layout, MatrixLayout& matrix) {
+        const auto strides = layout.strides();
+        const auto offset = matrix.offset;
+        matrix.offset = 0;
+        return MatrixBatch{offset, dims[0] == 1 ? 0 : static_cast<std::int32_t>(strides[0]),
+                           dims.size() == 4 && dims[1] != 1 ? static_cast<std::int32_t>(strides[1]) : 0};
+    };
+    const auto lhs = batch(left, *a);
+    const auto rhs = batch(right, *b);
+    return BatchedMatmulParams{{*a, *b}, lhs, rhs, static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(dims[0] * heads)};
+}
+
+[[nodiscard]] inline std::optional<MatmulBiasParams> matmul_bias_params(const TensorLayout& left, const TensorLayout& right, const TensorLayout& bias, bool positive) noexcept {
+    const auto inputs = matmul_params(left, right);
+    const auto column = matrix_layout(bias);
+    if (!inputs || !column) {
+        return std::nullopt;
+    }
+    assert(column->rows == inputs->left.rows && column->cols == 1);
+    return MatmulBiasParams{*inputs, *column, positive};
 }
 
 // 逐元素与沿列运算用左侧矩阵的形状计算平铺索引。形状关系由引擎校验。

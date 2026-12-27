@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <random>
 #include <span>
 #include <utility>
@@ -64,6 +65,7 @@ concept SequentialForward = requires(const E& engine, const Tensor<T>& x, const 
 template<typename E, typename T>
 concept SequentialBackward = requires(const E& engine, const Tensor<T>& x, const Linear<T>& linear) {
     linear.backward(engine, x, x);
+    linear.backward_parameters(engine, x, x);
     ReLU<T>{}.backward(engine, x, x);
     Softmax<T>{}.backward(engine, x, x);
 };
@@ -123,17 +125,21 @@ public:
     template<detail::ChecksModel<T> Engine>
     [[nodiscard]] EngineResult<std::vector<Tensor<T>>> parameter_values(const Engine& engine) const;
 
-    // 推理仅返回最终输出，不保留中间张量。
+    // 推理仅返回最终输出。引擎支持时融合相邻的 Linear 和 ReLU，保留原始层序列。
     template<detail::SequentialForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
-    // 缓存每层的输入。反向完成前须保持输入和参数的共享存储内容不变。
+    // 按层缓存反向所需的张量。反向完成前须保持输入和参数的共享存储内容不变。
     template<detail::SequentialForward<T> Engine>
     [[nodiscard]] EngineResult<TrainingPass> forward_train(const Engine& engine, const Tensor<T>& input) const;
 
     // dy 与输出同形。返回本次的输入梯度和参数梯度，由训练循环决定何时累加、更新。
     template<detail::SequentialBackward<T> Engine>
     [[nodiscard]] EngineResult<Gradients> backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const;
+
+    // 使用同一训练缓存，按 make_parameters() 的顺序返回参数梯度，省去首个 Linear 的输入梯度。
+    template<detail::SequentialBackward<T> Engine>
+    [[nodiscard]] EngineResult<std::vector<Tensor<T>>> backward_parameters(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const;
 
 private:
     using Network = detail::SequentialNetwork<T>;
@@ -145,6 +151,9 @@ private:
 
     template<typename Engine>
     EngineResult<Tensor<T>> run(const Engine& engine, const Tensor<T>& input, std::vector<Tensor<T>>* inputs) const;
+
+    template<typename Engine>
+    EngineResult<std::vector<Tensor<T>>> run_backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy, std::optional<Tensor<T>>* dx) const;
 
     template<typename U, typename Bind>
     EngineResult<std::vector<U>> collect_parameters(Bind&& bind) const;
@@ -397,18 +406,36 @@ EngineResult<Tensor<T>> Sequential<T>::run(const Engine& engine, const Tensor<T>
     }
     try {
         Tensor<T> x = input;
+        const auto& layers = network_->layers;
         if (inputs) {
-            inputs->reserve(network_->layers.size());
+            inputs->reserve(layers.size());
         }
-        for (const auto& node : network_->layers) {
-            auto y = std::visit([&](const auto& layer) { return layer.forward(engine, x); }, node);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            bool fused_relu = false;
+            auto y = std::visit([&](const auto& layer) {
+                if constexpr (requires { layer.forward_relu(engine, x); }) {
+                    // 训练时末层 ReLU 必须保留独立的输入，避免改写 pass.output 影响反向。
+                    if (i + 1 < layers.size() && std::holds_alternative<ReLU<T>>(layers[i + 1]) && (!inputs || i + 2 < layers.size())) {
+                        fused_relu = true;
+                        return layer.forward_relu(engine, x);
+                    }
+                }
+                return layer.forward(engine, x);
+            }, layers[i]);
             if (!y) {
                 return std::unexpected(y.error());
             }
             if (inputs) {
                 inputs->push_back(std::move(x));
+                if (fused_relu) {
+                    // ReLU 的输出保留正值与 NaN 的位置，可兼作该层的反向掩码。
+                    inputs->push_back(*y);
+                }
             }
             x = std::move(*y);
+            if (fused_relu) {
+                ++i;
+            }
         }
         return x;
     } catch (const std::bad_alloc&) {
@@ -420,36 +447,70 @@ template<TrainingValue T>
 template<detail::SequentialBackward<T> Engine>
 auto Sequential<T>::backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const
     -> EngineResult<Gradients> {
+    std::optional<Tensor<T>> dx;
+    auto dparams = run_backward(engine, pass, dy, &dx);
+    if (!dparams) {
+        return std::unexpected(dparams.error());
+    }
+    return Gradients{std::move(*dx), std::move(*dparams)};
+}
+
+template<TrainingValue T>
+template<detail::SequentialBackward<T> Engine>
+EngineResult<std::vector<Tensor<T>>> Sequential<T>::backward_parameters(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy) const {
+    return run_backward(engine, pass, dy, nullptr);
+}
+
+template<TrainingValue T>
+template<typename Engine>
+EngineResult<std::vector<Tensor<T>>> Sequential<T>::run_backward(const Engine& engine, const TrainingPass& pass, const Tensor<T>& dy, std::optional<Tensor<T>>* dx) const {
     if (!network_ || pass.owner_ != network_ || pass.inputs_.size() != network_->layers.size()) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
     }
     try {
-        Gradients result{dy, {}};
-        result.dparams.reserve(network_->parameter_count);
+        Tensor<T> gradient = dy;
+        std::vector<Tensor<T>> dparams;
+        dparams.reserve(network_->parameter_count);
+        // 反向先存 db 再存 dw，最后整体反转得到与参数一致的顺序。
+        const auto append = [&](Tensor<T>& dw, Tensor<T>& db) {
+            dparams.push_back(std::move(db));
+            dparams.push_back(std::move(dw));
+        };
         for (std::size_t i = network_->layers.size(); i > 0; --i) {
             const auto& node = network_->layers[i - 1];
             const auto& x = pass.inputs_[i - 1];
-            auto dx = std::visit([&]<typename L>(const L& layer) -> EngineResult<Tensor<T>> {
-                auto g = layer.backward(engine, x, result.dx);
+            // 仅剩首个 Linear 的两个参数时，更早的激活层也无需传播梯度。
+            if (const auto* linear = std::get_if<Linear<T>>(&node); linear && !dx && dparams.size() + 2 == network_->parameter_count) {
+                auto g = linear->backward_parameters(engine, x, gradient);
+                if (!g) {
+                    return std::unexpected(g.error());
+                }
+                auto& [dw, db] = *g;
+                append(dw, db);
+                break;
+            }
+            auto previous = std::visit([&]<typename L>(const L& layer) -> EngineResult<Tensor<T>> {
+                auto g = layer.backward(engine, x, gradient);
                 if constexpr (std::same_as<L, Linear<T>>) {
                     if (!g) {
                         return std::unexpected(g.error());
                     }
-                    // 反向先存 db 再存 dw，最后整体反转得到与参数一致的顺序。
-                    result.dparams.push_back(std::move(g->db));
-                    result.dparams.push_back(std::move(g->dw));
+                    append(g->dw, g->db);
                     return std::move(g->dx);
                 } else {
                     return g;
                 }
             }, node);
-            if (!dx) {
-                return std::unexpected(dx.error());
+            if (!previous) {
+                return std::unexpected(previous.error());
             }
-            result.dx = std::move(*dx);
+            gradient = std::move(*previous);
         }
-        std::reverse(result.dparams.begin(), result.dparams.end());
-        return result;
+        if (dx) {
+            dx->emplace(std::move(gradient));
+        }
+        std::reverse(dparams.begin(), dparams.end());
+        return dparams;
     } catch (const std::bad_alloc&) {
         return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
     }

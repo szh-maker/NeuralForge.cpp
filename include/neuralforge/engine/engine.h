@@ -1,15 +1,25 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <span>
 #include <type_traits>
 
 #include <neuralforge/core/device.h>
+#include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 
 namespace neuralforge {
+
+// 同一批得分的损失、预测正确的样本数和得分梯度。梯度与得分同形，拥有独立存储。
+template<TrainingValue T>
+struct ClassificationBatch {
+    accumulator_t<T> loss;
+    std::size_t correct;
+    Tensor<T> gradient;
+};
 
 // 按元素类型检查同步张量读写。矩阵运算等能力由使用它们的算法单独约束。
 template<typename E, typename T>
@@ -29,6 +39,11 @@ namespace detail {
 template<typename E, typename T>
 concept ChecksMatrix = requires(const E& engine, const Tensor<T>& input) {
     { engine.check_matrix(input) } -> std::same_as<EngineResult<void>>;
+};
+
+template<typename E, typename T, typename Target>
+concept CountsCorrect = requires(const E& engine, const Tensor<T>& x, const Tensor<Target>& y) {
+    { engine.count_correct(x, y) } -> std::same_as<EngineResult<std::size_t>>;
 };
 
 template<typename E, typename T>

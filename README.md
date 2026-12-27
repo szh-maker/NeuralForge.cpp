@@ -2,7 +2,7 @@
 
 NeuralForge.cpp 是一个用 C++26 编写的神经网络框架。计算核心和通用 GPU 接口仅使用头文件。Metal 和 ONNX 适配器按需单独编译。你可以从一个四样本的 XOR 例子开始，跟踪每一层的前向计算、手写反向传播和 SGD 权重更新。
 
-现有训练和推理示例使用 CPU。模型通过 `Sequential` 组合 `Linear`、`ReLU` 和 [`Softmax`](docs/components/softmax.md)。macOS 可选启用 [GpuEngine](docs/components/storage.md#gpu-张量传输)，支持张量视图、同步传输和 [Metal 单精度运算](docs/components/storage.md#metal-矩阵运算)。[XOR 训练测试](tests/metal_activation_test.cpp) 演示如何用 `Sequential<float>`、`MSELoss` 和 SGD 在 Metal 上完成一次参数更新。CUDA 后端尚未实现。
+示例默认使用 CPU。模型通过 `Sequential` 组合 `Linear`、`ReLU` 和 [`Softmax`](docs/components/softmax.md)。macOS 可选启用 [GpuEngine](docs/components/storage.md#gpu-张量传输)，支持张量视图、同步传输、[Metal 单精度运算](docs/components/storage.md#metal-矩阵运算)和[分类评估](docs/components/classification-metrics.md)。[XOR 测试](tests/metal_activation_test.cpp) 和[三分类测试](tests/metal_cross_entropy_test.cpp) 分别演示如何在 Metal 上用 `MSELoss` 和 `CrossEntropyLoss` 计算梯度，再用 SGD 更新 `Sequential<float>` 的参数。CUDA 后端尚未实现。
 
 ## 快速开始
 
@@ -44,7 +44,38 @@ correct 4/4
 ./build/mnist_training --load build/mnist.safetensors
 ```
 
-默认使用 64 个样本一批，训练 10 轮。完整训练建议使用 Release 构建。只训练和评估时可以省略 `--save`，无需启用模型读写。参见 [MNIST 数据加载和训练](docs/components/mnist.md)。
+默认使用 CPU，每批 64 个样本，训练 10 轮。在 macOS 上可配置 `-DNEURALFORGE_ENABLE_METAL=ON` 并重新构建，再给训练或加载命令加上 `--backend metal`。完整训练建议使用 Release 构建。只训练和评估时可以省略 `--save`，无需启用模型读写。参见 [MNIST 后端选择和运行命令](docs/components/mnist.md#训练和评估)。
+
+## 测量矩阵乘法性能
+
+可选的 [matmul_benchmark](docs/development/testing-and-performance.md#矩阵乘法基准) 直接调用引擎，无需下载数据集。默认使用 CPU，报告每次调用的耗时、吞吐量和相对于双精度参考值的最大绝对误差。
+
+```sh
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
+cmake --build build-bench --target matmul_benchmark
+./build-bench/benchmarks/matmul_benchmark --shape 128x784x64 --layout all
+./build-bench/benchmarks/matmul_benchmark --batch 2x4 --shape 128x64x128 --layout transpose-right --threads 4
+./build-bench/benchmarks/matmul_benchmark --linear --shape 128x784x64 --threads 4 --ops-per-sample 8
+./build-bench/benchmarks/matmul_benchmark --shape 512x512x512 --threads 4 --ops-per-sample 8
+```
+
+默认测单线程 CPU 的单次延迟。`--threads 4` 为 CPU 矩阵乘法分配最多 4 个线程，包含调用线程。`--ops-per-sample 8` 每组测 8 次乘法并报告每次的平均耗时。在 macOS 上配置时加上 `-DNEURALFORGE_ENABLE_METAL=ON`，再用 `--backend both` 对照 CPU 和 Metal。
+
+`--batch 2x4` 测量 [批量矩阵乘法](docs/components/tensor.md#批量矩阵乘法)，每次调用处理 2 个样本、每个样本 4 个头。上面的右转置用例对应每头 128 个 token、维度 64 的 `Q × Kᵀ`。
+
+`--linear` 按给定的前向形状分别测量带偏置的 Linear、Linear 加 ReLU、输入梯度和权重梯度的矩阵乘法。也可以用 `--epilogue all` 对照同一形状下普通乘法与两种带偏置的运算。
+
+Metal 后端根据输入布局、输出尺寸和管线能力[自动选择矩阵乘法内核](docs/components/storage.md#metal-矩阵运算)。使用 `--backend metal --kernel auto` 查看实际选择，或用 `--backend metal --kernel all --ops-per-sample 8` 对比所有可测内核。`median_ms` 包含提交和等待，`gpu_ms` 来自 Metal 命令缓冲区的 GPU 时间戳，二者都按单次运算报告。
+
+在 `--backend metal` 或 `--backend both` 后加 `--profile` 可查看[分阶段耗时](docs/development/testing-and-performance.md#metal-分阶段计时)，包括缓冲区分配、选核、命令编码、提交与等待，以及新建和复用的缓冲区数量。
+
+用 `--schedule all` 在相同运算量下比较 [Metal 命令调度](docs/development/testing-and-performance.md#metal-命令调度对比)。以下命令每个计时样本执行 32 次批量乘法，对比同步分组、单次合并和异步提交。加上 `--max-in-flight 2` 可将异步模式限制为最多 2 条命令在途，其他模式保持不变。
+
+```sh
+./build-bench/benchmarks/matmul_benchmark --backend both --threads 8 --schedule all --profile --batch 2x4 --shape 128x64x128 --layout transpose-right --warmup 20 --iterations 31
+```
+
+分组测试默认复用已完成的 Metal 输出缓冲区。加上 `--buffer-reuse both` 可在相同调度下[对比关闭和开启复用](docs/development/testing-and-performance.md#metal-缓冲区复用)，通过 `new_buffers` 和 `reused_buffers` 核对正式样本的分配次数。
 
 ## 保存权重或导出模型
 

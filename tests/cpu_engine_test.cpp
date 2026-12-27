@@ -1,5 +1,6 @@
 #include <neuralforge/engine/cpu_engine.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -7,6 +8,9 @@
 #include <cstdlib>
 #include <limits>
 #include <utility>
+
+#include <neuralforge/core/matrix.h>
+#include <neuralforge/ops/matrix_ops.h>
 
 namespace {
 
@@ -384,6 +388,71 @@ void test_matmul(const neuralforge::CpuEngine& cpu) {
           "matmul computes all four dot products from a transposed view");
 }
 
+void test_matmul_layouts(const neuralforge::CpuEngine& cpu) {
+    using neuralforge::Matrix;
+    constexpr std::size_t m = 67, k = 131, n = 69;
+    const auto make = [&](std::size_t rows, std::size_t cols) {
+        const auto shape = neuralforge::Shape::create({rows, cols});
+        check(shape.has_value(), "create matrix shape");
+        return cpu.generate<float>(*shape, [i = 0]() mutable { return static_cast<float>(i++ % 31 - 15) / 8.f; });
+    };
+    const auto compare = [&](const auto& left, const auto& right) {
+        Matrix<float> a(m, k), b(k, n);
+        check(left && right && cpu.read(*left, a.span()) && cpu.read(*right, b.span()), "pack reference inputs");
+        const auto expected = neuralforge::ops::matmul(a, b);
+        const auto product = cpu.matmul(*left, *right);
+        std::array<float, m * n> values{};
+        check(expected && product && cpu.read(*product, values) && std::ranges::equal(values, expected->span()),
+              "matrix product matches logical dot products across partial blocks");
+    };
+    const auto a = make(m, k);
+    const auto b = make(k, n);
+    const auto at = make(k, m);
+    const auto bt = make(n, k);
+    check(a && b && at && bt, "create rectangular matrix operands");
+    compare(a, b);
+    compare(cpu.transpose_view(*at), b);
+    compare(a, cpu.transpose_view(*bt));
+    compare(cpu.slice_view(*a, 1, k - 1, k, -1), b);
+    const auto column = cpu.slice_view(*a, 1, 3, 1);
+    check(column.has_value(), "select a column to broadcast");
+    compare(cpu.broadcast_view(*column, a->layout().shape()), cpu.slice_view(*b, 1, n - 1, n, -1));
+}
+
+template<typename T>
+void test_matmul_accumulation(const neuralforge::CpuEngine& cpu, T expected) {
+    using neuralforge::Matrix;
+    constexpr std::size_t m = 33, k = 131, n = 65;
+    const auto left = neuralforge::Shape::create({m, k});
+    const auto right = neuralforge::Shape::create({k, n});
+    check(left && right, "create cancellation shapes");
+    // The first and last rows sum 2^24 + 1 - 2^24 and 2^16 + 1 - 2^16.
+    // The products are exact in float, but only the latter sum retains the unit in float.
+    Matrix<T> a(m, k, T{}), b(k, n, T{});
+    a(0, 0) = 4096;
+    a(0, k - 1) = -4096;
+    a(m - 1, 0) = 16;
+    a(m - 1, k - 1) = -16;
+    a(0, 64) = a(m - 1, 64) = 1;
+    for (std::size_t j = 0; j < n; ++j) {
+        b(0, j) = b(k - 1, j) = 4096;
+        b(64, j) = 1;
+    }
+    const auto x = cpu.from_host<T>(*left, a.span());
+    const auto y = cpu.from_host<T>(*right, b.span());
+    check(x && y, "create cancellation inputs");
+    const auto product = cpu.matmul(*x, *y);
+    Matrix<T> values(m, n);
+    check(product && cpu.read(*product, values.span()) && values(0, 0) == expected && values(m - 1, n - 1) == T{1},
+          "preserve accumulation precision and logical inner-dimension order");
+    const auto column = cpu.slice_view(*y, 1, n - 1, 1);
+    check(column.has_value(), "take a strided column for matrix-vector multiplication");
+    const auto vector = cpu.matmul(*x, *column);
+    std::array<T, m> result{};
+    check(vector && cpu.read(*vector, result) && result.front() == expected && result.back() == T{1},
+          "preserve accumulation order across multiple depth blocks with a strided vector");
+}
+
 void test_empty_matmul(const neuralforge::CpuEngine& cpu) {
     using neuralforge::Shape;
     const auto two_by_zero = Shape::create({2, 0});
@@ -398,7 +467,7 @@ void test_empty_matmul(const neuralforge::CpuEngine& cpu) {
     check(zeros && zeros->layout().shape() == *two_by_three && cpu.read(*zeros, values)
           && values == std::array<float, 6>{}, "zero inner dimension produces six zeros");
 
-    // A broadcast can represent this input, but packing it into a Matrix would overflow its byte count.
+    // The logical input byte count overflows even though the backing storage holds one element.
     constexpr auto k = std::numeric_limits<std::size_t>::max() / sizeof(double) + 1;
     const auto zero_by_k = Shape::create({0, k});
     const auto k_by_one = Shape::create({k, 1});
@@ -411,7 +480,12 @@ void test_empty_matmul(const neuralforge::CpuEngine& cpu) {
     check(broadcast.has_value(), "create a large logical right operand");
     auto empty = cpu.matmul(*no_rows, *broadcast);
     check(empty && empty->layout().shape() == *zero_by_one && cpu.read(*empty, {}),
-          "zero-row output preserves shape and skips packing the inputs");
+          "zero-row output preserves shape and skips reading the inputs");
+    const auto row = cpu.transpose_view(*broadcast);
+    check(row.has_value(), "create an oversized logical row");
+    const auto oversized = cpu.matmul(*row, *broadcast);
+    check(!oversized && oversized.error().code == neuralforge::EngineErrorCode::size_overflow,
+          "reject oversized inputs before traversing a nonempty floating-point dot product");
 }
 
 void test_add_column_bias(const neuralforge::CpuEngine& cpu) {
@@ -865,6 +939,10 @@ int main() {
     test_gather_columns(shared);
     test_gather_columns_boundaries(shared, *other);
     test_matmul(shared);
+    test_matmul_layouts(shared);
+    test_matmul_accumulation<float>(shared, 0.f);
+    test_matmul_accumulation<double>(shared, 1.);
+    test_matmul_accumulation<neuralforge::f16>(shared, 0.f);
     test_empty_matmul(shared);
     test_add_column_bias(shared);
     test_sum_columns(shared, *other);

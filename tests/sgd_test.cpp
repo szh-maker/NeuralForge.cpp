@@ -76,6 +76,27 @@ void test_step(const CpuEngine& cpu) {
           cpu.read(b->value(), value) && value[0] == T{-0.375}, "a cleared gradient leaves the value unchanged");
 }
 
+template<TrainingValue T>
+void test_batch_gradient(const CpuEngine& cpu) {
+    const auto optimizer = SGD<T>::create(0.25);
+    const auto shape = Shape::create({1, 2});
+    check(optimizer && shape, "create batch optimizer and shape");
+    auto param = Parameter<T>::from_host(cpu, *shape, std::array<T, 2>{1, 2});
+    const auto saved = cpu.from_host<T>(*shape, std::array<T, 2>{4, 8});
+    const auto batch = cpu.from_host<T>(*shape, std::array<T, 2>{2, -1});
+    check(param && saved && batch && param->accumulate_grad(cpu, *saved), "prepare distinct accumulated and batch gradients");
+
+    std::array<T, 2> values{};
+    check(optimizer->step(cpu, *param, *batch) && cpu.read(param->value(), values) && values == std::array<T, 2>{0.5, 2.25},
+          "apply only the supplied batch gradient");
+    const auto wrong = cpu.transpose_view(*batch);
+    check(wrong.has_value(), "make a gradient of the wrong shape");
+    const auto status = optimizer->step(cpu, *param, *wrong);
+    check(!status && status.error().code == EngineErrorCode::shape_mismatch &&
+          cpu.read(param->value(), values) && values == std::array<T, 2>{0.5, 2.25}, "reject a mismatched gradient before writing");
+    check(cpu.read(param->grad(), values) && values == std::array<T, 2>{4, 8}, "preserve the accumulated gradient");
+}
+
 void test_context_and_precision(const CpuEngine& cpu) {
     const auto other = CpuEngine::create();
     const auto optimizer = SGD<f16>::create(5461.f / 16384.f);
@@ -103,5 +124,8 @@ int main() {
     test_step<float>(*cpu);
     test_step<double>(*cpu);
     test_step<f16>(*cpu);
+    test_batch_gradient<float>(*cpu);
+    test_batch_gradient<double>(*cpu);
+    test_batch_gradient<f16>(*cpu);
     test_context_and_precision(*cpu);
 }

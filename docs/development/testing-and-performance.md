@@ -38,23 +38,35 @@ ctest --test-dir build --output-on-failure
 
 常规构建执行 [gpu_context_test.cpp](../../tests/gpu_context_test.cpp) 和 [gpu_engine_test.cpp](../../tests/gpu_engine_test.cpp)，检查设备选择、错误映射、元素类型和跨引擎复制约束。[第二个翻译单元](../../tests/gpu_engine_link_test.cpp) 始终只链接核心目标，同时引用工厂和张量分配。开启 Metal 时，即使没有设备，测试也会检查两个翻译单元能否找到已链接的适配器。有设备时再验证跨模块分配。[独立入口测试](../../tests/gpu_adapter_link_test.cpp) 还验证主程序只调用业务库时也能保留适配器。关闭 Metal 时仅靠头文件即可链接，请求 `metal:0` 返回 `backend_unavailable`。[metal_matmul_params_test.cpp](../../tests/metal_matmul_params_test.cpp) 在宿主端检查步长编码和 32 位索引边界，无需 GPU。
 
+[metal_matmul_plan_test.cpp](../../tests/metal_matmul_plan_test.cpp) 在宿主端模拟不同管线的线程限制，检查分块阈值、尾块、共享输入，以及回退后线程组尺寸和融合操作的选择。关闭 Metal 时也会运行该测试。
+
 在 macOS 上可单独构建并运行资源测试，不需要模型文件或第三方数据集。
 
 ```sh
 cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEURALFORGE_ENABLE_SAFETENSORS=OFF
-cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test metal_allocation_test metal_engine_test metal_activation_test
+cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
+    metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
+    metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
-`metal_source_test` 通过 `xcrun` 检查三个独立的 `.metal` 文件和构建目录中的 `metal/embedded.metal`。后者与运行时传给 Metal 的源码一致。此测试无需 GPU。当 `xcrun` 找不到 Metal Toolchain 时显示 `Skipped`。如果本机有可直接运行的编译器，可在配置时指定 `-DNEURALFORGE_METAL_COMPILER=/path/to/metal`。显式指定的编译器无法运行或源码编译出错时，测试失败。
+`metal_source_test` 通过 `xcrun` 检查各个独立的 `.metal` 文件和构建目录中的 `metal/embedded.metal`、`metal/embedded_simdgroup.metal`。这两份嵌入源码与运行时传给 Metal 的源码一致。此测试无需 GPU。当 `xcrun` 找不到 Metal Toolchain 时显示 `Skipped`。如果本机有可直接运行的编译器，可在配置时指定 `-DNEURALFORGE_METAL_COMPILER=/path/to/metal`。显式指定的编译器无法运行或源码编译出错时，测试失败。
 
-[metal_allocation_test.cpp](../../tests/metal_allocation_test.cpp) 通过系统默认 GPU 验证真实分配、空资源、容量上限、Storage 归属和释放顺序。[metal_engine_test.cpp](../../tests/metal_engine_test.cpp) 验证跨设备复制、视图读写、空张量、标量和 `f16` 位模式。矩阵测试从 `(37,19) × (19,35)` 开始，依次执行矩阵乘法、列偏置加法和沿列求和，逐步对照 CPU 结果。其他用例覆盖共享存储、转置、负步长、广播、空维度和索引溢出。全连接层用手算值检查 `Linear<float>` 的前向输出及 `dx`、`dw`、`db`。
+[metal_allocation_test.cpp](../../tests/metal_allocation_test.cpp) 通过系统默认 GPU 验证真实分配、空资源、容量上限、Storage 归属和释放顺序。[metal_engine_test.cpp](../../tests/metal_engine_test.cpp) 验证跨设备复制、视图读写、空张量、标量和 `f16` 位模式。`write_many` 测试检查重叠区间的位模式，并验证末个目标无效时其余目标保持原值。矩阵测试从 `(37,19) × (19,35)` 开始，依次执行矩阵乘法、列偏置加法和沿列求和，逐步对照 CPU 结果。其他用例覆盖共享存储、转置、负步长、广播、空维度和索引溢出。全连接层用手算值检查 `Linear<float>` 的前向输出及 `dx`、`dw`、`db`。
+
+分块矩阵乘法测试覆盖非整块尺寸和非连续输入，并在尾块检查加偏置和 ReLU 对 NaN、无穷和正零的处理。[命令批处理](../components/storage.md#metal-命令批处理)测试检查同一上下文的引擎副本、独立上下文、临时张量生命周期、宿主读写和标签校验的同步时机，以及嵌套、回调失败和异常退出。
 
 原地更新测试检查偏移、完全重合、错位重叠、互不相交的共享区间以及非连续源。训练测试以相同种子在 CPU 和 GPU 上按尺寸创建全连接层，执行两次梯度累积和一次 SGD 更新，对照更新前后的预测值。
 
 [metal_activation_test.cpp](../../tests/metal_activation_test.cpp) 对照 CPU 检查 ReLU、Softmax 和 MSE 的前向及反向，覆盖极小梯度、非有限值、共享视图和跨多轮的平方差归约。XOR 用例以同一随机种子初始化两个全连接层，比较两种引擎上单次 SGD 更新前后的 MSE，并检查损失下降。
 
-没有默认设备时三项真机测试返回 77，CTest 显示 `Skipped`。命令队列、缓冲区、计算管线创建失败或计算出错都会导致测试失败。
+[metal_cross_entropy_test.cpp](../../tests/metal_cross_entropy_test.cpp) 对照 CPU 检查整数标签和软标签的损失与梯度，覆盖共享视图、大批次归约、极端得分、概率和的容差边界和非法标签。[延迟汇总](../components/storage.md#metal-延迟汇总)用例覆盖提前读取、整组和尾批加权，以及跨命令缓冲区阻止非法批次和后续批次的参数更新。连续 17 批用例对照同步执行和延迟汇总的累计损失与最终参数。三分类用例验证一次 SGD 更新后交叉熵下降。
+
+[metal_classification_test.cpp](../../tests/metal_classification_test.cpp) 对照 CPU 检查逐列预测、正确数、跨批准确率和混淆矩阵，覆盖并列得分、非连续视图、无效输入和计数矩阵尺寸溢出。
+
+[metal_gather_test.cpp](../../tests/metal_gather_test.cpp) 检查按索引复制列时的元素位模式、视图布局和索引边界，并验证随机分批和数据集划分保留输入与标签的配对。
+
+没有默认设备时，依赖设备的 `metal_*` 单元测试返回 77，MNIST 的 Metal 训练和加载测试按程序输出的无设备提示跳过。CTest 将这些情况显示为 `Skipped`。命令队列、缓冲区、计算管线创建失败或计算出错都会导致测试失败。
 
 ## 组件验收
 
@@ -65,7 +77,7 @@ ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 | 通用算子 | 手算小矩阵、非方阵、零维度、尾块、覆盖与累加、别名规则 |
 | 网络层 | 前向参考值、有限差分梯度检查、多个样本、梯度累加 |
 | 训练闭环 | 固定随机种子、小数据拟合、一次参数更新对照、保存加载往返 |
-| 新后端 | 与 CPU 基准实现比较，覆盖相同形状与数值边界 |
+| 新后端 | 用手算值或独立参考算法验证，再对照各后端在相同形状和数值边界下的结果 |
 
 浮点计算使用绝对与相对误差容限；数据复制等预期精确的操作可以精确比较。对含求和的并行算法，不能凭数学结合律承诺浮点结果逐位一致；需要固定求和顺序或明确误差范围。
 
@@ -73,13 +85,177 @@ ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 
 Shape 和 TensorLayout 的测试各使用两个翻译单元，检查头文件重复定义导致的链接问题。所有权、视图或缓冲区行为变化时，按需使用地址与未定义行为检查工具。
 
+## 矩阵乘法基准
+
+[`matmul_benchmark`](../../benchmarks/matmul_benchmark.cpp) 比较 `float` 矩阵乘法 `[M,K] × [K,N]`。构建选项 `NEURALFORGE_BUILD_BENCHMARKS` 默认关闭，可独立于示例和单元测试开启。仅测试 CPU 时，省略 Metal 选项并使用 `--backend cpu`。
+
+```sh
+cmake -S . -B build-metal-release -DCMAKE_BUILD_TYPE=Release \
+    -DNEURALFORGE_ENABLE_METAL=ON -DNEURALFORGE_BUILD_BENCHMARKS=ON
+cmake --build build-metal-release --target matmul_benchmark
+./build-metal-release/benchmarks/matmul_benchmark --backend both
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --batch 2x4 --layout transpose-right --shape 128x64x128 --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --batch 2x4 --layout contiguous --shape 128x128x64 --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel all --ops-per-sample 8
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel all --linear --shape 128x784x64 --shape 128x784x128 --shape 128x784x256 --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel auto --linear --shape 128x784x64 --shape 128x784x128 --shape 128x784x256 --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --shape 33x17x65 --layout all --epilogue all
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel auto --shape 128x784x32 --shape 128x784x64 --shape 128x784x128 --shape 128x784x256 --shape 128x784x512 --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel register_tiled --shape 33x17x65 --layout all
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel register_tiled_4x4 --shape 65x17x129 --layout all
+./build-metal-release/benchmarks/matmul_benchmark --backend metal --kernel simdgroup --shape 512x768x3072 --ops-per-sample 8
+./build-metal-release/benchmarks/matmul_benchmark --backend both --layout all \
+    --shape 128x784x64 --shape 128x64x784 --warmup 3 --iterations 11
+for group in 1 8; do
+    ./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 4 \
+        --shape 128x784x64 --shape 512x512x512 --ops-per-sample "$group" --iterations 11
+done
+```
+
+| 选项 | 用途 |
+| --- | --- |
+| `--backend` | 默认 `cpu`。指定 `metal` 只测 GPU，指定 `both` 则依次运行 CPU、Metal。启用 Metal 但没有设备时返回 77。 |
+| `--profile` | 配合 `--backend metal` 或 `--backend both` 使用，在每条 Metal 结果下显示[分阶段耗时](#metal-分阶段计时)和缓冲区计数。 |
+| `--kernel` | 默认 `auto`，由 [MatmulPlan](../../src/backend/metal/matmul_plan.h) 自动选择。使用 `metal` 或 `both` 时可以指定下表中的内核名称或 `all`。 |
+| `--batch B`、`--batch BxH` | 选择三维或四维批量乘法。可组合 `--layout`、`--kernel` 和 `--ops-per-sample`，与 `--linear`、`--epilogue` 互斥。 |
+| `--shape MxKxN` | 单个矩阵的逻辑尺寸，可重复指定。批量模式默认测 `128x64x128` 和 `128x128x64`。二维模式默认测量 `128x784x64`、边长 256、512、1024、2048 的方阵和 `512x768x3072`。 |
+| `--layout` | 默认 `contiguous`。可选 `transpose-left`、`transpose-right`、`strided` 或 `all`。跨步模式从右矩阵的第 1 列起每隔两列取一列，列号从 0 开始。 |
+| `--epilogue` | 默认 `none`。可选 `bias`、`bias-relu` 或 `all`。可与任意 `--layout` 组合。 |
+| `--linear` | 按前向形状展开下面四项独立测量。与 `--layout` 和 `--epilogue` 互斥。 |
+| `--warmup`、`--iterations` | 默认每组预热 2 次，再计时 7 次。预热可为 0，计时次数至少为 1。 |
+| `--threads` | [CPU 线程数](../components/tensor.md#cpu-并行矩阵乘法)，包含调用线程，默认 1。在 `both` 模式下仅影响 CPU 行。 |
+| `--ops-per-sample` | 每个计时样本执行的矩阵乘法总次数。默认 1，显式指定 `--schedule` 时默认 32。预热和正式计时都以完整样本为单位。 |
+| `--schedule` | 配合 `--backend metal` 或 `--backend both` 比较[命令调度](#metal-命令调度对比)。可选 `sync`、`merged`、`async` 和 `all`。省略时沿用每样本一次提交的行为。 |
+| `--ops-per-command` | `sync`、`async` 和 `all` 中每个命令缓冲区最多编码的乘法次数，默认取 8 与样本总次数的较小值。取值范围为 1 到样本总次数。 |
+| `--max-in-flight` | 限制已提交且尚未回收的命令缓冲区数量。仅接受正整数，配合 `--schedule async` 或 `--schedule all` 使用，只影响 `async` 行。默认上限为一个样本的提交总数，指定更大的值也按这个数量预留槽位。 |
+| `--buffer-reuse` | 配合 `--backend metal` 或 `--backend both`，选择 `on`、`off` 或 `both` 对比[跨样本缓冲区复用](#metal-缓冲区复用)。默认分组测量开启复用。未显式设置此选项时，单次运算保持即时执行。 |
+
+`--batch 2x4` 表示每次调用计算 8 对独立矩阵。每个样本和每个头使用不同的输入，双精度参考值逐矩阵计算。`--layout transpose-right` 只转置各个右矩阵的末两轴。基准的左右操作数独立分配，共享存储的 Q、K 由 [Metal 批量乘法测试](../../tests/metal_batched_matmul_test.cpp) 单独覆盖。
+
+在上述批量下，`128x64x128` 右转置和 `128x128x64` 连续输入分别有 128 和 64 个 32 × 32 输出块。两组的 `auto` 都会优先尝试 `simdgroup`。可用 `--kernel all` 对比同一形状的各个内核。`--ops-per-sample` 只控制计时样本内的调用次数，不参与单次派发的选核。
+
+指定 `--linear` 或 `--epilogue` 时，输出增加 `epilogue` 列。给定 `W[M,K]`、`X[K,N]`、`b[M,1]` 和上游梯度 `dY[M,N]`，`--linear` 按下表设置逻辑尺寸和输入视图。
+
+| 运算 | 输出中的 M × K × N | layout | epilogue |
+| --- | --- | --- | --- |
+| Linear 前向 `W × X + b` | M × K × N | `contiguous` | `bias` |
+| Linear 与 ReLU 前向 `max(0, W × X + b)` | M × K × N | `contiguous` | `bias-relu` |
+| 输入梯度 `dX = Wᵀ × dY` | K × M × N | `transpose-left` | `none` |
+| 权重梯度 `dW = dY × Xᵀ` | M × N × K | `transpose-right` | `none` |
+
+两种前向分别调用 [Linear](../../include/neuralforge/nn/linear.h) 的层接口。Metal 在一次派发中完成乘法、偏置和可选的 ReLU。CPU 依次执行相同运算，计时包含中间张量开销。两个梯度用例独立生成输入，计时前创建转置视图。这四项不包含偏置梯度、ReLU 反向或参数更新，不能相加估算训练时间。
+
+`--kernel all` 对每个形状、布局和运算依次测量下表中的内核。`--backend both` 下同一项运算的各内核共用一行 CPU 结果。输入分别分配，所以不会测量只用于共享存储的入口。
+
+| 内核 | 计算方式 | 每个线程组覆盖的输出 |
+| --- | --- | --- |
+| `naive` | 每线程 1 个元素 | 由管线执行宽度、线程数上限和矩阵行数决定 |
+| `tiled` | 每线程 1 个元素，共享输入分块 | 16 × 16 |
+| `register_tiled` | 每线程 2 行 × 2 列 | 32 × 32 |
+| `register_tiled_4x4` | 每线程 4 行 × 4 列 | 64 × 64 |
+| `simdgroup` | 4 个 SIMD-group 各计算 16 × 16 个元素 | 32 × 32 |
+
+`auto` 使用[正式后端的选择规则](../components/storage.md#metal-矩阵运算)。在支持 SIMD-group 且管线容量足够的设备上，连续输入的普通乘法 `128×784×N` 的 N 依次取 32、64、128、256、512 时，预期内核依次为 `tiled`、`tiled`、`register_tiled`、`simdgroup`、`simdgroup`。对于同一层的 `--linear --kernel auto`，可按下表核对实际执行的 `kernel` 列。
+
+| 前向形状 | bias | bias-relu | dX | dW |
+| --- | --- | --- | --- | --- |
+| 128×784×64 | `register_tiled` | `tiled` | `simdgroup` | `simdgroup` |
+| 128×784×128 | `register_tiled` | `register_tiled` | `simdgroup` | `simdgroup` |
+| 128×784×256 | `simdgroup` | `simdgroup` | `simdgroup` | `simdgroup` |
+
+`tiled` 和两种寄存器分块内核需要 16 × 16 个线程，`simdgroup` 需要 128 个线程且管线执行宽度为 32。强制选择时会派发完整的线程组，边缘补零。管线创建失败或不满足执行条件会报错，避免将回退结果计入指定内核。
+
+根据 [Apple Metal 特性表](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) 的 SIMD-scoped matrix multiply 要求，基准程序检查默认设备是否支持 Apple7 系列能力。未通过检查时，`--kernel all` 跳过 `simdgroup` 并继续测试其余内核，单独指定 `--kernel simdgroup` 则返回 77。
+
+端到端计时使用 [`steady_clock`](../../benchmarks/benchmark.h)，包括输出分配、计算以及 Metal 的命令提交和等待，排除线程创建、输入准备、上传、结果读回、数值校验和结果析构。
+
+- 默认 `latency` 测一次同步运算从调用到结果可用的时间。
+- `--ops-per-sample 8` 启用 `throughput` 模式。两端都用相同输入连续执行 8 次独立乘法。CPU 在每次乘法内部按配置并行，Metal 默认在一次 `with_command_batch` 中编码整组并在退出时等待完成。每组总耗时除以 8 得到每次运算的摊销耗时，单位为 ms/op。
+- 每组保留全部输出，单精度结果占用约 `4 × B × H × M × N × 每组次数` 字节（缺省轴取 1），另有输入和参考值。测量大矩阵时可减小每组次数。要评估算子融合和参数更新的影响，请同时测量 [MNIST 训练吞吐量](../components/mnist.md#比较训练吞吐量)。
+
+- `mean_ms`、`median_ms`、`min_ms` 分别表示平均、中位和最短耗时。一次乘加计两次浮点运算，`GFLOP/s = 2 × B × H × M × K × N / (median_ms × 10⁶)`。批量模式中的一次运算覆盖全部矩阵，缺省轴取 1。偏置和激活计入耗时，吞吐量的分子统一使用矩阵乘法的运算量。双后端模式下，Metal 行的 `vs_cpu` 为同组 CPU 中位耗时除以 Metal 中位耗时。
+- `kernel` 显示实际执行的 Metal 内核。[计时探针](../../src/backend/metal/matmul_probe.h) 在命令完成后读取 `GPUStartTime` 和 `GPUEndTime`，逐个相加得到每个样本的 GPU 执行时长。排除预热后取中位数，再按每个样本的运算次数均摊得到 `gpu_ms`。`gpu_gflops` 使用该时间计算吞吐量。若任一正式样本中有命令缺少有效时间戳，两项 GPU 统计均显示 `-`。CPU 行的这三列也显示 `-`。
+- 固定种子 5489，各后端和布局使用相同的逻辑输入。左矩阵按 `1 / sqrt(K)` 缩放。每个形状独立计算双精度参考矩阵，按需逐行加上随机偏置并应用 ReLU，逐元素检查最后一组的所有输出。`max_abs` 为最大绝对误差。非有限值、形状错误或超出容差都会导致进程失败。
+- 校验采用 `max(1e-5, float_epsilon × sqrt(K)) + 1e-5 × abs(reference)`。这是针对上述随机输入的经验门限，给超长点积留出累加误差。默认六组的绝对容差均为 `1e-5`。
+
+启用测试后，`benchmark_test` 检查分组统计、预热和结果验证次数。[CPU 并行测试](../../tests/cpu_parallel_test.cpp) 检查实际并发、嵌套回退、引擎副本并发调用以及浮点累加顺序。小矩阵测试覆盖四种布局、分块边界和非法尺寸。同时开启 Metal 和基准时，[融合内核测试](../../tests/metal_matmul_fusion_test.cpp) 逐个强制选择可用内核，检查负步长偏置、NaN、无穷大和 ReLU 输出的正零。CTest 不设置速度门限。
+
+### Metal 命令调度对比
+
+比较同一个 Q × Kᵀ 工作负载的三种提交方式。以下命令的每次乘法都处理 2 个样本、每个样本 4 个头。每个计时样本执行 32 次这样的乘法，CPU 基准只测一遍，三个 Metal 模式共用相同的输入值和双精度参考结果。
+
+```sh
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --schedule all --profile --batch 2x4 --shape 128x64x128 --layout transpose-right --ops-per-sample 32 --ops-per-command 8 --warmup 20 --iterations 31
+```
+
+| `schedule` | 提交方式 | 每样本 `commits` | 每样本 `waits` |
+| --- | --- | ---: | ---: |
+| `sync` | 每编码 8 次就提交并等待，完成后再编码下一组 | 4 | 4 |
+| `merged` | 把 32 次乘法合并到一个命令缓冲区 | 1 | 1 |
+| `async` | 每编码 8 次就提交，继续编码下一组，最后统一等待 | 4 | 1 |
+
+`--schedule all` 按上表顺序测量。使用 `--ops-per-sample 7 --ops-per-command 3` 时，`sync` 和 `async` 分别提交含 3、3、1 次乘法的命令，`merged` 仍只提交一次。探针逐样本校验运算次数、提交和等待次数。所有模式保留全部输出，最后一个计时样本的每个输出都会逐元素校验。
+
+先对比 `sync` 与 `async` 的 `median_ms`，观察在相同提交次数下推迟等待的效果。再对比 `merged` 与 `async`，观察提前提交部分工作是否值得额外的命令开销。每个计时样本独立完成，没有跨样本流水线。调度选项只作用于基准程序。
+
+若要观察在途上限对吞吐量的影响，保持每个样本 32 次乘法、每条命令 8 次乘法，将上限设为 2。
+
+```bash
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --schedule all --profile --batch 2x4 --shape 128x64x128 --layout transpose-right --max-in-flight 2 --warmup 20 --iterations 31
+```
+
+此时 `async` 在提交第 3、4 条命令前分别等待第 1、2 条，样本结束时等待第 4 条，并检查所有剩余命令的状态。结果应为 `commits=4`、`waits=3`。上限为 1 时，`async` 仍可在等待前编码下一条命令，`sync` 则在提交后立即等待。两者的等待次数相同，耗时可能不同。在途上限只约束命令缓冲区，基准仍保留样本的全部输出。
+
+### Metal 分阶段计时
+
+以下两条命令分别测量注意力的 Q × Kᵀ 和 P × V。每次调用处理 2 个样本、每个样本 4 个头，每个计时样本提交一次包含 8 次调用的命令缓冲区。
+
+```sh
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --profile --batch 2x4 --shape 128x64x128 --layout transpose-right --ops-per-sample 8 --iterations 15
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --profile --batch 2x4 --shape 128x128x64 --ops-per-sample 8 --iterations 15
+```
+
+`profile mean_us/op` 行用微秒报告每次调用的**平均耗时**。所有阶段均排除预热，累计时间除以 `iterations × ops_per_sample`。命令调度对比中，`commit` 和 `wait` 分别累计样本内的所有提交和等待。用 `--ops-per-sample 1` 对照可观察分组对各项均摊开销的影响。
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `alloc` | 获取 Metal 输出缓冲区，包括缓存查找、新建资源及其持有对象 |
+| `plan` | 选择内核、查询计算管线及回退。预热为 0 时可能包含首次编译 |
+| `encode` | 按需创建命令缓冲区、创建编码器、绑定资源、编码派发，直到 `endEncoding` |
+| `commit` | 调用 `commit` 到返回 |
+| `wait` | 宿主在 `waitUntilCompleted` 上的等待时间 |
+| `other` | 端到端时间扣除上述五项的余量，包括形状校验、张量封装、分组管理及计时本身的开销 |
+| `total` | 端到端平均耗时，等于主表的 `mean_ms × 1000` |
+| `gpu` | 每个样本内各命令缓冲区的 GPU 时长之和，按每次调用取平均值。主表 `gpu_ms` 使用中位数 |
+| `gap` | 同批样本的 `total − gpu`。GPU 执行可能与宿主编码、提交或等待重叠。多条命令的时长之和排除了命令间的空闲时间，若执行区间重叠也会重复计入重叠部分。`gap` 不能直接视为同步开销 |
+
+任一样本缺少有效 GPU 时间戳时，`gpu` 和 `gap` 显示 `-`，宿主计时仍然有效。分阶段计时会增加时钟读取开销，比较最终吞吐量时可去掉 `--profile` 再跑一遍。
+
+`new_buffers` 和 `reused_buffers` 是当前结果行全部正式样本中成功新建和命中缓存的缓冲区**总次数**。分组测试保留每个输出到组结束，在计时外释放。上述命令预热后通常各复用 120 次。该计数只描述基准中的输出分配，训练时的临时张量生命周期不同。
+
+### Metal 缓冲区复用
+
+使用同一组输入，保持调度方式和在途上限不变，比较跨样本复用对分配耗时和吞吐量的影响。
+
+```sh
+./build-metal-release/benchmarks/matmul_benchmark --backend both --threads 8 --batch 2x4 --shape 128x64x128 --layout transpose-right --schedule async --ops-per-sample 64 --ops-per-command 8 --max-in-flight 4 --buffer-reuse both --profile --warmup 20 --iterations 31
+```
+
+每条 Metal 结果都从空缓存开始，预热计入缓存准备，排除在正式统计之外。`off` 保留样本内的缓存逻辑，样本结束后清空。`on` 允许下一样本复用已完成且没有外部持有者的缓冲区。`both` 对同一调度依次测量两种模式，CPU 行只测一次。显式设置此选项后，即使每个样本只有一次乘法，两种模式也都走批处理路径。
+
+本例每个输出占 512 KiB，64 个输出正好达到[普通批处理缓存上限](../components/storage.md#metal-命令批处理)。预热充分且设备内存充足时，两行均应有 8 次提交、5 次等待。`off` 预计新建 1,984 次，`on` 预计复用 1,984 次。若将预热设为 0，`on` 的首个样本也需要新建 64 个缓冲区。先检查 `max_abs` 和分配计数，再对比 `alloc` 和 `median_ms`。宿主分配可与 GPU 执行重叠，端到端收益需要实测。
+
 ## 优化顺序
+
+用 [MNIST 训练吞吐量对照](../components/mnist.md#比较训练吞吐量)测量端到端训练耗时。CPU 和 Metal 分别与各自改动前的 Release 版本比较，保持数据、种子、批大小和编译选项一致。对照两个后端时使用同一版程序，区分首次编译和预热后的计算开销。
+
+[CPU 矩阵乘法测试](../../tests/cpu_engine_test.cpp)用独立的 `ops::matmul` 对照转置、反向切片、广播和不完整的分块。另用已知结果的消去运算验证多块累加顺序、单列输入和 `f16` 的累加精度。
 
 1. 保留简单、可对照的正确实现，记录输入形状和元素类型。
 2. 测量时间与分配，先定位重复复制、初始化或临时对象。
 3. 根据瓶颈加入输出缓冲复用、缓存分块和向量化。
 4. 计算量足够时再引入线程调度；GPU、混合精度和算子融合另行验证。
 
-基准放在后续的 `benchmarks/`，记录编译器、编译选项、硬件、预热和重复测量方式。不直接沿用参考项目的分块大小、并行阈值或速度数据。
+比较不同版本时保存基准输出首行中的构建类型、编译器、架构、种子和重复次数，另记硬件型号和额外编译选项。不要直接沿用参考项目的分块大小、并行阈值或速度数据。
 
 默认不启用会改变 NaN、Inf 或浮点运算语义的激进选项。性能优化必须同时说明数值影响；没有测量依据时，不增加手写 SIMD、内存池或复杂模板策略。

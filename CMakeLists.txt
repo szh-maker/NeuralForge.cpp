@@ -12,6 +12,8 @@ target_include_directories(neuralforge INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 target_compile_features(neuralforge INTERFACE cxx_std_26)
+find_package(Threads REQUIRED)
+target_link_libraries(neuralforge INTERFACE Threads::Threads)
 
 # A parent project's BUILD_TESTING controls its own tests.
 set(neuralforge_build_tests OFF)
@@ -20,8 +22,13 @@ if(PROJECT_IS_TOP_LEVEL)
     set(neuralforge_build_tests "${BUILD_TESTING}")
 endif()
 option(NEURALFORGE_BUILD_EXAMPLES "Build executable design prototypes and check interface sketches" OFF)
+option(NEURALFORGE_BUILD_BENCHMARKS "Build standalone performance benchmarks" OFF)
 include(cmake/Gpu.cmake)
 include(cmake/ModelIO.cmake)
+
+if(NEURALFORGE_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
 
 if(NOT PROJECT_IS_TOP_LEVEL AND NOT NEURALFORGE_BUILD_EXAMPLES)
     return()
@@ -29,10 +36,10 @@ endif()
 
 set(neuralforge_headers
     core/matrix core/f16 core/precision core/shape core/tensor_layout core/device core/context core/allocation
-    backend/cpu/cpu_context backend/cpu/cpu_allocation backend/gpu/gpu_context backend/gpu/gpu_allocation
+    backend/cpu/cpu_context backend/cpu/cpu_allocation backend/cpu/cpu_executor backend/gpu/gpu_context backend/gpu/gpu_allocation
     engine/storage engine/tensor engine/engine_result engine/engine engine/engine_base
     engine/cpu_engine engine/gpu_engine engine/detail/transfer engine/detail/classification
-    engine/detail/cross_entropy engine/detail/inplace engine/detail/integer engine/detail/normalized_exp
+    engine/detail/cross_entropy engine/detail/inplace engine/detail/integer engine/detail/matmul engine/detail/normalized_exp
     ops/matrix_ops ops/matrix_expr
     nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/mse_loss nn/cross_entropy_loss
     optim/sgd metrics/accuracy model/sequential
@@ -71,7 +78,7 @@ if(neuralforge_build_tests OR NEURALFORGE_BUILD_EXAMPLES)
     target_link_libraries(multiclass_training PRIVATE neuralforge::neuralforge)
 
     add_executable(mnist_training examples/mnist_training.cpp)
-    target_link_libraries(mnist_training PRIVATE ${neuralforge_components})
+    target_link_libraries(mnist_training PRIVATE ${neuralforge_components} neuralforge::gpu)
 
     add_executable(mse_regression examples/mse_regression.cpp)
     target_link_libraries(mse_regression PRIVATE neuralforge::neuralforge)
@@ -99,11 +106,15 @@ if(neuralforge_build_tests)
     target_link_libraries(gpu_engine_test PRIVATE gpu_core_consumer neuralforge::gpu)
     neuralforge_add_test(gpu_adapter_link_test)
     target_link_libraries(gpu_adapter_link_test PRIVATE gpu_core_consumer neuralforge::gpu)
-    # Parameter packing uses only C++ and can be checked without a Metal device.
-    neuralforge_add_test(metal_matmul_params_test)
-    target_include_directories(metal_matmul_params_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    # Dispatch, submission plans and buffer lifetimes can be checked without a Metal device.
+    foreach(test IN ITEMS metal_matmul_params_test metal_matmul_plan_test metal_command_schedule_test metal_buffer_cache_test)
+        neuralforge_add_test(${test})
+        target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    endforeach()
     if(NEURALFORGE_ENABLE_METAL)
-        foreach(test IN ITEMS metal_allocation_test metal_engine_test metal_activation_test)
+        foreach(test IN ITEMS
+                metal_allocation_test metal_engine_test metal_batched_matmul_test metal_gather_test
+                metal_activation_test metal_cross_entropy_test metal_classification_test)
             neuralforge_add_test(${test})
             target_link_libraries(${test} PRIVATE neuralforge::gpu)
             set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
@@ -114,10 +125,12 @@ if(neuralforge_build_tests)
     neuralforge_add_test(matrix_test)
     neuralforge_add_test(matrix_expr_test)
     neuralforge_add_test(matmul_test)
+    neuralforge_add_test(batched_matmul_test)
     neuralforge_add_test(matrix_ops_test)
     neuralforge_add_test(f16_test)
     neuralforge_add_test(engine_test)
     neuralforge_add_test(cpu_engine_test)
+    neuralforge_add_test(cpu_parallel_test)
     neuralforge_add_test(initializer_test)
     neuralforge_add_test(initialized_layers_test)
     neuralforge_add_test(linear_test)
@@ -150,6 +163,32 @@ if(neuralforge_build_tests)
     add_test(NAME storage_crtp_example COMMAND storage_crtp_example)
     add_test(NAME tensor_binding_example COMMAND tensor_binding_example)
     add_test(NAME multiclass_training COMMAND multiclass_training)
+    set(mnist_fixture "${CMAKE_CURRENT_BINARY_DIR}/mnist_fixture")
+    add_test(NAME mnist_training_data COMMAND mnist_test --write-fixture "${mnist_fixture}")
+    set_tests_properties(mnist_training_data PROPERTIES FIXTURES_SETUP mnist_data)
+    set(mnist_backends cpu)
+    if(NEURALFORGE_ENABLE_METAL)
+        list(APPEND mnist_backends metal)
+    endif()
+    foreach(backend IN LISTS mnist_backends)
+        set(mnist_args --backend ${backend} --data "${mnist_fixture}" --batch-size 2)
+        set(mnist_tests mnist_training_${backend})
+        set(mnist_save_args "")
+        if(NEURALFORGE_ENABLE_SAFETENSORS)
+            set(mnist_weights "${mnist_fixture}/${backend}.safetensors")
+            set(mnist_save_args --save "${mnist_weights}")
+            list(APPEND mnist_tests mnist_reload_${backend})
+            add_test(NAME mnist_reload_${backend} COMMAND mnist_training ${mnist_args} --load "${mnist_weights}")
+            set_tests_properties(mnist_reload_${backend} PROPERTIES FIXTURES_REQUIRED mnist_weights_${backend})
+        endif()
+        # Exercise the transition between two training epochs, including a partial final batch.
+        add_test(NAME mnist_training_${backend} COMMAND mnist_training ${mnist_args} --epochs 2 ${mnist_save_args})
+        set_tests_properties(mnist_training_${backend} PROPERTIES
+            FIXTURES_REQUIRED mnist_data FIXTURES_SETUP mnist_weights_${backend})
+        if(backend STREQUAL "metal")
+            set_tests_properties(${mnist_tests} PROPERTIES SKIP_REGULAR_EXPRESSION "No default Metal device is available")
+        endif()
+    endforeach()
     add_test(NAME mse_regression COMMAND mse_regression)
     add_test(NAME mse_regression_split COMMAND mse_regression --split)
     add_test(NAME xor_training COMMAND xor_training)

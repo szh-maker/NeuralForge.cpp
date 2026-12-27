@@ -1,18 +1,24 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <expected>
 #include <memory>
+#include <new>
 #include <span>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <neuralforge/backend/gpu/gpu_allocation.h>
 #include <neuralforge/backend/gpu/gpu_context.h>
 #include <neuralforge/core/context.h>
 #include <neuralforge/core/device.h>
+#include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/detail/transfer.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_base.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/storage.h>
@@ -20,16 +26,47 @@
 
 namespace neuralforge {
 
+namespace detail {
+
+// 设备端按整数标签的实际字宽读取，不能截断宽于 64 位的扩展整数。
+template<typename T>
+concept GpuTrainingTarget = TrainingTarget<T, float> &&
+    (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
+
+} // namespace detail
+
 // 同步传输、视图和 float 运算。创建独立上下文，复制引擎共享原上下文。
 class GpuEngine final : public detail::EngineBase<GpuEngine, detail::GpuContext> {
     using Base = detail::EngineBase<GpuEngine, detail::GpuContext>;
     friend Base;
 
 public:
+    using BatchTotals = context_type::BatchTotals;
+
     // 当前仅支持系统默认 Metal 设备。后端不可用时返回 backend_unavailable。
     [[nodiscard]] static EngineResult<GpuEngine> create(DeviceInfo device);
 
+    // 在当前线程合并同一上下文的连续命令。宿主读写、设备校验和退出回调时等待完成。
+    // 不支持嵌套。失败不回滚已经发出的命令，其他线程须在调用结束后再访问相关张量。
+    template<typename Fn>
+    requires requires(Fn& fn) { { fn() } -> std::same_as<EngineResult<void>>; }
+    [[nodiscard]] EngineResult<void> with_command_batch(Fn&& fn) const;
+
+    // 延迟读取分类统计。返回各批平均损失按样本数加权的总和、正确数与样本数。
+    // 同一线程和上下文的原地加法受设备校验保护，出错前的更新不会回滚。
+    template<typename Fn>
+    requires requires(Fn& fn) { { fn() } -> std::same_as<EngineResult<void>>; }
+    [[nodiscard]] EngineResult<BatchTotals> with_deferred_metrics(Fn&& fn) const;
+
+    // 仅在 with_deferred_metrics 内有效。按列数归一化，梯度用于本次回调中的后续设备运算。
+    // 标签和数值错误可能到同步时才报告，须检查整个回调的结果。
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<Tensor<float>> enqueue_log_softmax_batch(const Tensor<float>& input, const Tensor<Target>& target) const;
+
 private:
+    template<typename Fn>
+    [[nodiscard]] EngineResult<void> run_commands(Fn& fn, BatchTotals* totals) const;
+
     using Operations = context_type::Operations;
 
     explicit GpuEngine(std::shared_ptr<context_type> context) noexcept;
@@ -50,9 +87,19 @@ private:
     [[nodiscard]] static EngineResult<void> write_impl(Tensor<T>& output, std::span<const T> values);
 
     template<detail::GpuStorageValue T>
+    [[nodiscard]] static EngineResult<void> write_many_impl(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values);
+
+    template<detail::GpuStorageValue T>
     [[nodiscard]] static EngineResult<void> clone_impl(const Tensor<T>& input, Tensor<T>& output);
 
+    template<detail::GpuStorageValue T>
+    [[nodiscard]] EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const;
+
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> matmul_bias_impl(
+        const Tensor<float>& left, const Tensor<float>& right, const Tensor<float>& bias, bool positive, Tensor<float>& output
+    ) const;
     [[nodiscard]] EngineResult<void> add_column_bias_impl(const Tensor<float>& input, const Tensor<float>& bias, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> sum_columns_impl(const Tensor<float>& input, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> where_positive_impl(const Tensor<float>& condition, const Tensor<float>& values, Tensor<float>& output) const;
@@ -60,11 +107,35 @@ private:
     [[nodiscard]] EngineResult<float> squared_distance_impl(const Tensor<float>& a, const Tensor<float>& b, std::size_t divisor) const;
     [[nodiscard]] EngineResult<void> normalized_exp_columns_impl(const Tensor<float>& input, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> normalized_exp_columns_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<std::size_t> count_correct_impl(const Tensor<float>& scores, const Tensor<Target>& target) const;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<void> confusion_matrix_impl(const Tensor<float>& scores, const Tensor<Target>& target, Tensor<std::size_t>& output) const;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<float> negative_log_softmax_sum_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor) const;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<void> normalized_exp_difference_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor, Tensor<float>& output) const;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] EngineResult<void> log_softmax_batch_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor, ClassificationBatch<float>& batch) const;
 
     [[nodiscard]] EngineResult<void> add_inplace_impl(Tensor<float>& dst, const Tensor<float>& src) const;
     [[nodiscard]] EngineResult<void> add_scaled_inplace_impl(Tensor<float>& dst, const Tensor<float>& src, float alpha) const;
 
-    [[nodiscard]] static context_type::BufferView buffer_view(const Tensor<float>& input) noexcept;
+    template<detail::GpuStorageValue T>
+    [[nodiscard]] static context_type::BufferView buffer_view(const Tensor<T>& input) noexcept;
+
+    template<detail::GpuTrainingTarget Target>
+    [[nodiscard]] static context_type::TargetView target_view(const Tensor<Target>& target) noexcept;
+
+    template<typename Scalar, auto Operation, typename... Args>
+    [[nodiscard]] EngineResult<Scalar> reduce_f32(const Tensor<float>& input, Args... args) const;
+
     [[nodiscard]] static EngineResult<void> compute_result(context_type::ComputeResult status) noexcept;
 
     // EngineBase 已验证归属、容量和写入连续性。仅借用当前视图覆盖的字节。
@@ -94,6 +165,49 @@ inline EngineResult<GpuEngine> GpuEngine::create(DeviceInfo device) {
         return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
     }
     std::unreachable();
+}
+
+template<typename Fn>
+requires requires(Fn& fn) { { fn() } -> std::same_as<EngineResult<void>>; }
+EngineResult<void> GpuEngine::with_command_batch(Fn&& fn) const {
+    return run_commands(fn, nullptr);
+}
+
+template<typename Fn>
+requires requires(Fn& fn) { { fn() } -> std::same_as<EngineResult<void>>; }
+EngineResult<GpuEngine::BatchTotals> GpuEngine::with_deferred_metrics(Fn&& fn) const {
+    BatchTotals totals;
+    if (auto status = run_commands(fn, &totals); !status) {
+        return std::unexpected(status.error());
+    }
+    return totals;
+}
+
+template<typename Fn>
+EngineResult<void> GpuEngine::run_commands(Fn& fn, BatchTotals* totals) const {
+    if (!valid()) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_engine});
+    }
+    // 回调可以移动引擎。独立持有上下文直到最后一条命令完成。
+    const auto owner = *this;
+    EngineResult<void> result;
+    auto work = [&] { result = fn(); };
+    const auto invoke = +[](void* data) { (*static_cast<decltype(work)*>(data))(); };
+    if (auto status = compute_result(owner.context().run<&Operations::with_command_batch>(&work, invoke, totals)); !status) {
+        return status;
+    }
+    return result;
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<Tensor<float>> GpuEngine::enqueue_log_softmax_batch(const Tensor<float>& input, const Tensor<Target>& target) const {
+    if (auto status = check_class_layout(input, target); !status) {
+        return std::unexpected(status.error());
+    }
+    return compute_matrix<float>(input.layout().shape(), [&](Tensor<float>& gradient) {
+        auto& dst = *storage_of(gradient).gpu_handle()->buffer_;
+        return compute_result(context().run<&Operations::enqueue_log_softmax_batch_f32>(buffer_view(input), target_view(target), dst));
+    });
 }
 
 template<detail::GpuStorageValue T>
@@ -163,12 +277,54 @@ EngineResult<void> GpuEngine::write_impl(Tensor<T>& output, std::span<const T> v
 }
 
 template<detail::GpuStorageValue T>
+EngineResult<void> GpuEngine::write_many_impl(std::span<Tensor<T>> outputs, std::span<const std::type_identity_t<T>> values) {
+    // 映射也可能失败。先取得全部非空目标的字节区间，再一次性提交写入。
+    std::vector<std::span<std::byte>> regions;
+    if (outputs.size() > regions.max_size()) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    try {
+        regions.reserve(outputs.size());
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+    for (auto& output : outputs) {
+        if (output.layout().shape().empty()) {
+            continue;
+        }
+        const auto region = writable_region(output);
+        if (region.empty()) {
+            return std::unexpected(EngineError{EngineErrorCode::transfer_failure});
+        }
+        regions.push_back(region);
+    }
+    auto bytes = std::as_bytes(values);
+    for (const auto region : regions) {
+        std::memcpy(region.data(), bytes.data(), region.size());
+        bytes = bytes.subspan(region.size());
+    }
+    return {};
+}
+
+template<detail::GpuStorageValue T>
 EngineResult<void> GpuEngine::clone_impl(const Tensor<T>& input, Tensor<T>& output) {
     return pack(input, writable_region(output));
 }
 
-inline GpuEngine::context_type::BufferView GpuEngine::buffer_view(const Tensor<float>& input) noexcept {
+template<detail::GpuStorageValue T>
+EngineResult<void> GpuEngine::gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::gather_columns>(buffer_view(input), indices, sizeof(T), dst));
+}
+
+template<detail::GpuStorageValue T>
+GpuEngine::context_type::BufferView GpuEngine::buffer_view(const Tensor<T>& input) noexcept {
     return {*storage_of(input).gpu_handle()->buffer_, input.layout()};
+}
+
+template<detail::GpuTrainingTarget Target>
+GpuEngine::context_type::TargetView GpuEngine::target_view(const Tensor<Target>& target) noexcept {
+    return {buffer_view(target), std::integral<Target> ? sizeof(Target) : 0, std::signed_integral<Target>};
 }
 
 inline EngineResult<void> GpuEngine::compute_result(context_type::ComputeResult status) noexcept {
@@ -178,6 +334,10 @@ inline EngineResult<void> GpuEngine::compute_result(context_type::ComputeResult 
     switch (status.error()) {
     case context_type::ComputeError::size_overflow:
         return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    case context_type::ComputeError::invalid_argument:
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    case context_type::ComputeError::allocation_failure:
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
     case context_type::ComputeError::initialization_failure:
         return std::unexpected(EngineError{EngineErrorCode::initialization_failure});
     case context_type::ComputeError::execution_failure:
@@ -189,6 +349,18 @@ inline EngineResult<void> GpuEngine::compute_result(context_type::ComputeResult 
 inline EngineResult<void> GpuEngine::matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::matmul_f32>(buffer_view(left), buffer_view(right), dst));
+}
+
+inline EngineResult<void> GpuEngine::batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::batched_matmul_f32>(buffer_view(left), buffer_view(right), dst));
+}
+
+inline EngineResult<void> GpuEngine::matmul_bias_impl(
+    const Tensor<float>& left, const Tensor<float>& right, const Tensor<float>& bias, bool positive, Tensor<float>& output
+) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::matmul_bias_f32>(buffer_view(left), buffer_view(right), buffer_view(bias), positive, dst));
 }
 
 inline EngineResult<void> GpuEngine::add_column_bias_impl(const Tensor<float>& input, const Tensor<float>& bias, Tensor<float>& output) const {
@@ -211,25 +383,28 @@ inline EngineResult<void> GpuEngine::scaled_difference_impl(const Tensor<float>&
     return compute_result(context().run<&Operations::scaled_difference_f32>(buffer_view(a), buffer_view(b), scale, dst));
 }
 
-inline EngineResult<float> GpuEngine::squared_distance_impl(const Tensor<float>& a, const Tensor<float>& b, std::size_t divisor) const {
-    if (a.layout().shape().numel() > context().max_kernel_elements()) {
-        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
-    }
-    // 归约在设备上完成，命令成功后只读回一个标量。
-    auto scalar = zeros<float>(Shape{});
+template<typename Scalar, auto Operation, typename... Args>
+EngineResult<Scalar> GpuEngine::reduce_f32(const Tensor<float>& input, Args... args) const {
+    // 归约在设备上完成，计数直接使用整数，避免经过 float 时丢失精度。
+    // 归约内核完整覆盖结果。提前从宿主清零会中断待提交的计算。
+    auto scalar = allocate<Scalar>(Shape{});
     if (!scalar) {
         return std::unexpected(scalar.error());
     }
     auto& dst = *storage_of(*scalar).gpu_handle()->buffer_;
-    auto status = compute_result(context().run<&Operations::squared_distance_f32>(buffer_view(a), buffer_view(b), divisor, dst));
+    auto status = compute_result(context().run<Operation>(buffer_view(input), args..., dst));
     if (!status) {
         return std::unexpected(status.error());
     }
-    float value{};
+    Scalar value{};
     if (auto result = read(*scalar, std::span{&value, 1}); !result) {
         return std::unexpected(result.error());
     }
     return value;
+}
+
+inline EngineResult<float> GpuEngine::squared_distance_impl(const Tensor<float>& a, const Tensor<float>& b, std::size_t divisor) const {
+    return reduce_f32<float, &Operations::squared_distance_f32>(a, buffer_view(b), divisor);
 }
 
 inline EngineResult<void> GpuEngine::normalized_exp_columns_impl(const Tensor<float>& input, Tensor<float>& output) const {
@@ -240,6 +415,40 @@ inline EngineResult<void> GpuEngine::normalized_exp_columns_impl(const Tensor<fl
 inline EngineResult<void> GpuEngine::normalized_exp_columns_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::softmax_backward_f32>(buffer_view(input), buffer_view(dy), dst));
+}
+
+inline EngineResult<void> GpuEngine::argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::argmax_columns_f32>(buffer_view(scores), dst));
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<std::size_t> GpuEngine::count_correct_impl(const Tensor<float>& scores, const Tensor<Target>& target) const {
+    return reduce_f32<std::size_t, &Operations::count_correct_f32>(scores, target_view(target));
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<void> GpuEngine::confusion_matrix_impl(const Tensor<float>& scores, const Tensor<Target>& target, Tensor<std::size_t>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::confusion_matrix_f32>(buffer_view(scores), target_view(target), dst));
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<float> GpuEngine::negative_log_softmax_sum_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor) const {
+    return reduce_f32<float, &Operations::negative_log_softmax_sum_f32>(input, target_view(target), divisor);
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<void> GpuEngine::normalized_exp_difference_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::normalized_exp_difference_f32>(buffer_view(input), target_view(target), divisor, dst));
+}
+
+template<detail::GpuTrainingTarget Target>
+EngineResult<void> GpuEngine::log_softmax_batch_impl(const Tensor<float>& input, const Tensor<Target>& target, std::size_t divisor, ClassificationBatch<float>& batch) const {
+    auto& dst = *storage_of(batch.gradient).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::log_softmax_batch_f32>(
+        buffer_view(input), target_view(target), divisor, dst, batch.loss, batch.correct));
 }
 
 inline EngineResult<void> GpuEngine::add_inplace_impl(Tensor<float>& dst, const Tensor<float>& src) const {

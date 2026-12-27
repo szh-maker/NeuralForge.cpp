@@ -4,11 +4,11 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。训练入口负责用 Parameter 累加梯度，再用 SGD 更新参数。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
-| L0 基础支持 | 数值 traits、错误类型、断言、后续线程调度 | 提供通用支持，不依赖 Matrix、Tensor 或 Layer |
+| L0 基础支持 | 数值 traits、错误类型、断言、[CPU 任务调度](../../include/neuralforge/backend/cpu/cpu_executor.h) | 提供通用支持，不依赖 Matrix、Tensor 或 Layer |
 | L1 数据与代数 | Matrix、Shape、TensorLayout、设备资源、矩阵算法、CPU/GPU 内核 | 存储与通用数学计算，不包含神经网络前后向公式 |
 | L2 计算与算法 | Storage、Tensor、引擎接口与实现、Parameter、Layer、Loss、Optimizer | 引擎执行原语，算法组件组合原语表达公式 |
 | L3 模型组织 | Sequential、LinearSpec | 组合网络层、管理训练缓存、收集参数和梯度 |
@@ -22,9 +22,10 @@
 前向计算的目标路径为：用户入口调用 Model，Model 调用 Layer，Layer 使用引擎原语，引擎实现调用具体计算内核。
 
 - Matrix 管理 CPU 数据。L1 算法通过其公开访问接口计算；优化内核隐藏在后端内部。
-- Tensor 提供形状、类型和设备信息。公共 CPU 引擎负责存储访问和跨上下文复制。
+- Tensor 提供形状、类型和设备信息。CPU 和 GPU 引擎负责各自的存储访问和跨上下文复制。
 - `EngineBase` 校验上下文与布局并组织输出分配。`CpuEngine` 负责 CPU 内存访问和重叠区间处理。[内部计算函数](../../include/neuralforge/engine/detail) 通过只读访问器或 `std::span` 完成分类统计、归一化指数、交叉熵和原地累加，不依赖存储句柄。
 - Layer、Loss、Optimizer 不读取 Tensor 的 CPU 数组，不自行启动线程或调用 GPU API。
+- `CpuEngine` 的副本共享同一组工作线程。矩阵乘法划分输出列，`CpuExecutor` 通过协程派发任务并等待所有工作线程完成。调度器只接收块编号和计算函数。Tensor 仅持有存储上下文，不持有执行器。
 - `core/` 的设备和上下文契约不依赖具体后端。`Storage` 可以持有 CPU 或 GPU 资源，`CpuEngine` 只访问归属当前 CPU 上下文的资源。算法组件通过引擎操作 Tensor。
 - 同一个层的数学公式应复用于不同后端。ReLU、交叉熵、Adam 等语义属于算法组件。
 
@@ -44,9 +45,13 @@
 
 [`detail::EngineBase<Derived, Context>`](../../include/neuralforge/engine/engine_base.h) 以 CRTP 复用流程。它持有上下文并处理资源归属、布局校验、张量构造和视图变换。复制引擎共享上下文，移动转移上下文。各引擎的私有 `*_impl` 成员完成实际内存访问和计算。派生类必须提供相应的实现，基类才会开放 `matmul`、`clone` 和 `add_inplace` 等接口。
 
-例如 `matmul` 在基类检查两个矩阵的归属、秩和内维度。内维度为零时直接返回零张量。`matmul`、`add_column_bias` 和 `sum_columns` 共用 `compute_matrix`，在分配前检查后端的输出索引上限，对非空输出调用对应的计算实现。CPU 浮点矩阵乘法复用 Matrix 算子，非 `bool` 整数逐项检查乘积和中间和。GPU 将缓冲区和布局交给 `GpuContext`，由 Metal 内核直接读取视图。创建视图仅变换布局并校验容量。
+例如 `matmul` 在基类检查两个矩阵的归属、秩和内维度。内维度为零时直接返回零张量。`matmul`、`add_column_bias` 和 `sum_columns` 共用 `compute_matrix`，在分配前检查后端的输出索引上限，对非空输出调用对应的计算实现。[CPU 浮点矩阵乘法](../../include/neuralforge/engine/detail/matmul.h) 直接读取张量视图，分块复用右侧数据，非 `bool` 整数逐项检查乘积和中间和。创建视图仅变换布局并校验容量。
 
-ReLU、Softmax 和 MSELoss 通过引擎调用五个算子。基类检查矩阵归属、形状和空归约，统一分配矩阵输出。后端负责计算和工作区管理。`squared_distance` 返回标量，Metal 在设备上完成归约后只读回一个值。
+GPU 将缓冲区和布局交给 `GpuContext`。Metal 后端用纯 C++ 的 [MatmulPlan](../../src/backend/metal/matmul_plan.h) 选择矩阵乘法内核并计算线程组尺寸。[Metal 上下文](../../src/backend/metal/metal_context.mm) 提供管线限制，绑定资源并编码命令。[矩阵乘法内核](../../src/backend/metal/matmul.metal) 直接读取张量视图。这些细节都留在 Metal 后端内部。
+
+[CommandSchedule](../../src/backend/metal/command_schedule.h) 描述提交间隔、同步方式和在途上限。Metal 上下文负责提交、等待、检查状态和回收资源。普通批处理默认合并命令，延迟训练按统计记录切分，矩阵乘法基准按乘法次数切分。三者共用同一套命令管理逻辑。
+
+ReLU、Softmax、MSELoss 和 CrossEntropyLoss 共用[引擎算子接口](../components/storage.md#metal-激活函数与损失)。基类检查矩阵归属、形状和空归约，统一分配矩阵输出。后端负责计算和工作区管理。交叉熵的标签形状由基类检查，标签值由 CPU 或 Metal 内核校验。
 
 `generate` 由基类分配连续张量，后端按行主序写入生成器产生的值。`add_inplace` 与 `add_scaled_inplace` 共用原地写入校验。各引擎判断两个张量是否共享分配，基类的 `with_contiguous_source` 在源不连续或区间错位重叠时保留源快照，直至本次计算结束。
 
@@ -68,6 +73,7 @@ ReLU、Softmax 和 MSELoss 通过引擎调用五个算子。基类检查矩阵�
 | `io/` | [模型交换与权重文件](../components/serialization.md) 使用公开的模型和引擎接口。[MNIST IDX 读取](../../include/neuralforge/io/mnist_idx.h) 独立解析文件并交给数据集适配器。计算核心不依赖文件格式 |
 | `domain/`、`data/` | L4 模型工厂与数据准备，`data/` 已实现 [TensorDataset 与批次遍历](data-layout.md#数据集与批次遍历) 和 [MNIST 加载](../components/mnist.md) |
 | 根目录的 `examples/`、后续 `apps/` | L5 使用示例及训练推理入口 |
+| 根目录的 [`benchmarks/`](../../benchmarks/) | L5 独立性能测试程序，通过公开引擎接口测量，核心库不依赖计时代码 |
 
 统一入口规划为 `neuralforge/neuralforge.h`。叶子头文件不得反向包含统一入口。
 
@@ -81,8 +87,8 @@ ReLU、Softmax 和 MSELoss 通过引擎调用五个算子。基类检查矩阵�
 
 ## 训练流程与实现顺序
 
-训练循环依次准备 batch、清零参数梯度、执行前向、计算损失及其梯度、执行反向、更新参数。参数值和梯度由 Parameter 组织；优化器只依赖参数接口，不依赖具体网络层。
+训练循环依次准备批次、执行前向、计算损失及其梯度、执行反向、更新参数。每批更新一次时，SGD 可直接使用本批梯度。跨批累积时，在窗口开始前清零 `Parameter` 的梯度，每批反向后累加，窗口结束时更新。损失平均规则见[数据布局](data-layout.md)。
 
-各层手写 `backward`。`Sequential` 按前向顺序收集每个 Linear 的权重和偏置，`g.dparams[i]` 与 `params[i]` 对应。一次前向的缓存只供原模型或共享副本使用。所有依赖同一组参数的反向都完成后，优化器才能更新参数。梯度累积窗口内只清零一次，损失平均规则见[数据布局](data-layout.md)。
+各层手写 `backward`。`Sequential` 按前向顺序收集每个 Linear 的权重和偏置，`g.dparams[i]` 与 `params[i]` 对应。一次前向的缓存只供原模型或共享副本使用。所有依赖同一组参数的反向都完成后，优化器才能更新参数。
 
-当前可通过 CPU 引擎训练小网络、加载数据和保存模型。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可组合 Linear、ReLU 和 Softmax，通过 MSELoss 和 SGD 训练。GPU 上的交叉熵、按索引采样和分类指标仍待实现。通用自动微分、Transformer、混合精度和融合留待后续扩展。
+[MNIST 示例](../components/mnist.md) 支持 CPU 和 Metal 训练、评估及模型读写。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输、[按索引采样](../components/tensor.md#按索引复制列)和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可配合 MSELoss 或 CrossEntropyLoss 和 SGD 训练。最后一层 Linear 的原始得分可直接用于计算交叉熵、[准确率和混淆矩阵](../components/classification-metrics.md)。通用自动微分、Transformer、混合精度留待后续扩展。

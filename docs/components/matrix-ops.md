@@ -42,7 +42,7 @@ db = sum_columns(G)
 
 以上公式是伪代码，C++ 中须检查并解包每一步 expected。W 为 `(out, in)`、X 为 `(in, batch)`、b 为 `(out, 1)`、G 为 `(out, batch)`。测试使用四个样本，逐元素扰动 W、X、b，对标量目标 `sum(Y * G)` 检查三个梯度。
 
-[Linear](../../include/neuralforge/nn/linear.h) 通过 [CpuEngine](tensor.md) 组合这些算子。用 `Linear<T>::create(engine, w.value(), b.value())` 创建层，检查返回的 `EngineResult` 后再使用。工厂要求两个张量都属于当前引擎上下文，形状分别为 `(out, in)` 和 `(out, 1)`。新层与参数共享存储。
+[Linear](../../include/neuralforge/nn/linear.h) 在 [CpuEngine](tensor.md) 上组合这些算子，在 Metal 上可用[融合原语](storage.md#metal-矩阵运算)计算前向。用 `Linear<T>::create(engine, w.value(), b.value())` 创建层，检查返回的 `EngineResult` 后再使用。工厂要求两个张量都属于当前引擎上下文，形状分别为 `(out, in)` 和 `(out, 1)`。新层与参数共享存储。
 
 `forward(engine, x)` 返回输出。`backward(engine, x, dy)` 在创建转置视图和分配梯度前检查 `x` 与 `dy` 的形状，要求特征数匹配且批次大小相同，成功后返回 `dx`、`dw` 和 `db`。调用方保留对应前向的输入，并在反向完成前保持输入和权重的值不变。[全连接层测试](../../tests/linear_test.cpp) 覆盖非方阵权重、反向切片、空批次、形状错误和有限差分梯度。
 

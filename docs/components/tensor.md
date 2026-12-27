@@ -1,6 +1,6 @@
 # Tensor 与 CPU 引擎原型
 
-[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
+[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`permute_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`batched_matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
 
 `generate<T>(shape, generator)` 先分配连续存储，再按行主序逐元素调用同一宿主生成器并完整写入。标量调用一次，空张量或分配失败时不调用。引擎不复制生成器，生成器和类型转换抛出的异常直接向上传播。[参数初始化器](initializer.md) 通过这个接口生成权重，无需额外的宿主数组。
 
@@ -12,7 +12,7 @@
 
 `read` 按逻辑行主序复制元素，连续布局整段复制，非连续布局按步长读取。`write` 要求连续布局，写入连续行切片只更新原 Tensor 的对应行。对非空广播视图写入时，若某个轴长度大于一且步长为零，多个逻辑位置会指向同一元素，`write` 返回 `EngineErrorCode::overlapping_write` 并保留原值。两个操作都要求缓冲区长度等于 `shape.numel()`。标量传一个元素，零元素形状传空 span。长度或上下文校验失败时，目标保留原值。相应的[公共接口测试](../../tests/cpu_engine_test.cpp) 随默认测试运行。
 
-`check_write_layout(layout)` 只检查布局是否允许直接写入，便于调用方在分配缓冲前拒绝广播和非连续目标。`write_many<T>(outputs, values)` 依次取出每个目标需要的元素，要求 `values` 的总长度恰好等于所有目标的元素数之和。它在第一次写入前校验全部目标的上下文、布局、总长度和重叠区间。若多个目标共享存储，重叠部分的待写数据须逐位相同，否则返回 `overlapping_write`。所有错误均保留原值。[加载权重](serialization.md) 使用这一接口一次写回整个模型。
+`check_write_layout(layout)` 只检查布局是否允许直接写入，便于调用方在分配缓冲前拒绝广播和非连续目标。CPU 和 Metal 的 `write_many<T>(outputs, values)` 都按目标顺序写入，要求 `values` 的总长度恰好等于所有目标的元素数之和。引擎在第一次写入前校验全部目标的上下文、布局、总长度和重叠区间。若多个目标共享存储，重叠部分的待写数据须逐位相同，否则返回 `overlapping_write`。失败时所有目标均保留原值。[加载权重](serialization.md) 使用这一接口一次写回整个模型。
 
 ### 原地清零与累加
 
@@ -20,7 +20,7 @@
 
 所有张量须属于当前上下文，目标必须连续。两种加法都要求源和目标同形。源视图非连续或与目标错位重叠时，引擎先按逻辑顺序复制源值。连续区间完全重合或互不相交时可以直接累加。校验或复制失败时，目标保持原值。
 
-对除 `bool` 外的整数，`add_inplace` 在写入前检查所有元素。只要有一个和超出元素类型的表示范围，就返回 `arithmetic_overflow`，整个目标张量保持原值。这也适用于用 `std::size_t` 累加混淆矩阵的场景。
+对除 `bool` 外的整数，`cpu.add_inplace` 在写入前检查所有元素。只要有一个和超出元素类型的表示范围，就返回 `arithmetic_overflow`，整个目标张量保持原值。这也适用于用 `std::size_t` 累加混淆矩阵的场景。`gpu.add_inplace` 仅支持 `float`。
 
 ### 深拷贝与二维矩阵乘法
 
@@ -28,13 +28,57 @@
 
 `source.clone(input)` 在源 CPU 上下文创建独立副本。`target.copy_from(source, input)` 由源引擎读取输入，在目标 CPU 上下文分配副本。两者都保留输入形状，按逻辑行主序将元素复制到偏移为零的连续存储。复制后可以分别修改源张量和副本。
 
-`cpu.matmul(left, right)` 接受当前上下文中形状为 `{M, K}` 和 `{K, N}` 的同类型二维张量，返回独立、连续的 `{M, N}` 张量。秩不为二时返回 `layout_error` 并保留 `LayoutError::rank_mismatch`，内维不匹配时返回 `shape_mismatch`。当 `K == 0` 时结果全零。当 `M == 0` 或 `N == 0` 时直接返回对应形状的空张量。浮点乘积将两个输入按逻辑顺序各复制到一个临时 Matrix，调用已有矩阵乘法，再把结果复制回输出 Tensor。
+`cpu.matmul(left, right)` 接受当前上下文中形状为 `{M, K}` 和 `{K, N}` 的同类型二维张量，返回独立、连续的 `{M, N}` 张量。秩不为二时返回 `layout_error` 并保留 `LayoutError::rank_mismatch`，内维不匹配时返回 `shape_mismatch`。当 `K == 0` 时结果全零。当 `M == 0` 或 `N == 0` 时直接返回对应形状的空张量。
+
+[CPU 乘法内核](../../include/neuralforge/engine/detail/matmul.h) 按视图的偏移和有符号步长读取输入，直接写入连续输出。对于 `float`，内核每次计算 4 行、16 列的结果，沿 K 轴每次取最多 64 项。右侧小块按行排好后可在多行之间复用，转置、反向切片与广播输入也无需整张复制。`double` 的列块宽度为 8。每个点积都按原有 K 顺序累加，不足整块的行列单独处理。`f16` 使用单精度完成整个点积后再写回。
 
 对除 `bool` 外的整数，CPU 直接按张量布局读取输入。`matmul` 检查点积的每个乘积和中间和，`add_column_bias` 检查每次偏置加法，`sum_columns` 检查每次累加。任一步超出元素类型的表示范围都返回 `arithmetic_overflow`，输入保持原值，调用方不会收到部分结果。直接调用 [Matrix 算子](matrix-ops.md) 时仍由调用方保证整数运算可表示。
 
+### 批量矩阵乘法
+
+`engine.batched_matmul(left, right)` 对末两轴执行矩阵乘法，为每个批次和头独立计算结果。CPU 与 [Metal](storage.md#metal-矩阵运算) 共用以下形状规则。
+
+| 左输入 | 右输入 | 连续输出 |
+| --- | --- | --- |
+| `[B,M,K]` | `[B,K,N]` | `[B,M,N]` |
+| `[B,H,M,K]` | `[B,H,K,N]` | `[B,H,M,N]` |
+
+输入必须来自同一引擎上下文。两侧秩不同或秩超出三维和四维时返回 `layout_error` 并保留 `rank_mismatch`。批次、头数或内维不匹配时返回 `shape_mismatch`。要让多个头共用一组键，可先用 `broadcast_view` 将 `[B,1,T,D]` 显式扩展为 `[B,H,T,D]`。空批次和空输出保留形状，空内积返回全零。
+
+`permute_view(input, axes)` 让输出的第 i 轴对应输入的第 `axes[i]` 轴。每个轴须出现一次，操作只改变形状和步长。下面的函数从 `[B,T,H,D]` 布局计算每个头的原始相关性得分 `[B,H,T,T]`，省去重排数据的拷贝。
+
+```cpp
+template<typename Engine>
+neuralforge::EngineResult<neuralforge::Tensor<float>> attention_scores(const Engine& engine, const neuralforge::Tensor<float>& q, const neuralforge::Tensor<float>& k) {
+    auto queries = engine.permute_view(q, {0, 2, 1, 3});
+    if (!queries) {
+        return std::unexpected(queries.error());
+    }
+    auto keys_t = engine.permute_view(k, {0, 2, 3, 1});
+    if (!keys_t) {
+        return std::unexpected(keys_t.error());
+    }
+    return engine.batched_matmul(*queries, *keys_t);
+}
+```
+
+[CPU 测试](../../tests/batched_matmul_test.cpp) 和 [Metal 测试](../../tests/metal_batched_matmul_test.cpp) 还演示了从同一块存储切出 Q、K、V。示例只校验矩阵乘法，完整的因果注意力还需要缩放、掩码和沿键轴的 Softmax。
+
+### CPU 并行矩阵乘法
+
+使用 `CpuEngine::create(4)` 时，调用线程和 3 个常驻工作线程共同计算。无参 `create()` 与 `create(1)` 都走单线程路径，传 0 返回 `invalid_argument`。创建线程失败返回 `initialization_failure`，内存分配失败返回 `allocation_failure`。使用 CMake 目标 `neuralforge::neuralforge` 会自动传递系统线程库依赖。
+
+二维乘法对累加类型与输出类型相同的浮点矩阵按列分工。至少有两个完整列块且 `M × K × N` 达到 4,194,304 次乘加时才尝试并行。每个列块独立完成所有行和完整 K 轴，最后一个块处理剩余列。整数、`f16`、单列向量和小矩阵沿用串行内核。
+
+批量乘法按整批的乘加次数判断同一阈值。线程池可以同时计算不同矩阵和不同列块。单列乘法和 `f16` 可在矩阵之间并行，整数仍逐个检查溢出。
+
+[执行器](../../include/neuralforge/backend/cpu/cpu_executor.h) 为每个参与的工作线程分派一个协程。协程在调用线程挂起，由工作线程恢复并连续领取可用列块。所有任务结束后 `matmul` 才返回。创建协程帧时内存不足，调用线程与已启动的任务继续处理剩余块。
+
+引擎副本共享执行器。执行器忙碌时，另一次调用直接在自己的调用线程计算。允许并发读取同一输入，计算过程中不能通过其他别名写入。最后一个引擎副本销毁后工作线程退出。
+
 ### 按索引复制列
 
-`cpu.gather_columns(input, indices)` 接收形状为 `[M, N]` 的矩阵和长度为 `K` 的 `std::span<const std::size_t>`，返回独立连续的 `[M, K]` 张量。第 `j` 列取自输入的第 `indices[j]` 列，索引从零开始，可以乱序或重复。转置、反向切片和广播都以视图的逻辑列为准。
+`engine.gather_columns(input, indices)` 接收形状为 `[M, N]` 的矩阵和长度为 `K` 的 `std::span<const std::size_t>`，返回独立连续的 `[M, K]` 张量。第 `j` 列取自输入的第 `indices[j]` 列，索引从零开始，可以乱序或重复。转置、反向切片和广播都以视图的逻辑列为准。
 
 例如，按 `{2, 0, 2}` 取列后，输入的第 2 列会出现在输出的首列和末列。
 
@@ -43,7 +87,11 @@
 5 6 7 8   →   7 5 7
 ```
 
-空索引返回 `[M, 0]`。引擎在分配输出前检查所有索引，即使 `M = 0`，索引也必须小于 `N`。越界返回 `EngineErrorCode::layout_error`，并保留 `LayoutError::index_out_of_bounds`。
+空索引返回 `[M, 0]`。CPU 和 GPU 共用 `EngineBase`，在宿主端检查所有索引后再分配输出。即使 `M = 0`，索引也必须小于 `N`。越界返回 `EngineErrorCode::layout_error`，并保留 `LayoutError::index_out_of_bounds`。
+
+`gpu.gather_columns` 只上传索引，[Metal 内核](../../src/backend/metal/gather.metal) 在设备上按位复制元素。支持全部 `GpuStorageValue`，包括 `f16`、`float`、`double` 和除 `bool` 外的整数。
+
+Metal 的非空采样要求输入行数、列数、最大物理元素索引和输出元素数均不超过 `INT32_MAX`，否则返回 `size_overflow`。广播输入的逻辑元素总数可以更大。例如把单个元素广播到 `[65536, 32768]`，仍可抽取两列得到 `[65536, 2]` 的输出。
 
 ### 列偏置加法
 
@@ -132,6 +180,8 @@ allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更�
 | `zeros<T>(shape)` | 新建连续布局和 allocation，元素初始化为 `T{}`；先检查字节数及有符号地址范围 |
 | `from_host<T>(shape, span)` | 宿主数量必须等于 numel；复制到独立连续存储，返回后不再借用宿主输入 |
 | `transpose_view(input)` | 二维轴交换；非二维保留 `LayoutError::rank_mismatch` |
+| `permute_view(input, axes)` | 任意秩轴置换，允许传入轴编号列表或 span，保留原始存储 |
+| `batched_matmul(left, right)` | 三维或四维输入的末两轴相乘，批次前缀须相同，输出为独立连续张量 |
 | `reshape_view(input, shape)` | 保持逻辑地址序列；不能表达时保留 `reshape_not_viewable` |
 | `slice_view(input, axis, start, count, step)` | 与 TensorLayout 切片规则一致，支持反向和间隔读取 |
 | `broadcast_view(input, shape)` | 右对齐广播，扩展轴步长为零，不新增元素缓冲 |
@@ -141,7 +191,7 @@ allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更�
 | `copy_from(source_engine, input)` | 源引擎校验及读取，目标引擎分配独立连续存储；同上下文也深拷贝 |
 | `argmax_columns(scores)` | 按列取最大值的首个行号，返回形状为 `[1, batch]` 的连续 `Tensor<std::size_t>` |
 | `count_correct(scores, target)` | 比较每列的预测类别和真实类别，返回 `std::size_t` 正确数。无需分配混淆矩阵 |
-| `confusion_matrix(scores, target)` | 返回独立的 `[classes, classes]` 计数矩阵，行是真实类别，列是预测类别。标签与边界规则见[分类评估](classification-metrics.md) |
+| `confusion_matrix(scores, target)` | 返回独立连续的 `[classes, classes]` 计数矩阵，行是真实类别，列是预测类别。标签与边界规则见[分类评估](classification-metrics.md) |
 | `where_positive(condition, values)` | 条件为正时保留对应值，非正时输出正零，条件为 NaN 时传播该 NaN。返回独立的同形连续张量 |
 | `normalized_exp_columns(input)` | 逐列减去最大值后计算归一化指数。输入须为二维矩阵，零行返回 `empty_reduction`，零列保留形状 |
 | `normalized_exp_columns_backward(input, dy)` | 使用原始输入和同形上游梯度计算 [Softmax 输入梯度](softmax.md)。两个算子均支持非连续视图，结果为独立的同形连续张量 |
@@ -202,6 +252,6 @@ ctest --test-dir build --output-on-failure
 
 [契约检查](../../tests/tensor_engine_design_test.cpp) 覆盖共享写入、独立布局元数据、clone 独立性、跨上下文往返、相同上下文深拷贝、组合视图、非零 offset 写入、标量、空张量、移动和自赋值、失败前校验、字节及地址溢出、double 精度和 F16 原始位保留。现有 Allocation 测试继续验证最后一个所有者释放资源与上下文。内存耗尽尚未通过故障注入验证。
 
-CPU 矩阵乘法仍可减少临时 Matrix 的分配和复制。[Metal 矩阵运算](storage.md#metal-矩阵运算) 已直接按 Tensor 布局读取输入。[Metal 资源测试](../development/testing-and-performance.md#metal-资源测试) 覆盖设备分配、同步传输、共享视图、矩阵运算以及用 ReLU、Softmax 和 MSE 训练多层网络的单次更新。
+[Metal 矩阵运算](storage.md#metal-矩阵运算) 已直接按 Tensor 布局读取输入。[Metal 资源测试](../development/testing-and-performance.md#metal-资源测试) 覆盖设备分配、同步传输、共享视图、矩阵运算以及用 ReLU、Softmax 和 MSE 训练多层网络的单次更新。
 
 [完整接口草图](../../examples/storage_engine_design.cpp) 中的仿射公式仍只做编译检查。公共 CPU 引擎已支持 [Linear 前向与反向计算](matrix-ops.md#仿射计算的组合)。[Sequential 与 XOR 训练](sequential.md) 展示如何用各层手写的反向传播完成训练循环。通用自动微分仍属后续工作。

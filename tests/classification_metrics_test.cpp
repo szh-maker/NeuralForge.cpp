@@ -17,8 +17,10 @@
 #include <neuralforge/core/tensor_layout.h>
 #include <neuralforge/data/batch.h>
 #include <neuralforge/engine/cpu_engine.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
+#include <neuralforge/nn/cross_entropy_loss.h>
 
 namespace {
 using namespace neuralforge;
@@ -125,6 +127,19 @@ void test_accumulation(const CpuEngine& cpu) {
         check(metric.correct() == 3 && metric.total() == 5 && take(metric.compute()) == whole && whole == 3. / 5,
               "accumulate by sample count");
     };
+    unchanged();
+    metric.reset();
+    const auto merged = [&](const auto& x, const auto& y) {
+        return metric.update(take(CrossEntropyLoss<float>{}.forward_backward(cpu, x, y)));
+    };
+    check(for_each_batch(cpu, scores, labels, 3, merged).has_value(), "reuse correct counts including the tail");
+    unchanged();
+    const auto impossible = metric.update(ClassificationBatch<float>{0.f, 6, scores});
+    check(!impossible && impossible.error().code == EngineErrorCode::invalid_argument, "reject more correct predictions than samples");
+    const auto scalar = metric.update(ClassificationBatch<float>{0.f, 0, take(cpu.zeros<float>(Shape{}))});
+    check(!scalar && scalar.error().code == EngineErrorCode::layout_error, "reject a non-matrix gradient");
+    const auto no_samples = metric.update(ClassificationBatch<float>{0.f, 0, take(cpu.zeros<float>(matrix(2, 0)))});
+    check(!no_samples && no_samples.error().code == EngineErrorCode::empty_reduction, "reject an empty gradient");
     unchanged();
     const auto bad = take(cpu.from_host<int>(matrix(1, 5), std::array{0, 0, 0, 0, 2}));
     const auto invalid = metric.update(cpu, scores, bad);

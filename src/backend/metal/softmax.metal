@@ -4,39 +4,12 @@
 // multiply one factor before the full probability would underflow.
 template<bool Gradient>
 inline int softmax_column(device const float* input, device float* output, constant MatrixLayout& layout, int col) {
-    int peak = 0;
-    float maximum = input[matrix_index(layout, 0, col)];
-    for (int row = 1; row < layout.rows; ++row) {
-        const float value = input[matrix_index(layout, row, col)];
-        if (value > maximum || isnan(value)) {
-            maximum = value;
-            peak = row;
-        }
-    }
-
-    // A NaN, a positive infinity or an all-negative-infinity column has no finite normalizer.
-    if (!isfinite(maximum)) {
-        for (int row = 0; row < layout.rows; ++row) {
-            output[row * layout.cols + col] = NAN;
-        }
-        return peak;
-    }
-
-    float tail = 0.0f;
-    float correction = 0.0f;
-    for (int row = 0; row < layout.rows; ++row) {
-        const float shifted = input[matrix_index(layout, row, col)] - maximum;
-        const float value = exp(Gradient ? 0.5f * shifted : shifted);
-        output[row * layout.cols + col] = value;
-        if (row != peak) {
-            add_compensated(Gradient ? value * value : value, tail, correction);
-        }
-    }
-    const float denominator = Gradient ? sqrt(1.0f + tail) : 1.0f + tail;
+    const auto stats = shifted_exp_column<Gradient>(input, output, layout, col);
+    const float denominator = Gradient ? sqrt(1.0f + stats.tail) : 1.0f + stats.tail;
     for (int row = 0; row < layout.rows; ++row) {
         output[row * layout.cols + col] /= denominator;
     }
-    return peak;
+    return stats.peak;
 }
 
 kernel void softmax_f32(device const float* input [[buffer(0)]], device float* output [[buffer(2)]], constant MatrixLayout& layout [[buffer(3)]], uint col [[thread_position_in_grid]]) {
