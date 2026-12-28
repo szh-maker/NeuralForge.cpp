@@ -1,13 +1,12 @@
 #include "benchmark.h"
+#include "benchmark_runner.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <expected>
 #include <limits>
 #include <new>
 #include <optional>
@@ -16,7 +15,6 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -37,6 +35,11 @@
 
 namespace {
 using namespace neuralforge;
+using benchmark::Batch;
+using benchmark::check;
+using benchmark::number;
+using benchmark::parse_batch;
+using benchmark::take;
 using detail::metal::MatmulEpilogue;
 using detail::metal::MatmulKernel;
 using detail::metal::SubmissionMode;
@@ -51,13 +54,6 @@ struct Workload {
     Dimensions shape;
     std::string_view layout;
     MatmulEpilogue epilogue;
-};
-
-// 零表示未指定该轴。显式的 --batch 1 和 --batch 1x1 仍分别创建三维和四维张量。
-struct Batch {
-    std::size_t batches = 0;
-    std::size_t heads = 0;
-    std::size_t matrices = 1;
 };
 
 constexpr std::array<std::string_view, 4> layouts{"contiguous", "transpose-left", "transpose-right", "strided"};
@@ -142,43 +138,11 @@ struct Options {
     std::size_t threads = 1;
 };
 
-void check(bool ok, const char* message) {
-    if (!ok) {
-        std::fprintf(stderr, "%s\n", message);
-        std::exit(EXIT_FAILURE);
-    }
-}
-
-template<typename T, typename E>
-T take(std::expected<T, E> result, const char* message) {
-    check(result.has_value(), message);
-    return std::move(*result);
-}
-
-std::size_t number(std::string_view text, bool allow_zero = false) {
-    std::size_t value{};
-    const auto end = text.data() + text.size();
-    const auto result = std::from_chars(text.data(), end, value);
-    check(result.ec == std::errc{} && result.ptr == end && (allow_zero || value > 0), "Invalid integer or zero dimension");
-    return value;
-}
-
 Dimensions parse_shape(std::string_view text) {
     const auto first = text.find('x');
     const auto last = text.rfind('x');
     check(first != last, "Expected --shape MxKxN");
     return {number(text.substr(0, first)), number(text.substr(first + 1, last - first - 1)), number(text.substr(last + 1))};
-}
-
-Batch parse_batch(std::string_view text) {
-    const auto split = text.find('x');
-    const auto batches = number(text.substr(0, split));
-    if (split == std::string_view::npos) {
-        return {batches, 0, batches};
-    }
-    const auto heads = number(text.substr(split + 1));
-    check(batches <= std::numeric_limits<std::size_t>::max() / heads, "Batch count overflow");
-    return {batches, heads, batches * heads};
 }
 
 std::vector<Workload> make_workloads(std::span<const Dimensions> shapes, std::string_view layout, std::string_view epilogue, bool linear) {
@@ -420,29 +384,6 @@ double verify(const Engine& engine, const Tensor<float>& output, const Matrices&
     return maximum;
 }
 
-// 每个样本保留全部输出。Metal 在同一个批处理作用域内按指定策略提交，退出时确保全部完成。
-template<typename Engine, typename Operation>
-std::vector<Tensor<float>> run_group(const Engine& engine, const Operation& compute, std::size_t count, const char* failure) {
-    std::vector<Tensor<float>> outputs;
-    outputs.reserve(count);
-    auto run = [&]() -> EngineResult<void> {
-        for (std::size_t i = 0; i < count; ++i) {
-            auto product = compute();
-            if (!product) {
-                return std::unexpected(product.error());
-            }
-            outputs.push_back(std::move(*product));
-        }
-        return {};
-    };
-    if constexpr (requires { engine.with_command_batch(run); }) {
-        check(engine.with_command_batch(run).has_value(), failure);
-    } else {
-        check(run().has_value(), failure);
-    }
-    return outputs;
-}
-
 const char* failure_message(std::optional<MatmulKernel> kernel) {
     if (!kernel) {
         return "Matrix multiplication failed";
@@ -535,27 +476,10 @@ double run_case(
                       options.profile ? &profile : nullptr, policy, reuse_buffers);
     }
 #endif
-    const auto* failure = failure_message(kernel);
-    double error = 0;
-    std::optional<benchmark::Statistics> stats;
-    // 显式比较复用时，单次乘法也走相同的批处理路径，避免将作用域开销只计入其中一组。
-    if (options.operations == 1 && options.buffer_reuse.empty()) {
-        stats = benchmark::measure(options.warmup, options.iterations, [&] {
-            return take(compute(), failure);
-        }, [&](const auto& output) {
-            error = verify(engine, output, data, epilogue);
-        });
-    } else {
-        stats = benchmark::measure(options.warmup, options.iterations, [&] {
-            return run_group(engine, compute, options.operations, failure);
-        }, [&](const auto& outputs) {
-            check(outputs.size() == options.operations, "Incomplete operation group");
-            for (const auto& output : outputs) {
-                error = std::max(error, verify(engine, output, data, epilogue));
-            }
-        }, options.operations);
-    }
-    check(stats && stats->median_ms > 0, "Invalid timing samples or clock resolution too low");
+    const benchmark::Samples samples{options.warmup, options.iterations, options.operations, !options.buffer_reuse.empty()};
+    const auto [stats, error] = benchmark::measure_tensor(engine, samples, compute, [&](const auto& output) {
+        return verify(engine, output, data, epilogue);
+    }, failure_message(kernel));
     std::string_view selected = "-";
     std::optional<benchmark::Statistics> gpu_stats;
 #ifdef NEURALFORGE_WITH_METAL
@@ -569,10 +493,10 @@ double run_case(
         * static_cast<double>(shape.k) * static_cast<double>(shape.n);
     const char* name = engine.device().backend == BackendKind::cpu ? "cpu" : "metal";
     std::printf("%-7s %-15.*s %5zu %5zu %5zu %11.6f %11.6f %11.6f %10.2f %10.3g", name, static_cast<int>(layout.size()), layout.data(),
-                shape.m, shape.k, shape.n, stats->mean_ms, stats->median_ms, stats->min_ms,
-                work / (stats->median_ms * 1e6), error);
+                shape.m, shape.k, shape.n, stats.mean_ms, stats.median_ms, stats.min_ms,
+                work / (stats.median_ms * 1e6), error);
     if (cpu_ms > 0) {
-        std::printf(" %7.2fx", cpu_ms / stats->median_ms);
+        std::printf(" %7.2fx", cpu_ms / stats.median_ms);
     } else {
         std::printf(" %8s", "-");
     }
@@ -604,11 +528,11 @@ double run_case(
     std::putchar('\n');
 #ifdef NEURALFORGE_WITH_METAL
     if (probe && options.profile) {
-        print_profile(profile, stats->mean_ms, gpu_stats, options.iterations * options.operations);
+        print_profile(profile, stats.mean_ms, gpu_stats, options.iterations * options.operations);
     }
 #endif
     std::fflush(stdout);
-    return stats->median_ms;
+    return stats.median_ms;
 }
 
 int run(const Options& options) {

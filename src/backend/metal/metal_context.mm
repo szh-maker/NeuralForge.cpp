@@ -99,7 +99,9 @@ struct GpuContext::State {
         State& state, BufferView input, std::span<const std::size_t> indices, std::size_t element_bytes, Buffer& output
     );
     [[nodiscard]] static ComputeResult matmul_f32(State& state, BufferView left, BufferView right, Buffer& output);
-    [[nodiscard]] static ComputeResult batched_matmul_f32(State& state, BufferView left, BufferView right, Buffer& output);
+    [[nodiscard]] static ComputeResult batched_matmul_f32(
+        State& state, BufferView left, BufferView right, bool weighted, Buffer& output
+    );
     [[nodiscard]] static ComputeResult matmul_bias_f32(
         State& state, BufferView left, BufferView right, BufferView bias, bool positive, Buffer& output
     );
@@ -114,6 +116,10 @@ struct GpuContext::State {
     );
     [[nodiscard]] static ComputeResult softmax_f32(State& state, BufferView input, Buffer& output);
     [[nodiscard]] static ComputeResult softmax_backward_f32(State& state, BufferView input, BufferView dy, Buffer& output);
+    [[nodiscard]] static ComputeResult causal_softmax_f32(State& state, BufferView input, float scale, Buffer& output);
+    [[nodiscard]] static ComputeResult causal_softmax_backward_f32(
+        State& state, BufferView probabilities, BufferView dy, float scale, Buffer& output
+    );
     [[nodiscard]] static ComputeResult argmax_columns_f32(State& state, BufferView scores, Buffer& output);
     template<bool ConfusionMatrix>
     [[nodiscard]] static ComputeResult classification_f32(State& state, BufferView scores, TargetView target, Buffer& output);
@@ -464,6 +470,8 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .squared_distance_f32 = State::squared_distance_f32,
         .softmax_f32 = State::softmax_f32,
         .softmax_backward_f32 = State::softmax_backward_f32,
+        .causal_softmax_f32 = State::causal_softmax_f32,
+        .causal_softmax_backward_f32 = State::causal_softmax_backward_f32,
         .argmax_columns_f32 = State::argmax_columns_f32,
         .count_correct_f32 = State::classification_f32<false>,
         .confusion_matrix_f32 = State::classification_f32<true>,
@@ -599,9 +607,12 @@ GpuContext::ComputeResult GpuContext::State::dispatch(
             return std::unexpected(ComputeError::initialization_failure);
         }
 
-        // 标量归约只发一个线程组。宽度取 2 的幂，且不能超过内核的工作区容量。
-        const auto width = reduction_count == 0 ? pipeline.threadExecutionWidth
-            : std::bit_floor(std::min<NSUInteger>({reduction_count, pipeline.maxTotalThreadsPerThreadgroup, 256}));
+        // 归约时 grid 表示独立归约的个数，每个线程组负责一项。宽度为 2 的幂且不超过工作区容量。
+        if (reduction_count != 0) {
+            const auto width = std::bit_floor(std::min<NSUInteger>({reduction_count, pipeline.maxTotalThreadsPerThreadgroup, 256}));
+            return encode<Mode>(pipeline, first, second, output, params, grid, MTLSizeMake(width, 1, 1), extra);
+        }
+        const auto width = pipeline.threadExecutionWidth;
         const auto height = std::min(grid.height, pipeline.maxTotalThreadsPerThreadgroup / width);
         const auto groups = MTLSizeMake((grid.width + width - 1) / width, (grid.height + height - 1) / height, 1);
         return encode<Mode>(pipeline, first, second, output, params, groups, MTLSizeMake(width, height, 1), extra);
@@ -793,8 +804,10 @@ GpuContext::ComputeResult GpuContext::State::matmul_f32(State& state, BufferView
     return state.dispatch_matmul(left.buffer, right.buffer, output, *params);
 }
 
-GpuContext::ComputeResult GpuContext::State::batched_matmul_f32(State& state, BufferView left, BufferView right, Buffer& output) {
-    const auto params = metal::batched_matmul_params(left.layout, right.layout);
+GpuContext::ComputeResult GpuContext::State::batched_matmul_f32(
+    State& state, BufferView left, BufferView right, bool weighted, Buffer& output
+) {
+    const auto params = metal::batched_matmul_params(left.layout, right.layout, weighted);
     if (!params) {
         return std::unexpected(ComputeError::size_overflow);
     }
@@ -881,6 +894,29 @@ GpuContext::ComputeResult GpuContext::State::softmax_backward_f32(State& state, 
     const auto cols = input.layout.shape().dimensions()[1];
     return state.dispatch(@"softmax_backward_f32", input.buffer, &dy.buffer, output, *params,
                             MTLSizeMake(cols, 1, 1), @"softmax_backward_shared_f32");
+}
+
+GpuContext::ComputeResult GpuContext::State::causal_softmax_f32(State& state, BufferView input, float scale, Buffer& output) {
+    const auto params = metal::causal_softmax_params(input.layout, input.layout, scale);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    const auto length = input.layout.shape().dimensions().back();
+    const auto rows = input.layout.shape().numel() / length;
+    return state.dispatch(@"causal_softmax_f32", input.buffer, nullptr, output, *params, MTLSizeMake(rows, 1, 1), nil, length);
+}
+
+GpuContext::ComputeResult GpuContext::State::causal_softmax_backward_f32(
+    State& state, BufferView probabilities, BufferView dy, float scale, Buffer& output
+) {
+    const auto params = metal::causal_softmax_params(probabilities.layout, dy.layout, scale);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    const auto length = probabilities.layout.shape().dimensions().back();
+    const auto rows = probabilities.layout.shape().numel() / length;
+    return state.dispatch(@"causal_softmax_backward_f32", probabilities.buffer, &dy.buffer, output, *params,
+                          MTLSizeMake(rows, 1, 1), @"causal_softmax_backward_shared_f32", length);
 }
 
 GpuContext::ComputeResult GpuContext::State::argmax_columns_f32(State& state, BufferView scores, Buffer& output) {

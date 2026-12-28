@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <expected>
@@ -69,10 +70,11 @@ class EngineBase {
         { engine.matmul_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
     };
 
-    template<typename T>
-    static constexpr bool supports_batched_matmul = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
-        { engine.batched_matmul_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
-    };
+    template<typename Out, typename L = Out, typename R = Out>
+    static constexpr bool supports_batched_matmul = supports_storage<Out> && supports_storage<L> && supports_storage<R> &&
+        requires(const Derived& engine, const Tensor<L>& left, const Tensor<R>& right, Tensor<Out>& output) {
+            { engine.batched_matmul_impl(left, right, output, false) } -> std::same_as<EngineResult<void>>;
+        };
 
     template<typename T>
     static constexpr bool supports_add_column_bias = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
@@ -126,6 +128,16 @@ class EngineBase {
         { engine.normalized_exp_columns_backward_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
     };
 
+    template<typename T>
+    static constexpr bool supports_causal_softmax = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, accumulator_t<T> scale, Tensor<T>& output) {
+        { engine.causal_softmax_impl(input, scale, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<typename T>
+    static constexpr bool supports_causal_softmax_backward = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& p, accumulator_t<T> scale, Tensor<T>& output) {
+        { engine.causal_softmax_backward_impl(p, p, scale, output) } -> std::same_as<EngineResult<void>>;
+    };
+
     template<TrainingValue T, TrainingTarget<T> Target>
     static constexpr bool supports_negative_log_softmax_sum = supports_storage<T> && supports_storage<Target> && requires(
         const Derived& engine, const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor
@@ -174,6 +186,10 @@ public:
 
     // 前置条件为 valid()。相同的设备描述符不保证两个上下文能互相访问。
     [[nodiscard]] DeviceInfo device() const noexcept;
+
+    // 按整个张量计算时，先检查归属、秩、逻辑元素数和同形输出的字节数。允许非连续视图。
+    template<typename T>
+    [[nodiscard]] EngineResult<void> check_compute_input(const Tensor<T>& input, std::size_t rank) const requires supports_storage<T>;
 
     // 允许非连续矩阵。写入时另行检查连续性和重复地址。
     template<typename T>
@@ -255,6 +271,15 @@ public:
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> batched_matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_batched_matmul<T>;
 
+    // 显式指定批量乘积的存储类型。仅开放后端支持的组合，累加类型不变。
+    template<typename Out, typename L, typename R>
+    [[nodiscard]] EngineResult<Tensor<Out>> batched_matmul_as(const Tensor<L>& left, const Tensor<R>& right) const requires supports_batched_matmul<Out, L, R>;
+
+    // 每行权重须为概率分布。有限值的加权平均只在写回时限制到存储类型的有限范围。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> batched_weighted_sum(const Tensor<accumulator_t<T>>& weights, const Tensor<T>& values) const
+        requires supports_batched_matmul<T, accumulator_t<T>, T>;
+
     // 同一上下文的 (M,K) × (K,N) 加 (M,1) 列偏置，返回独立连续的 (M,N) 张量。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<Tensor<T>> matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T>;
@@ -299,6 +324,16 @@ public:
     // 从原始输入重算概率 p，逐列返回 p * (dy - dot(p, dy))。允许同形的非连续视图。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<Tensor<T>> normalized_exp_columns_backward(const Tensor<T>& input, const Tensor<T>& dy) const requires supports_normalized_exp_columns_backward<T>;
+
+    // 对 [B,H,T,T] 的原始得分按行计算 softmax(scale * input)，第 i 行只含键 0..i。
+    // scale 须有限且为正，T 为零返回 empty_reduction。输出独立连续，未来位置严格为零。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> causal_softmax(const Tensor<T>& input, accumulator_t<T> scale) const requires supports_causal_softmax<T>;
+
+    // probabilities 是前向输出，dy 为同形上游梯度。使用相同的 scale，返回对原始得分的梯度。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> causal_softmax_backward(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale) const
+        requires supports_causal_softmax_backward<T>;
 
     // 对非空 [classes, batch] 得分计算 -sum(target * log_softmax(input)) / divisor，除数须为正。
     // target 为 [1, batch] 的整数类别或同形概率分布，非法标签返回 invalid_argument。
@@ -386,6 +421,9 @@ private:
     [[nodiscard]] EngineResult<void> check_access(const Storage<T>& storage) const noexcept;
 
     template<typename T>
+    [[nodiscard]] EngineResult<void> check_rank(const Tensor<T>& input, std::size_t rank) const noexcept;
+
+    template<typename T>
     [[nodiscard]] static EngineResult<Tensor<T>> make_tensor(Storage<T> storage, TensorLayout layout);
 
     // 新分配只供完整覆盖的内部路径使用，初始化成功前不交给调用者。
@@ -393,6 +431,9 @@ private:
     [[nodiscard]] EngineResult<Tensor<T>> allocate(const Shape& shape) const;
 
     [[nodiscard]] EngineResult<void> check_kernel_size(const Shape& shape) const;
+
+    template<typename Out, typename L, typename R>
+    [[nodiscard]] EngineResult<Tensor<Out>> batched_product(const Tensor<L>& left, const Tensor<R>& right, bool weighted) const;
 
     template<typename T, typename Kernel>
     [[nodiscard]] EngineResult<Tensor<T>> compute_matrix(const Shape& shape, Kernel kernel) const;
@@ -408,6 +449,9 @@ private:
 
     template<TrainingValue T, typename Kernel>
     [[nodiscard]] EngineResult<Tensor<T>> compute_exp_columns(const Tensor<T>& input, Kernel kernel) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> check_causal_softmax(const Tensor<T>& input, accumulator_t<T> scale) const noexcept;
 
     template<typename T, typename Transform>
     [[nodiscard]] EngineResult<Tensor<T>> transform_view(const Tensor<T>& input, Transform transform) const;
@@ -493,14 +537,33 @@ EngineResult<void> EngineBase<Derived, Context>::check_access(const Storage<T>& 
 
 template<typename Derived, DeviceContext Context>
 template<typename T>
-EngineResult<void> EngineBase<Derived, Context>::check_matrix(const Tensor<T>& input) const noexcept requires supports_storage<T> {
+EngineResult<void> EngineBase<Derived, Context>::check_rank(const Tensor<T>& input, std::size_t rank) const noexcept {
     if (auto status = check_access(input.storage_); !status) {
         return status;
     }
-    if (input.layout_.shape().rank() != 2) {
+    if (input.layout_.shape().rank() != rank) {
         return std::unexpected(translate(LayoutError::rank_mismatch));
     }
     return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<void> EngineBase<Derived, Context>::check_compute_input(const Tensor<T>& input, std::size_t rank) const requires supports_storage<T> {
+    if (auto status = check_rank(input, rank); !status) {
+        return status;
+    }
+    const auto& shape = input.layout_.shape();
+    if (shape.numel() > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    return check_kernel_size(shape);
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename T>
+EngineResult<void> EngineBase<Derived, Context>::check_matrix(const Tensor<T>& input) const noexcept requires supports_storage<T> {
+    return check_rank(input, 2);
 }
 
 template<typename Derived, DeviceContext Context>
@@ -921,10 +984,30 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::matmul(const Tensor<T>& le
 template<typename Derived, DeviceContext Context>
 template<typename T>
 EngineResult<Tensor<T>> EngineBase<Derived, Context>::batched_matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_batched_matmul<T> {
-    for (const auto* input : {&left, &right}) {
-        if (auto status = check_access(input->storage_); !status) {
-            return std::unexpected(status.error());
-        }
+    return batched_product<T>(left, right, false);
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename Out, typename L, typename R>
+EngineResult<Tensor<Out>> EngineBase<Derived, Context>::batched_matmul_as(const Tensor<L>& left, const Tensor<R>& right) const requires supports_batched_matmul<Out, L, R> {
+    return batched_product<Out>(left, right, false);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::batched_weighted_sum(const Tensor<accumulator_t<T>>& weights, const Tensor<T>& values) const
+    requires supports_batched_matmul<T, accumulator_t<T>, T> {
+    return batched_product<T>(weights, values, true);
+}
+
+template<typename Derived, DeviceContext Context>
+template<typename Out, typename L, typename R>
+EngineResult<Tensor<Out>> EngineBase<Derived, Context>::batched_product(const Tensor<L>& left, const Tensor<R>& right, bool weighted) const {
+    if (auto status = check_access(left.storage_); !status) {
+        return std::unexpected(status.error());
+    }
+    if (auto status = check_access(right.storage_); !status) {
+        return std::unexpected(status.error());
     }
     const auto a = left.layout_.shape().dimensions();
     const auto b = right.layout_.shape().dimensions();
@@ -941,11 +1024,11 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::batched_matmul(const Tenso
         const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
         return std::unexpected(EngineError{code});
     }
-    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+    return compute_matrix<Out>(*shape, [&](Tensor<Out>& output) {
         if (a.back() == 0) {
             return derived().zero_impl(output);
         }
-        return derived().batched_matmul_impl(left, right, output);
+        return derived().batched_matmul_impl(left, right, output, weighted);
     });
 }
 
@@ -1152,6 +1235,55 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::normalized_exp_columns_bac
     }
     return compute_exp_columns(input, [&](Tensor<T>& output) {
         return derived().normalized_exp_columns_backward_impl(input, dy, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<void> EngineBase<Derived, Context>::check_causal_softmax(const Tensor<T>& input, accumulator_t<T> scale) const noexcept {
+    if (auto status = check_rank(input, 4); !status) {
+        return status;
+    }
+    const auto dims = input.layout_.shape().dimensions();
+    if (dims[2] != dims[3]) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (dims[3] == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
+    }
+    if (!std::isfinite(scale) || scale <= 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::causal_softmax(const Tensor<T>& input, accumulator_t<T> scale) const requires supports_causal_softmax<T> {
+    if (auto status = check_causal_softmax(input, scale); !status) {
+        return std::unexpected(status.error());
+    }
+    return compute_matrix<T>(input.layout_.shape(), [&](Tensor<T>& output) {
+        return derived().causal_softmax_impl(input, scale, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::causal_softmax_backward(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale) const
+    requires supports_causal_softmax_backward<T> {
+    if (auto status = check_causal_softmax(probabilities, scale); !status) {
+        return std::unexpected(status.error());
+    }
+    if (auto status = check_rank(dy, 4); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = probabilities.layout_.shape();
+    if (dy.layout_.shape() != shape) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    return compute_matrix<T>(shape, [&](Tensor<T>& output) {
+        return derived().causal_softmax_backward_impl(probabilities, dy, scale, output);
     });
 }
 

@@ -12,7 +12,7 @@ template<bool Fused>
 inline void matmul_simdgroup_tile(
     device const float* left, device const float* right, device float* output, constant MatrixPair& params,
     uint2 group, uint tid, uint quadrant, threadgroup SimdgroupTiles& tiles,
-    device const float* bias, constant MatmulBiasParams* fusion
+    device const float* bias, constant MatmulBiasParams* fusion, bool weighted
 ) {
     const uint2 origin = group * 32u;
     const uint row = (quadrant / 2) * 16;
@@ -47,7 +47,7 @@ inline void matmul_simdgroup_tile(
     const uint rows = uint(params.left.rows);
     const uint cols = uint(params.right.cols);
     // Ordinary full tiles can store directly to device memory.
-    if (!Fused && origin.y + 32 <= rows && origin.x + 32 <= cols) {
+    if (!Fused && !weighted && origin.y + 32 <= rows && origin.x + 32 <= cols) {
         device float* dst = output + (origin.y + row) * cols + origin.x + col;
         simdgroup_store(c00, dst, cols);
         simdgroup_store(c01, dst + 8, cols);
@@ -68,7 +68,7 @@ inline void matmul_simdgroup_tile(
         const uint x = origin.x + i % 32;
         if (y < rows && x < cols) {
             const float sum = tiles.product[i];
-            output[y * cols + x] = Fused ? add_product_bias(sum, bias, *fusion, y) : sum;
+            output[y * cols + x] = Fused ? add_product_bias(sum, bias, *fusion, y) : matmul_result(sum, weighted);
         }
     }
 }
@@ -83,7 +83,7 @@ kernel void matmul_simdgroup_f32(
     uint quadrant [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup SimdgroupTiles tiles;
-    matmul_simdgroup_tile<false>(left, right, output, params, group, tid, quadrant, tiles, nullptr, nullptr);
+    matmul_simdgroup_tile<false>(left, right, output, params, group, tid, quadrant, tiles, nullptr, nullptr, false);
 }
 
 kernel void matmul_bias_simdgroup_f32(
@@ -97,7 +97,7 @@ kernel void matmul_bias_simdgroup_f32(
     uint quadrant [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup SimdgroupTiles tiles;
-    matmul_simdgroup_tile<true>(left, right, output, params.inputs, group, tid, quadrant, tiles, bias, &params);
+    matmul_simdgroup_tile<true>(left, right, output, params.inputs, group, tid, quadrant, tiles, bias, &params, false);
 }
 
 kernel void batched_matmul_simdgroup_f32(
@@ -112,5 +112,5 @@ kernel void batched_matmul_simdgroup_f32(
     threadgroup SimdgroupTiles tiles;
     const uint3 offsets = matmul_offsets(params, group.z);
     matmul_simdgroup_tile<false>(left + offsets.x, right + offsets.y, output + offsets.z,
-                                 params.inputs, group.xy, tid, quadrant, tiles, nullptr, nullptr);
+                                 params.inputs, group.xy, tid, quadrant, tiles, nullptr, nullptr, params.weighted != 0);
 }

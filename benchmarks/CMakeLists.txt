@@ -1,17 +1,54 @@
-add_executable(matmul_benchmark matmul_benchmark.cpp)
-target_link_libraries(matmul_benchmark PRIVATE neuralforge::gpu)
+foreach(target IN ITEMS matmul_benchmark causal_softmax_benchmark attention_benchmark)
+    add_executable(${target} ${target}.cpp)
+    target_link_libraries(${target} PRIVATE neuralforge::gpu)
+    target_compile_definitions(${target} PRIVATE
+        NEURALFORGE_BENCHMARK_BUILD="$<CONFIG> ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}")
+endforeach()
 target_include_directories(matmul_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 if(NEURALFORGE_ENABLE_METAL)
     target_compile_definitions(neuralforge_metal PRIVATE NEURALFORGE_METAL_BENCHMARK=1)
 endif()
-target_compile_definitions(matmul_benchmark PRIVATE
-    NEURALFORGE_BENCHMARK_BUILD="$<CONFIG> ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}")
 
 if(neuralforge_build_tests)
     add_executable(benchmark_test ../tests/benchmark_test.cpp)
     target_include_directories(benchmark_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(benchmark_test PRIVATE neuralforge::neuralforge)
     add_test(NAME benchmark_test COMMAND benchmark_test)
+
+    set(causal_args --batch 2x3 --seq-len 65 --head-dim 7 --warmup 1 --iterations 2 --ops-per-sample 3)
+    foreach(target IN ITEMS causal_softmax_benchmark attention_benchmark)
+        add_test(NAME ${target}_cpu COMMAND ${target} --threads 2 ${causal_args})
+        set_tests_properties(${target}_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+            "batch=2 +heads=3 +seq_len=65 +head_dim=7[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+        add_test(NAME ${target}_single COMMAND ${target} --batch 1x1 --seq-len 1 --iterations 1 --warmup 0)
+        add_test(NAME ${target}_invalid_batch COMMAND ${target} --batch 2)
+        add_test(NAME ${target}_invalid_length COMMAND ${target} --seq-len 0)
+        add_test(NAME ${target}_invalid_dim COMMAND ${target} --head-dim 0)
+        add_test(NAME ${target}_overflow COMMAND ${target} --seq-len 4294967296)
+        add_test(NAME ${target}_group_overflow COMMAND ${target} --ops-per-sample 18446744073709551615)
+        set_tests_properties(${target}_invalid_batch ${target}_invalid_length
+            ${target}_invalid_dim ${target}_overflow ${target}_group_overflow
+            PROPERTIES WILL_FAIL TRUE)
+        if(NEURALFORGE_ENABLE_METAL)
+            add_test(NAME ${target}_metal COMMAND ${target} --backend both ${causal_args})
+            set_tests_properties(${target}_metal PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+    endforeach()
+    add_test(NAME attention_benchmark_layouts COMMAND attention_benchmark --layout all --threads 2 ${causal_args})
+    string(CONCAT attention_rows "max_abs +layout[\r\n]+"
+        "cpu +forward +[^\r\n]+ +separate[\r\n]+cpu +backward +[^\r\n]+ +separate[\r\n]+"
+        "cpu +forward +[^\r\n]+ +packed[\r\n]+cpu +backward +[^\r\n]+ +packed")
+    set_tests_properties(attention_benchmark_layouts PROPERTIES PASS_REGULAR_EXPRESSION "${attention_rows}")
+    add_test(NAME attention_benchmark_packed COMMAND attention_benchmark --layout packed --batch 1x1 --seq-len 1 --iterations 1)
+    add_test(NAME attention_benchmark_invalid_layout COMMAND attention_benchmark --layout unknown)
+    add_test(NAME causal_softmax_benchmark_invalid_layout COMMAND causal_softmax_benchmark --layout packed)
+    set_tests_properties(attention_benchmark_invalid_layout causal_softmax_benchmark_invalid_layout PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME attention_benchmark_metal_packed COMMAND attention_benchmark --backend metal --layout packed ${causal_args})
+        set_tests_properties(attention_benchmark_metal_packed PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_test(NAME attention_benchmark_input_overflow COMMAND attention_benchmark --batch 1x1 --seq-len 2 --head-dim 9223372036854775808)
+    set_tests_properties(attention_benchmark_input_overflow PROPERTIES WILL_FAIL TRUE)
 
     add_executable(metal_matmul_probe_test ../tests/metal_matmul_probe_test.cpp)
     target_include_directories(metal_matmul_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

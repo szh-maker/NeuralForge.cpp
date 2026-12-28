@@ -34,7 +34,13 @@ struct BatchedMatmulParams {
     MatrixBatch right;
     uint heads;
     uint matrices;
+    uint weighted;
 };
+
+// A convex combination of finite values stays finite even if the rounded sum overflows.
+inline float matmul_result(float sum, bool weighted) {
+    return weighted && isinf(sum) ? copysign(MAXFLOAT, sum) : sum;
+}
 
 // One grid slice per (batch, head). Combine signed strides before moving any pointers.
 inline uint3 matmul_offsets(constant BatchedMatmulParams& params, uint slice) {

@@ -46,13 +46,13 @@ correct 4/4
 
 默认使用 CPU，每批 64 个样本，训练 10 轮。在 macOS 上可配置 `-DNEURALFORGE_ENABLE_METAL=ON` 并重新构建，再给训练或加载命令加上 `--backend metal`。完整训练建议使用 Release 构建。只训练和评估时可以省略 `--save`，无需启用模型读写。参见 [MNIST 后端选择和运行命令](docs/components/mnist.md#训练和评估)。
 
-## 测量矩阵乘法性能
+## 测量矩阵乘法和注意力性能
 
 可选的 [matmul_benchmark](docs/development/testing-and-performance.md#矩阵乘法基准) 直接调用引擎，无需下载数据集。默认使用 CPU，报告每次调用的耗时、吞吐量和相对于双精度参考值的最大绝对误差。
 
 ```sh
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target matmul_benchmark
+cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark
 ./build-bench/benchmarks/matmul_benchmark --shape 128x784x64 --layout all
 ./build-bench/benchmarks/matmul_benchmark --batch 2x4 --shape 128x64x128 --layout transpose-right --threads 4
 ./build-bench/benchmarks/matmul_benchmark --linear --shape 128x784x64 --threads 4 --ops-per-sample 8
@@ -62,6 +62,18 @@ cmake --build build-bench --target matmul_benchmark
 默认测单线程 CPU 的单次延迟。`--threads 4` 为 CPU 矩阵乘法分配最多 4 个线程，包含调用线程。`--ops-per-sample 8` 每组测 8 次乘法并报告每次的平均耗时。在 macOS 上配置时加上 `-DNEURALFORGE_ENABLE_METAL=ON`，再用 `--backend both` 对照 CPU 和 Metal。
 
 `--batch 2x4` 测量 [批量矩阵乘法](docs/components/tensor.md#批量矩阵乘法)，每次调用处理 2 个样本、每个样本 4 个头。上面的右转置用例对应每头 128 个 token、维度 64 的 `Q × Kᵀ`。
+
+对相同布局，可单独测量[因果 Softmax 的前向和反向](docs/development/testing-and-performance.md#因果-softmax-基准)。输入是每个头的 `128 × 128` 得分，缩放系数为 `1 / sqrt(64)`。
+
+```sh
+./build-bench/benchmarks/causal_softmax_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --threads 4 --ops-per-sample 8
+```
+
+使用 [attention_benchmark](docs/development/testing-and-performance.md#注意力基准) 测量从 Q、K、V 到注意力输出的完整前向，以及从上游梯度到 `dQ`、`dK`、`dV` 的反向。加上 `--layout all` 可对比独立张量和打包 QKV 视图。
+
+```sh
+./build-bench/benchmarks/attention_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --threads 4 --ops-per-sample 8
+```
 
 `--linear` 按给定的前向形状分别测量带偏置的 Linear、Linear 加 ReLU、输入梯度和权重梯度的矩阵乘法。也可以用 `--epilogue all` 对照同一形状下普通乘法与两种带偏置的运算。
 
@@ -134,6 +146,8 @@ make_xor(const neuralforge::CpuEngine& cpu) {
 | --- | --- |
 | 训练循环与第一次权重更新的手算过程 | [Sequential 与 XOR](docs/components/sequential.md) |
 | 将多分类得分转换为每个样本的类别概率 | [Softmax 前向与反向](docs/components/softmax.md) |
+| 将多头注意力得分转换为只依赖当前位置及过去位置的概率 | [因果 Softmax](docs/components/softmax.md#因果-softmax) |
+| 从已分头的 Q、K、V 计算注意力输出及三个输入的梯度 | [因果缩放点积注意力](docs/components/attention.md) |
 | 用类别编号、独热标签或软标签训练分类器 | [交叉熵与三分类训练](docs/components/cross-entropy-loss.md) |
 | 读取预测类别、按样本累计准确率、查看误分类 | [分类评估](docs/components/classification-metrics.md) |
 | 按列划分数据集和遍历小批次 | [TensorDataset 与批次遍历](docs/architecture/data-layout.md#数据集与批次遍历) |

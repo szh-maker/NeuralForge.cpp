@@ -14,6 +14,7 @@ namespace {
 using neuralforge::Shape;
 using neuralforge::TensorLayout;
 using neuralforge::detail::metal::batched_matmul_params;
+using neuralforge::detail::metal::causal_softmax_params;
 using neuralforge::detail::metal::gather_params;
 using neuralforge::detail::metal::inplace_params;
 using neuralforge::detail::metal::matmul_bias_params;
@@ -65,6 +66,8 @@ void test_batched_params() {
     check(left && right, "create interleaved and broadcast views");
     const auto p = batched_matmul_params(*left, *right);
     check(p && p->matrices == 6 && p->heads == 3, "one grid slice per batch and head");
+    const auto weighted = batched_matmul_params(*left, *right, true);
+    check(p->weighted == 0 && weighted && weighted->weighted == 1, "bound only probability-weighted products");
     check(p->left.offset == 111 && p->left.batch_stride == -105 && p->left.head_stride == 7
           && p->right.offset == 58 && p->right.batch_stride == 0 && p->right.head_stride == -28,
           "encode separate signed batch and head strides");
@@ -91,6 +94,25 @@ void test_batched_params() {
         check(valid && beyond && batched_matmul_params(*valid, *valid) && !batched_matmul_params(*valid, *beyond)
               && !batched_matmul_params(*beyond, *valid), "check the last batch address of each input");
     }
+}
+
+void test_causal_softmax_params() {
+    const auto shape = Shape::create({2, 3, 5, 5});
+    check(shape.has_value(), "create attention shape");
+    const auto scores = TensorLayout::strided(*shape, {-75, 5, 15, -1}, 79);
+    const auto dy = TensorLayout::strided(*shape, {0, -25, 1, 5}, 52);
+    check(scores && dy, "create separate attention views");
+    const auto p = causal_softmax_params(*scores, *dy, 0.125f);
+    check(p && p->heads == 3 && p->scale == 0.125f && p->scores.offset == 79 && p->scores.batch_stride == -75
+          && p->scores.head_stride == 5 && p->dy.offset == 52 && p->dy.batch_stride == 0 && p->dy.head_stride == -25,
+          "preserve scale and independent batch and head offsets");
+    check(p->inputs.left.offset == 0 && p->inputs.right.offset == 0 && p->inputs.left.row_stride == 15
+          && p->inputs.left.col_stride == -1 && p->inputs.right.row_stride == 1 && p->inputs.right.col_stride == 5,
+          "encode relative query and key strides");
+    const auto huge = Shape::create({2, 1, 32768, 32768});
+    check(huge.has_value(), "create oversized attention shape");
+    const auto repeated = TensorLayout::strided(*huge, {0, 0, 0, 0});
+    check(repeated && !causal_softmax_params(*repeated, *repeated, 1.f), "reject oversized broadcast attention output");
 }
 
 void test_inplace_params() {
@@ -160,6 +182,7 @@ void test_index_limits() {
 int main() {
     test_layouts();
     test_batched_params();
+    test_causal_softmax_params();
     test_inplace_params();
     test_index_limits();
     std::puts("Metal matrix parameter checks passed");

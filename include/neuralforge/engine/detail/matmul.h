@@ -99,9 +99,9 @@ void tiled_matmul_columns(
 }
 
 // f16 先转换为 float，完整点积只在写回时舍入一次。
-template<typename T, typename Read>
+template<typename T, typename Left, typename Right>
 void scalar_matmul(
-    const Read& left, const Read& right, std::span<T> output,
+    const Left& left, const Right& right, std::span<T> output,
     std::size_t rows, std::size_t inner, std::size_t cols) {
     using Acc = accumulator_t<T>;
     for (std::size_t row = 0; row < rows; ++row) {

@@ -55,6 +55,16 @@ concept HasBatchedMatmul = requires(const E& engine, const Tensor<T>& input) {
     { engine.batched_matmul(input, input) } -> std::same_as<EngineResult<Tensor<T>>>;
 };
 
+template<typename E, typename Out, typename L, typename R>
+concept HasBatchedMatmulAs = requires(const E& engine, const Tensor<L>& left, const Tensor<R>& right) {
+    { engine.template batched_matmul_as<Out>(left, right) } -> std::same_as<EngineResult<Tensor<Out>>>;
+};
+
+template<typename E, typename T>
+concept HasWeightedSum = requires(const E& engine, const Tensor<neuralforge::accumulator_t<T>>& p, const Tensor<T>& values) {
+    { engine.batched_weighted_sum(p, values) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
 template<typename T>
 concept HasMatmulBias = requires(const GpuEngine& engine, const Tensor<T>& input) {
     { engine.matmul_bias(input, input, input) } -> std::same_as<EngineResult<Tensor<T>>>;
@@ -115,6 +125,16 @@ concept HasSoftmaxBackward = requires(const GpuEngine& engine, const Tensor<T>& 
     { engine.normalized_exp_columns_backward(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
 };
 
+template<typename T>
+concept HasCausalSoftmax = requires(const GpuEngine& engine, const Tensor<T>& x) {
+    { engine.causal_softmax(x, 0.5f) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
+template<typename T>
+concept HasCausalSoftmaxBackward = requires(const GpuEngine& engine, const Tensor<T>& x) {
+    { engine.causal_softmax_backward(x, x, 0.5f) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
+
 template<typename T, typename Target>
 concept HasNegativeLogSoftmax = requires(const GpuEngine& engine, const Tensor<T>& x, const Tensor<Target>& y) {
     { engine.negative_log_softmax_sum(x, y) } -> std::same_as<EngineResult<neuralforge::accumulator_t<T>>>;
@@ -153,7 +173,7 @@ concept HasClassificationCounts = HasCountCorrect<T, Target> || HasConfusionMatr
 
 template<typename T>
 concept HasActivationOrLossOp = HasWherePositive<T> || HasSquaredDistance<T> || HasScaledDifference<T> ||
-    HasSoftmax<T> || HasSoftmaxBackward<T> || HasCrossEntropyOp<T, int>;
+    HasSoftmax<T> || HasSoftmaxBackward<T> || HasCausalSoftmax<T> || HasCausalSoftmaxBackward<T> || HasCrossEntropyOp<T, int>;
 
 static_assert(std::derived_from<GpuEngine, neuralforge::detail::EngineBase<GpuEngine, neuralforge::detail::GpuContext>>);
 static_assert(std::is_final_v<GpuEngine> && !std::is_polymorphic_v<GpuEngine>);
@@ -178,6 +198,12 @@ static_assert(!HasMatmul<GpuEngine, neuralforge::f16> && !HasMatmul<GpuEngine, d
 static_assert(HasBatchedMatmul<CpuEngine, float> && HasBatchedMatmul<GpuEngine, float>);
 static_assert(HasBatchedMatmul<CpuEngine, neuralforge::f16> && HasBatchedMatmul<CpuEngine, int>);
 static_assert(!HasBatchedMatmul<GpuEngine, neuralforge::f16> && !HasBatchedMatmul<GpuEngine, double> && !HasBatchedMatmul<GpuEngine, int>);
+static_assert(HasBatchedMatmulAs<CpuEngine, float, neuralforge::f16, neuralforge::f16>);
+static_assert(HasBatchedMatmulAs<CpuEngine, neuralforge::f16, float, neuralforge::f16>);
+static_assert(!HasBatchedMatmulAs<CpuEngine, float, double, double> && !HasBatchedMatmulAs<CpuEngine, int, float, int>);
+static_assert(HasBatchedMatmulAs<GpuEngine, float, float, float> && !HasBatchedMatmulAs<GpuEngine, float, neuralforge::f16, neuralforge::f16>);
+static_assert(HasWeightedSum<CpuEngine, neuralforge::f16> && !HasWeightedSum<CpuEngine, int>);
+static_assert(HasWeightedSum<GpuEngine, float> && !HasWeightedSum<GpuEngine, neuralforge::f16>);
 static_assert(HasMatmulBias<float> && HasMatmulBiasPositive<float>);
 static_assert(!HasMatmulBias<double> && !HasMatmulBiasPositive<double>);
 static_assert(!HasMatmulBias<neuralforge::f16> && !HasMatmulBiasPositive<neuralforge::f16>);
@@ -192,6 +218,7 @@ static_assert(!HasAdd<int> && !HasAdd<double> && !HasAdd<neuralforge::f16>);
 static_assert(!HasScaledAdd<int> && !HasScaledAdd<double> && !HasScaledAdd<neuralforge::f16>);
 static_assert(HasWherePositive<float> && HasSquaredDistance<float> && HasScaledDifference<float>);
 static_assert(HasSoftmax<float> && HasSoftmaxBackward<float>);
+static_assert(HasCausalSoftmax<float> && HasCausalSoftmaxBackward<float>);
 static_assert(AcceptsTarget<float> && AcceptsTarget<int> && AcceptsTarget<std::uint8_t> && AcceptsTarget<std::int64_t>);
 static_assert(AcceptsTarget<std::uint16_t> && AcceptsTarget<std::size_t>);
 static_assert(!HasClassificationCounts<double, int> && !HasClassificationCounts<neuralforge::f16, int> && !HasClassificationCounts<int, int>);

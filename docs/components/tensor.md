@@ -1,6 +1,6 @@
 # Tensor 与 CPU 引擎原型
 
-[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`permute_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`batched_matmul()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
+[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`permute_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`batched_matmul()`、`batched_matmul_as<Out>()`、`batched_weighted_sum()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
 
 `generate<T>(shape, generator)` 先分配连续存储，再按行主序逐元素调用同一宿主生成器并完整写入。标量调用一次，空张量或分配失败时不调用。引擎不复制生成器，生成器和类型转换抛出的异常直接向上传播。[参数初始化器](initializer.md) 通过这个接口生成权重，无需额外的宿主数组。
 
@@ -45,6 +45,15 @@
 
 输入必须来自同一引擎上下文。两侧秩不同或秩超出三维和四维时返回 `layout_error` 并保留 `rank_mismatch`。批次、头数或内维不匹配时返回 `shape_mismatch`。要让多个头共用一组键，可先用 `broadcast_view` 将 `[B,1,T,D]` 显式扩展为 `[B,H,T,D]`。空批次和空输出保留形状，空内积返回全零。
 
+`engine.batched_matmul_as<Out>(left, right)` 显式指定结果类型，沿用上述形状和上下文检查。除同型乘积外，CPU 还支持两种组合，用于[因果缩放点积注意力](attention.md)。
+
+| 左输入 | 右输入 | 结果 | 用途 |
+| --- | --- | --- | --- |
+| `f16` | `f16` | `float` | 保留原始得分和概率梯度 |
+| `float` | `f16` | `f16` | 用单精度中间结果计算输入梯度，点积完成后再舍入 |
+
+`engine.batched_weighted_sum(weights, values)` 要求权重的每行是概率分布。调用方保证这个前提，内核不逐行验证。值类型为 `T` 时，权重使用 `accumulator_t<T>`，输出为 `T`。有限值加权平均因舍入溢出时，结果限制到该类型的有限范围。普通批量乘法保持原有溢出行为。
+
 `permute_view(input, axes)` 让输出的第 i 轴对应输入的第 `axes[i]` 轴。每个轴须出现一次，操作只改变形状和步长。下面的函数从 `[B,T,H,D]` 布局计算每个头的原始相关性得分 `[B,H,T,T]`，省去重排数据的拷贝。
 
 ```cpp
@@ -62,7 +71,7 @@ neuralforge::EngineResult<neuralforge::Tensor<float>> attention_scores(const Eng
 }
 ```
 
-[CPU 测试](../../tests/batched_matmul_test.cpp) 和 [Metal 测试](../../tests/metal_batched_matmul_test.cpp) 还演示了从同一块存储切出 Q、K、V。示例只校验矩阵乘法，完整的因果注意力还需要缩放、掩码和沿键轴的 Softmax。
+[CPU 测试](../../tests/batched_matmul_test.cpp) 和 [Metal 测试](../../tests/metal_batched_matmul_test.cpp) 还演示了从同一块存储切出 Q、K、V。将原始相关性得分交给[因果 Softmax](softmax.md#因果-softmax) 做缩放、掩码和沿键轴的归一化，再将概率与 `[B,H,T,D]` 的 V 相乘。[组合测试](../../tests/causal_softmax_checks.h) 用三个位置检查未来的高分键不会改变之前的输出。
 
 ### CPU 并行矩阵乘法
 
@@ -182,6 +191,8 @@ allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更�
 | `transpose_view(input)` | 二维轴交换；非二维保留 `LayoutError::rank_mismatch` |
 | `permute_view(input, axes)` | 任意秩轴置换，允许传入轴编号列表或 span，保留原始存储 |
 | `batched_matmul(left, right)` | 三维或四维输入的末两轴相乘，批次前缀须相同，输出为独立连续张量 |
+| `batched_matmul_as<Out>(left, right)` | 指定批量乘积的结果类型，支持的组合见[批量矩阵乘法](#批量矩阵乘法) |
+| `batched_weighted_sum(weights, values)` | 对每一行使用概率权重计算加权平均 |
 | `reshape_view(input, shape)` | 保持逻辑地址序列；不能表达时保留 `reshape_not_viewable` |
 | `slice_view(input, axis, start, count, step)` | 与 TensorLayout 切片规则一致，支持反向和间隔读取 |
 | `broadcast_view(input, shape)` | 右对齐广播，扩展轴步长为零，不新增元素缓冲 |

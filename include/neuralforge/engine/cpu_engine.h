@@ -20,6 +20,7 @@
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>
+#include <neuralforge/engine/detail/causal_softmax.h>
 #include <neuralforge/engine/detail/classification.h>
 #include <neuralforge/engine/detail/cross_entropy.h>
 #include <neuralforge/engine/detail/inplace.h>
@@ -37,6 +38,15 @@ namespace neuralforge {
 // 这里的约束是 CPU 存储和支持复制的元素类型
 template<typename T>
 concept CpuValue = std::same_as<T, std::remove_cv_t<T>> && (std::is_arithmetic_v<T> || std::same_as<T, f16>);
+
+namespace detail {
+
+// 同型乘积，或在存储类型和累加类型之间传递批量乘积。
+template<typename Out, typename L, typename R>
+concept CpuBatchedProduct = (std::same_as<Out, R> && (std::same_as<L, R> || std::same_as<L, accumulator_t<R>>)) ||
+                            (std::same_as<L, R> && std::same_as<Out, accumulator_t<R>>);
+
+} // namespace detail
 
 class CpuEngine final : public detail::EngineBase<CpuEngine, detail::CpuContext> {
     using Base = detail::EngineBase<CpuEngine, detail::CpuContext>;
@@ -76,11 +86,12 @@ private:
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output);
 
-    template<CpuValue T, bool Batched = false>
-    [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const;
+    template<CpuValue T, bool Batched = false, CpuValue L, CpuValue R>
+    [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output) const;
 
-    template<CpuValue T>
-    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const;
+    template<CpuValue T, CpuValue L, CpuValue R>
+    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output, bool weighted) const
+        requires detail::CpuBatchedProduct<T, L, R>;
 
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> add_column_bias_impl(const Tensor<T>& input, const Tensor<T>& bias, Tensor<T>& output);
@@ -105,6 +116,12 @@ private:
 
     template<TrainingValue T>
     [[nodiscard]] static EngineResult<void> normalized_exp_columns_backward_impl(const Tensor<T>& input, const Tensor<T>& dy, Tensor<T>& output);
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> causal_softmax_impl(const Tensor<T>& input, accumulator_t<T> scale, Tensor<T>& output) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> causal_softmax_backward_impl(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale, Tensor<T>& output) const;
 
     template<TrainingValue T, TrainingTarget<T> Target>
     [[nodiscard]] static EngineResult<accumulator_t<T>> negative_log_softmax_sum_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor);
@@ -146,6 +163,9 @@ private:
 
     template<bool RootProbability = false, TrainingValue T, typename Transform>
     [[nodiscard]] static EngineResult<void> transform_exp_columns(const Tensor<T>& input, Tensor<T>& output, Transform transform);
+
+    template<TrainingValue T, typename Transform>
+    void transform_causal_rows(Tensor<T>& output, Transform transform) const;
 
     template<CpuValue T, typename Op>
     [[nodiscard]] EngineResult<void> binary_inplace(Tensor<T>& dst, const Tensor<T>& src, Op op) const;
@@ -268,16 +288,33 @@ EngineResult<void> CpuEngine::gather_columns_impl(const Tensor<T>& input, std::s
     return {};
 }
 
-template<CpuValue T>
-EngineResult<void> CpuEngine::batched_matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const {
-    return matmul_impl<T, true>(left, right, output);
+template<CpuValue T, CpuValue L, CpuValue R>
+EngineResult<void> CpuEngine::batched_matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output, bool weighted) const
+    requires detail::CpuBatchedProduct<T, L, R> {
+    auto status = matmul_impl<T, true>(left, right, output);
+    if constexpr (TrainingValue<T>) {
+        // 概率和及累加的舍入可能让有限值的凸组合溢出。普通乘积和梯度保留原有语义。
+        if (status && weighted) {
+            for (auto& value : contiguous_span(output)) {
+                if constexpr (std::same_as<T, f16>) {
+                    if (value.is_inf()) {
+                        value = static_cast<float>(value) < 0 ? -f16::max_finite() : f16::max_finite();
+                    }
+                } else {
+                    constexpr auto limit = std::numeric_limits<T>::max();
+                    value = std::clamp(value, -limit, limit);
+                }
+            }
+        }
+    }
+    return status;
 }
 
-template<CpuValue T, bool Batched>
-EngineResult<void> CpuEngine::matmul_impl(const Tensor<T>& left, const Tensor<T>& right, Tensor<T>& output) const {
+template<CpuValue T, bool Batched, CpuValue L, CpuValue R>
+EngineResult<void> CpuEngine::matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output) const {
     // 广播视图可能只占一个元素。与 Matrix 保持相同的字节数边界，在遍历前拒绝溢出。
-    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(T);
-    if (left.layout().shape().numel() > limit || right.layout().shape().numel() > limit) {
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    if (left.layout().shape().numel() > limit / sizeof(L) || right.layout().shape().numel() > limit / sizeof(R)) {
         return std::unexpected(EngineError{EngineErrorCode::size_overflow});
     }
     const auto a = left.layout().shape().dimensions();
@@ -297,7 +334,7 @@ EngineResult<void> CpuEngine::matmul_impl(const Tensor<T>& left, const Tensor<T>
             }
         }
     } else {
-        constexpr bool tiled = std::floating_point<T> && std::same_as<T, accumulator_t<T>>;
+        constexpr bool tiled = std::floating_point<T> && std::same_as<T, accumulator_t<T>> && std::same_as<T, L> && std::same_as<T, R>;
         const auto compute = [&](std::size_t batch, std::size_t begin, std::size_t end) noexcept {
             const auto lhs = matrix_reader(left, batch);
             const auto rhs = matrix_reader(right, batch);
@@ -466,6 +503,48 @@ EngineResult<void> CpuEngine::normalized_exp_columns_backward_impl(const Tensor<
     return transform_exp_columns<true>(input, output, [&](auto roots, std::size_t col, const auto& stats) {
         detail::apply_normalized_exp_gradient(roots, dy_at, col, stats.peak);
     });
+}
+
+template<TrainingValue T, typename Transform>
+void CpuEngine::transform_causal_rows(Tensor<T>& output, Transform transform) const {
+    const auto length = output.layout().shape().dimensions().back();
+    const auto result = contiguous_span(output);
+    const auto rows = result.size() / length;
+    // 同一头中，越靠后的查询可见的键越多。让工作线程动态领取小块，避免按头静态分配。
+    constexpr std::size_t block_rows = 8;
+    const auto blocks = 1 + (rows - 1) / block_rows;
+    const auto task = [&](std::size_t block) noexcept {
+        const auto begin = block * block_rows;
+        const auto end = std::min(begin + block_rows, rows);
+        for (auto i = begin; i < end; ++i) {
+            const auto query = i % length;
+            const auto row = result.subspan(i * length, length);
+            transform(i / length, query, row.first(query + 1));
+            std::ranges::fill(row.subspan(query + 1), T{});
+        }
+    };
+    if (executor_ && result.size() >= 16384 && executor_->parallel_for(blocks, task)) {
+        return;
+    }
+    for (std::size_t block = 0; block < blocks; ++block) {
+        task(block);
+    }
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::causal_softmax_impl(const Tensor<T>& input, accumulator_t<T> scale, Tensor<T>& output) const {
+    transform_causal_rows(output, [&](std::size_t batch, std::size_t query, std::span<T> visible) {
+        detail::causal_softmax_row(matrix_reader(input, batch), query, scale, visible);
+    });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::causal_softmax_backward_impl(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale, Tensor<T>& output) const {
+    transform_causal_rows(output, [&](std::size_t batch, std::size_t query, std::span<T> visible) {
+        detail::causal_softmax_gradient(matrix_reader(probabilities, batch), matrix_reader(dy, batch), query, scale, visible);
+    });
+    return {};
 }
 
 template<bool RootProbability, TrainingValue T, typename Transform>

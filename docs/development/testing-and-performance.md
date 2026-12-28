@@ -85,6 +85,49 @@ ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 
 Shape 和 TensorLayout 的测试各使用两个翻译单元，检查头文件重复定义导致的链接问题。所有权、视图或缓冲区行为变化时，按需使用地址与未定义行为检查工具。
 
+## 因果 Softmax 基准
+
+[`causal_softmax_benchmark`](../../benchmarks/causal_softmax_benchmark.cpp) 分别测量[因果 Softmax](../components/softmax.md#因果-softmax) 的前向和反向。默认参数为 `B = 2`、`H = 4`、`T = 128`、`D = 64`。`--batch` 接受 `BxH`，`--seq-len` 决定得分张量的两个末轴，`--head-dim` 决定缩放系数 `1 / sqrt(D)`。
+
+```sh
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
+cmake --build build-bench --target causal_softmax_benchmark
+./build-bench/benchmarks/causal_softmax_benchmark --backend cpu --threads 8 --batch 2x4 --seq-len 128 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+在 macOS 上配置时加上 `-DNEURALFORGE_ENABLE_METAL=ON`，使用 `--backend both` 对照 CPU 与 Metal。单独测 Metal 时省略 `--threads`。也可试用 `--seq-len 513` 检查较长的非对齐序列。
+
+前向从已准备好的原始得分开始计时，反向从已保存的前向概率和上游梯度开始计时。两者均不包含矩阵乘法、输入上传或结果校验。每次采样执行多次运算时，Metal 在一次 `with_command_batch` 中编码，等待完成后按调用次数折算为毫秒。最后一组的全部输出逐元素与独立双精度结果比较，报告最大绝对误差 `max_abs`。未来位置要求精确为零。
+
+## 注意力基准
+
+[`attention_benchmark`](../../benchmarks/attention_benchmark.cpp) 测量[因果缩放点积注意力](../components/attention.md)。它沿用因果 Softmax 基准的参数，这里 Q、K、V 和上游梯度均为 `[B,H,T,D]`。计时从已分头的张量开始，不包含线性投影或后续的头合并。
+
+通过 `--layout` 选择 Q、K、V 的存储方式。省略该参数时使用独立张量，保持原有输出格式。显式指定时表格末尾会显示 `layout` 列。
+
+| 取值 | 输入存储 |
+| --- | --- |
+| `separate` | 三个独立的连续张量 |
+| `packed` | 同一块 `[B,T,H,3D]` 存储，每个头依次存放 Q、K、V。通过轴置换与切片得到共享视图 |
+| `all` | 在每个后端依次测量上述两种布局，复用相同输入数据和双精度参考结果 |
+
+打包、上传和创建输入视图均在计时前完成。两种布局的上游梯度均为独立连续张量。比较相同后端、相同操作的 `median_ms`，同时用 `max_abs` 检查两种布局的数值误差。
+
+| 操作 | 计时范围 | `max_abs` |
+| --- | --- | --- |
+| `forward` | 两次批量矩阵乘法和一次因果 Softmax | 注意力输出相对于双精度参考的最大绝对误差 |
+| `backward` | 复用计时前保存的训练记录，执行四次批量矩阵乘法和一次因果 Softmax 反向 | `dQ`、`dK`、`dV` 三者中的最大绝对误差 |
+
+已启用 Metal 和 Benchmark 的 Release 构建可直接执行以下命令。
+
+```sh
+cmake --build build-metal-release --target attention_benchmark
+./build-metal-release/benchmarks/attention_benchmark --backend both --layout all --threads 8 --batch 2x4 --seq-len 128 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/attention_benchmark --backend both --layout all --threads 8 --batch 2x4 --seq-len 512 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+只测 CPU 时用 `--backend cpu`。Metal 将每个样本中的调用放在同一个命令批次中，即使 `--ops-per-sample 1` 也只在样本末尾等待。多次调用时，耗时按每次完整前向或反向报告。最后一个样本的所有结果在计时结束后读回并逐元素校验。参考实现逐行遍历可见键，独立计算输出和梯度。
+
 ## 矩阵乘法基准
 
 [`matmul_benchmark`](../../benchmarks/matmul_benchmark.cpp) 比较 `float` 矩阵乘法 `[M,K] × [K,N]`。构建选项 `NEURALFORGE_BUILD_BENCHMARKS` 默认关闭，可独立于示例和单元测试开启。仅测试 CPU 时，省略 Metal 选项并使用 `--backend cpu`。

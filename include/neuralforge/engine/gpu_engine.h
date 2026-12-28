@@ -96,7 +96,7 @@ private:
     [[nodiscard]] EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const;
 
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
-    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const;
     [[nodiscard]] EngineResult<void> matmul_bias_impl(
         const Tensor<float>& left, const Tensor<float>& right, const Tensor<float>& bias, bool positive, Tensor<float>& output
     ) const;
@@ -107,6 +107,8 @@ private:
     [[nodiscard]] EngineResult<float> squared_distance_impl(const Tensor<float>& a, const Tensor<float>& b, std::size_t divisor) const;
     [[nodiscard]] EngineResult<void> normalized_exp_columns_impl(const Tensor<float>& input, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> normalized_exp_columns_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> causal_softmax_impl(const Tensor<float>& input, float scale, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> causal_softmax_backward_impl(const Tensor<float>& probabilities, const Tensor<float>& dy, float scale, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const;
 
     template<detail::GpuTrainingTarget Target>
@@ -351,9 +353,9 @@ inline EngineResult<void> GpuEngine::matmul_impl(const Tensor<float>& left, cons
     return compute_result(context().run<&Operations::matmul_f32>(buffer_view(left), buffer_view(right), dst));
 }
 
-inline EngineResult<void> GpuEngine::batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const {
+inline EngineResult<void> GpuEngine::batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
-    return compute_result(context().run<&Operations::batched_matmul_f32>(buffer_view(left), buffer_view(right), dst));
+    return compute_result(context().run<&Operations::batched_matmul_f32>(buffer_view(left), buffer_view(right), weighted, dst));
 }
 
 inline EngineResult<void> GpuEngine::matmul_bias_impl(
@@ -415,6 +417,16 @@ inline EngineResult<void> GpuEngine::normalized_exp_columns_impl(const Tensor<fl
 inline EngineResult<void> GpuEngine::normalized_exp_columns_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::softmax_backward_f32>(buffer_view(input), buffer_view(dy), dst));
+}
+
+inline EngineResult<void> GpuEngine::causal_softmax_impl(const Tensor<float>& input, float scale, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::causal_softmax_f32>(buffer_view(input), scale, dst));
+}
+
+inline EngineResult<void> GpuEngine::causal_softmax_backward_impl(const Tensor<float>& probabilities, const Tensor<float>& dy, float scale, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::causal_softmax_backward_f32>(buffer_view(probabilities), buffer_view(dy), scale, dst));
 }
 
 inline EngineResult<void> GpuEngine::argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const {

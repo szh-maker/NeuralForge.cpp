@@ -35,6 +35,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 [批量矩阵乘法](../components/tensor.md#批量矩阵乘法) 将批次 B 和可选的头 H 放在矩阵轴之前。输入 `[B,T,H,D]` 可通过 `permute_view` 变成 `[B,H,T,D]`，每个头的行步长仍为 `H × D`。矩阵首元素的位置为 `offset + b × batch_stride + h × head_stride`，不能假定相邻的头在存储中相隔一整张矩阵。输出使用新的连续存储。
 
+[因果缩放点积注意力](../components/attention.md) 使用同一布局。Q 和 K 共享形状 `[B,H,T,D]`，V 与输出共享形状 `[B,H,T,Dv]`。概率矩阵的最后两轴依次表示查询位置和键位置。反向分别返回 Q、K、V 各自逻辑形状的梯度。
+
 ## 数据集与批次遍历
 
 [`TensorDataset<T, Target = T>`](../../include/neuralforge/data/tensor_dataset.h) 把输入矩阵和标签矩阵的第 `i` 列配成一个样本。`create(engine, inputs, targets)` 检查两个矩阵是否属于当前引擎、列数是否相等。输入和标签的行数可以不同。`size()` 返回样本数，`empty()` 表示样本数为零。

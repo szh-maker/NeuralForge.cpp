@@ -121,7 +121,7 @@ kernel void matmul_bias_tiled_f32(
 template<uint Width, bool Fused>
 inline void matmul_register_tile(
     device const float* left, device const float* right, device float* output, constant MatrixPair& params,
-    uint2 group, uint2 lane, threadgroup MatmulTiles* tiles, device const float* bias, constant MatmulBiasParams* fusion
+    uint2 group, uint2 lane, threadgroup MatmulTiles* tiles, device const float* bias, constant MatmulBiasParams* fusion, bool weighted
 ) {
     const uint2 origin = group * (Width * matmul_tile);
     const uint2 load_a = params.left.row_stride == 1 ? lane.yx : lane;
@@ -163,7 +163,7 @@ inline void matmul_register_tile(
                 const uint col = origin.x + lane.x + j * matmul_tile;
                 if (col < cols) {
                     const float sum = sums[i][j];
-                    output[row * cols + col] = Fused ? add_product_bias(sum, bias, *fusion, row) : sum;
+                    output[row * cols + col] = Fused ? add_product_bias(sum, bias, *fusion, row) : matmul_result(sum, weighted);
                 }
             }
         }
@@ -179,7 +179,7 @@ kernel void matmul_register_tiled_f32(
     uint2 lane [[thread_position_in_threadgroup]]
 ) {
     threadgroup MatmulTiles tiles[2];
-    matmul_register_tile<2, false>(left, right, output, params, group, lane, tiles, nullptr, nullptr);
+    matmul_register_tile<2, false>(left, right, output, params, group, lane, tiles, nullptr, nullptr, false);
 }
 
 kernel void matmul_register_tiled_4x4_f32(
@@ -191,7 +191,7 @@ kernel void matmul_register_tiled_4x4_f32(
     uint2 lane [[thread_position_in_threadgroup]]
 ) {
     threadgroup MatmulTiles tiles[4];
-    matmul_register_tile<4, false>(left, right, output, params, group, lane, tiles, nullptr, nullptr);
+    matmul_register_tile<4, false>(left, right, output, params, group, lane, tiles, nullptr, nullptr, false);
 }
 
 kernel void matmul_bias_register_tiled_f32(
@@ -204,7 +204,7 @@ kernel void matmul_bias_register_tiled_f32(
     uint2 lane [[thread_position_in_threadgroup]]
 ) {
     threadgroup MatmulTiles tiles[2];
-    matmul_register_tile<2, true>(left, right, output, params.inputs, group, lane, tiles, bias, &params);
+    matmul_register_tile<2, true>(left, right, output, params.inputs, group, lane, tiles, bias, &params, false);
 }
 
 kernel void matmul_bias_register_tiled_4x4_f32(
@@ -217,7 +217,7 @@ kernel void matmul_bias_register_tiled_4x4_f32(
     uint2 lane [[thread_position_in_threadgroup]]
 ) {
     threadgroup MatmulTiles tiles[4];
-    matmul_register_tile<4, true>(left, right, output, params.inputs, group, lane, tiles, bias, &params);
+    matmul_register_tile<4, true>(left, right, output, params.inputs, group, lane, tiles, bias, &params, false);
 }
 
 // Batch addressing stays outside the dot product and the tile loading loops.
@@ -228,7 +228,8 @@ inline void batched_matmul_element(
     if (in_product(params.inputs, position.xy)) {
         const uint3 offsets = matmul_offsets(params, position.z);
         const uint index = offsets.z + position.y * uint(params.inputs.right.cols) + position.x;
-        output[index] = matmul_dot(left + offsets.x, right + offsets.y, params.inputs, position.xy);
+        const float sum = matmul_dot(left + offsets.x, right + offsets.y, params.inputs, position.xy);
+        output[index] = matmul_result(sum, params.weighted != 0);
     }
 }
 
@@ -258,7 +259,7 @@ kernel void batched_matmul_tiled_f32(
     const uint3 offsets = matmul_offsets(params, position.z);
     const float sum = matmul_tiled_dot(left + offsets.x, right + offsets.y, params.inputs, position.xy, lane.xy, tiles);
     if (in_product(params.inputs, position.xy)) {
-        output[offsets.z + position.y * uint(params.inputs.right.cols) + position.x] = sum;
+        output[offsets.z + position.y * uint(params.inputs.right.cols) + position.x] = matmul_result(sum, params.weighted != 0);
     }
 }
 
@@ -273,7 +274,7 @@ kernel void batched_matmul_register_tiled_f32(
     threadgroup MatmulTiles tiles[2];
     const uint3 offsets = matmul_offsets(params, group.z);
     matmul_register_tile<2, false>(left + offsets.x, right + offsets.y, output + offsets.z,
-                                   params.inputs, group.xy, lane.xy, tiles, nullptr, nullptr);
+                                   params.inputs, group.xy, lane.xy, tiles, nullptr, nullptr, params.weighted != 0);
 }
 
 kernel void batched_matmul_register_tiled_4x4_f32(
@@ -287,5 +288,5 @@ kernel void batched_matmul_register_tiled_4x4_f32(
     threadgroup MatmulTiles tiles[4];
     const uint3 offsets = matmul_offsets(params, group.z);
     matmul_register_tile<4, false>(left + offsets.x, right + offsets.y, output + offsets.z,
-                                   params.inputs, group.xy, lane.xy, tiles, nullptr, nullptr);
+                                   params.inputs, group.xy, lane.xy, tiles, nullptr, nullptr, params.weighted != 0);
 }

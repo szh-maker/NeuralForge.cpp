@@ -49,3 +49,33 @@ dx[i] = p[i] * (dy[i] - sum_j p[j] * dy[j])
 - 某列含 NaN、正无穷或全部为负无穷时，该列的概率与梯度为 NaN。若一列只含有限值和负无穷，负无穷对应的概率为零。
 
 [单层测试](../../tests/softmax_test.cpp) 用中心差分核对梯度。[组合测试](../../tests/sequential_test.cpp) 检查激活层前后的参数梯度和输入梯度。
+
+## 因果 Softmax
+
+自注意力的得分来自 [批量矩阵乘法](tensor.md#批量矩阵乘法) `S = Q × Kᵀ`，布局为 `[B,H,T,T]`。前两轴是批次和头，后两轴是查询位置和键位置。第 `i` 个查询只能看到第 `0` 到第 `i` 个键，包括自身。引擎把缩放、因果掩码和沿最后一轴的归一化合并为一次运算。
+
+| 调用 | 返回值 |
+| --- | --- |
+| `engine.causal_softmax(scores, scale)` | 前向概率 `P`，可直接用于 `engine.batched_matmul(P, V)` |
+| `engine.causal_softmax_backward(P, dy, scale)` | 对未缩放得分 `S` 的梯度，`dy` 是对概率的上游梯度 |
+
+两个调用都返回 `EngineResult<Tensor<T>>`。反向需要保留**前向输出的概率**，并传入相同的缩放系数。每个头的维度为 `D` 时，通常取 `scale = 1 / sqrt(D)`。例如 `D = 64` 时传入 `0.125f`。输入为原始得分，梯度中也已经包含该系数。
+
+对每一行，只在 `j ≤ i` 的范围内计算
+
+```text
+m     = max_j S[i,j]
+w[j]  = exp((S[i,j] - m) * scale)
+P[i,j]  = w[j] / sum_k w[k]
+dS[i,j] = scale * P[i,j] * (dy[i,j] - sum_k P[i,k] * dy[i,k])
+```
+
+若三行的可见得分都相同，输出依次为 `[1, 0, 0]`、`[1/2, 1/2, 0]` 和 `[1/3, 1/3, 1/3]`。未来位置的概率和梯度严格为零，该处的 NaN 也不参与归约。可见位置的非有限得分遵循上面的分类 Softmax 规则。若保存概率时某项已下溢为零，反向无法恢复该项。
+
+反向计算会用保存后的行和重新归一化概率，减小低精度存储造成的误差。计算加权均值前先减去最大概率对应的上游梯度。多个位置并列最大时，取这些位置上游梯度的最小值和最大值的中点。概率为零的位置不参与均值或缩放系数的选择，相应梯度为零。
+
+- 输入和上游梯度必须同形且属于当前引擎。支持置换、广播、反向切片及共享存储，输出独立连续。秩错误返回 `layout_error` 和 `rank_mismatch`，末两轴不等或形状不匹配返回 `shape_mismatch`。
+- `scale` 使用 `accumulator_t<T>`，非正或非有限值返回 `invalid_argument`。`T = 0` 返回 `empty_reduction`。序列非空时，批次或头数为零会得到同形空张量。
+- [CPU](../../include/neuralforge/engine/detail/causal_softmax.h) 支持浮点类型和 `f16`，可通过 `CpuEngine::create(threads)` 并行处理多行。[Metal](../../src/backend/metal/causal_softmax.metal) 支持 `float`，一个线程组处理一行。前向与反向各派发一次，无需单独分配掩码。
+
+[CPU 测试](../../tests/causal_softmax_test.cpp) 用中心差分核对原始得分的梯度。[Metal 测试](../../tests/metal_causal_softmax_test.cpp) 还覆盖同一条命令中前向与反向之间的依赖。性能测量见[因果 Softmax 基准](../development/testing-and-performance.md#因果-softmax-基准)。

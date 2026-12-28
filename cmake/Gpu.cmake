@@ -27,6 +27,7 @@ set(metal_kernels
     "${metal_dir}/gather.metal"
     "${metal_dir}/activation.metal"
     "${metal_dir}/softmax.metal"
+    "${metal_dir}/causal_softmax.metal"
     "${metal_dir}/classification.metal"
     "${metal_dir}/cross_entropy.metal")
 set(simdgroup_kernel "${metal_dir}/matmul_simdgroup.metal")

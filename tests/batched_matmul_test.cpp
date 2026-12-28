@@ -158,6 +158,18 @@ void test_precision(const CpuEngine& cpu) {
     const auto a = take(cpu.from_host<f16>(shape({2, 1, 3}), std::array<f16, 6>{2048.f, 1.f, -2048.f, 256.f, -256.f, 0.f}));
     const auto b = take(cpu.from_host<f16>(shape({2, 3, 1}), std::array<f16, 6>{1.f, 1.f, 1.f, 256.f, 256.f, 0.f}));
     check(read(cpu, take(cpu.batched_matmul(a, b))) == std::vector<f16>{1.f, 0.f}, "multiply and accumulate f16 in float");
+
+    const auto v = take(cpu.from_host<f16>(shape({1, 2, 1}), std::array<f16, 2>{256.f, 1.f}));
+    const auto vt = take(cpu.permute_view(v, {0, 2, 1}));
+    const auto scores = take(cpu.batched_matmul_as<float>(vt, v));
+    check(read(cpu, scores) == std::vector<float>{65537.f}, "retain a dot product beyond the f16 range");
+    const auto scale = take(cpu.from_host<f16>(shape({1, 1, 1}), std::array<f16, 1>{0.5f}));
+    check(read(cpu, take(cpu.batched_matmul_as<f16>(scores, scale))) == std::vector<f16>{32768.f},
+          "round only after the mixed product");
+    const auto other = take(CpuEngine::create());
+    const auto foreign = take(other.zeros<f16>(shape({1, 1, 1})));
+    const auto invalid = cpu.batched_weighted_sum(scores, foreign);
+    check(!invalid && invalid.error().code == EngineErrorCode::device_mismatch, "check ownership of mixed inputs");
 }
 
 template<typename T>

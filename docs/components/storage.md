@@ -237,6 +237,8 @@ EngineResult<Tensor<float>> round_trip(const CpuEngine& cpu, const Tensor<float>
 
 `gpu.batched_matmul(left, right)` 支持 [三维和四维输入](tensor.md#批量矩阵乘法)，元素类型为 `float`。每次非空乘法只派发一次，线程组网格的 Z 轴覆盖全部 `B × H` 个矩阵，三维输入按 `H = 1` 处理。每个输入用各自的偏移、批次步长和头步长定位当前矩阵。共享分配的两个视图只绑定一次输入缓冲区。所有矩阵的输出元素总数和每个输入的最大可达地址都必须落在 32 位有符号索引范围内。
 
+`gpu.batched_matmul_as<float>` 与同型批量乘法使用相同路径。`gpu.batched_weighted_sum` 用于[注意力](attention.md)的概率加权平均，在同一次派发中处理写回时的舍入溢出。SIMD-group 路径在这一步使用线程组内存逐元素写回。
+
 批量入口按单个矩阵的尺寸和末两轴步长判断布局，按同一次派发中所有矩阵的输出块总数估算并行度。批次轴或头轴上的反向切片与广播不改变单个矩阵的布局。头之间交错存放时，末两轴可能带有间隔，此时按实际步长选择内核。
 
 `gpu.add_column_bias(input, bias)` 即使在空批次也会检查偏置形状。两个输入都可以是非连续视图。`gpu.sum_columns(input)` 让每个线程按逻辑列顺序对一行做单精度累加，广播出的列都参与求和。输入为 `(M,0)` 时返回全零的 `(M,1)` 张量。
@@ -306,12 +308,13 @@ EngineResult<Tensor<float>> round_trip(const CpuEngine& cpu, const Tensor<float>
 
 ## Metal 激活函数与损失
 
-以下算子都支持 `float` 和非连续的二维输入。矩阵输出为独立的连续张量。
+以下算子都支持 `float` 和非连续视图。因果 Softmax 使用四维输入，其余算子使用二维输入。张量输出拥有独立的连续存储。
 
 | 组件 | 引擎算子 | Metal 实现 |
 | --- | --- | --- |
 | ReLU | `where_positive` | 前向选择输入，反向选择上游梯度。条件非正时写入零，条件为 NaN 时传播 NaN |
 | Softmax | `normalized_exp_columns`、`normalized_exp_columns_backward` | 一个线程处理一个样本列，按列减最大值并补偿求和，反向从原始得分重算 |
+| [因果 Softmax](softmax.md#因果-softmax) | `causal_softmax`、`causal_softmax_backward` | 一个线程组处理一个查询位置，只归约可见键，反向复用前向概率 |
 | MSELoss | `squared_distance`、`scaled_difference` | 前向在设备上归约平方差并读回一个标量，反向逐元素计算梯度 |
 | [CrossEntropyLoss](cross-entropy-loss.md) | `negative_log_softmax_sum`、`normalized_exp_difference` | 前向在设备上归约损失，反向每个线程计算一列梯度。两者都在内核中校验整数类别或 `float` 概率标签 |
 | [`CrossEntropyLoss::forward_backward`](cross-entropy-loss.md#批次训练接口) | `log_softmax_batch` | 单次调度，按列校验并写出梯度，在同一线程组内并行归约损失和正确数 |

@@ -12,6 +12,8 @@
 | [错误处理](development/error-handling.md) | expected、optional、断言的边界，以及构造失败的待决事项 |
 | [测试与优化](development/testing-and-performance.md) | 如何验证正确性，何时开始性能优化 |
 | [矩阵乘法基准](development/testing-and-performance.md#矩阵乘法基准) | 用相同输入比较 CPU 和 Metal 的延迟、吞吐量和数值误差 |
+| [因果 Softmax](components/softmax.md#因果-softmax) | 注意力得分的缩放、因果掩码、按键归一化和[前反向基准](development/testing-and-performance.md#因果-softmax-基准) |
+| [因果缩放点积注意力](components/attention.md) | Q、K、V 的布局、训练记录、三个输入的梯度和[注意力基准](development/testing-and-performance.md#注意力基准) |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
 | [矩阵算子](components/matrix-ops.md) | 表达式、矩阵乘法、偏置广播与归约的形状和数值契约 |
 | [Storage 与引擎设计草案](components/storage.md) | CPU/GPU 统一存储、引擎访问边界、共享视图和跨设备复制例子 |

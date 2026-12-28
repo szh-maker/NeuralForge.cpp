@@ -84,7 +84,7 @@ private:
         ComputeResult (*with_command_batch)(State&, void*, void (*)(void*), BatchTotals*);
         ComputeResult (*gather_columns)(State&, BufferView, std::span<const std::size_t>, std::size_t, Buffer&);
         ComputeResult (*matmul_f32)(State&, BufferView, BufferView, Buffer&);
-        ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*matmul_bias_f32)(State&, BufferView, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*add_column_bias_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*sum_columns_f32)(State&, BufferView, Buffer&);
@@ -93,6 +93,8 @@ private:
         ComputeResult (*squared_distance_f32)(State&, BufferView, BufferView, std::size_t, Buffer&);
         ComputeResult (*softmax_f32)(State&, BufferView, Buffer&);
         ComputeResult (*softmax_backward_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*causal_softmax_f32)(State&, BufferView, float, Buffer&);
+        ComputeResult (*causal_softmax_backward_f32)(State&, BufferView, BufferView, float, Buffer&);
         ComputeResult (*argmax_columns_f32)(State&, BufferView, Buffer&);
         ComputeResult (*count_correct_f32)(State&, BufferView, TargetView, Buffer&);
         ComputeResult (*confusion_matrix_f32)(State&, BufferView, TargetView, Buffer&);

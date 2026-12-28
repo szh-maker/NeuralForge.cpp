@@ -44,6 +44,15 @@ struct BatchedMatmulParams {
     MatrixBatch right;
     std::uint32_t heads;
     std::uint32_t matrices;
+    std::uint32_t weighted;
+};
+
+struct CausalSoftmaxParams {
+    MatrixPair inputs;
+    MatrixBatch scores;
+    MatrixBatch dy;
+    std::uint32_t heads;
+    float scale;
 };
 
 struct GatherParams {
@@ -93,7 +102,8 @@ static_assert(sizeof(MatrixLayout) == 5 * sizeof(std::int32_t));
 static_assert(sizeof(MatrixPair) == 2 * sizeof(MatrixLayout));
 static_assert(sizeof(MatmulBiasParams) == sizeof(MatrixPair) + sizeof(MatrixLayout) + sizeof(std::uint32_t));
 static_assert(sizeof(MatrixBatch) == 3 * sizeof(std::int32_t));
-static_assert(sizeof(BatchedMatmulParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + 2 * sizeof(std::uint32_t));
+static_assert(sizeof(BatchedMatmulParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + 3 * sizeof(std::uint32_t));
+static_assert(sizeof(CausalSoftmaxParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + sizeof(std::uint32_t) + sizeof(float));
 static_assert(sizeof(GatherParams) == sizeof(MatrixLayout) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(ScaledPair) == sizeof(MatrixPair) + sizeof(float));
 static_assert(sizeof(ClassificationParams) == sizeof(MatrixPair) + 2 * sizeof(std::uint32_t));
@@ -153,8 +163,18 @@ static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
     return MatrixPair{*a, *b};
 }
 
+// 先把完整的有符号偏移算到矩阵首元素，再按相对步长读取，避免反向视图重复加偏移。
+[[nodiscard]] inline MatrixBatch matrix_batch(const TensorLayout& layout, MatrixLayout& matrix) noexcept {
+    const auto dims = layout.shape().dimensions();
+    const auto strides = layout.strides();
+    const auto offset = matrix.offset;
+    matrix.offset = 0;
+    return MatrixBatch{offset, dims[0] == 1 ? 0 : static_cast<std::int32_t>(strides[0]),
+                       dims.size() == 4 && dims[1] != 1 ? static_cast<std::int32_t>(strides[1]) : 0};
+}
+
 // EngineBase 已验证相同批次前缀和非空内积。三维输入等同于每批只有一个头。
-[[nodiscard]] inline std::optional<BatchedMatmulParams> batched_matmul_params(const TensorLayout& left, const TensorLayout& right) noexcept {
+[[nodiscard]] inline std::optional<BatchedMatmulParams> batched_matmul_params(const TensorLayout& left, const TensorLayout& right, bool weighted = false) noexcept {
     const auto dims = left.shape().dimensions();
     assert((dims.size() == 3 || dims.size() == 4) && dims.size() == right.shape().rank());
     auto a = trailing_matrix_layout(left);
@@ -165,17 +185,21 @@ static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
     if (!a || !b || dims[0] > static_cast<std::size_t>(matrix_index_limit) / heads / rows / cols) {
         return std::nullopt;
     }
-    // 先把完整的有符号偏移算到矩阵首元素，再按相对步长读取，避免反向视图重复加偏移。
-    const auto batch = [dims](const TensorLayout& layout, MatrixLayout& matrix) {
-        const auto strides = layout.strides();
-        const auto offset = matrix.offset;
-        matrix.offset = 0;
-        return MatrixBatch{offset, dims[0] == 1 ? 0 : static_cast<std::int32_t>(strides[0]),
-                           dims.size() == 4 && dims[1] != 1 ? static_cast<std::int32_t>(strides[1]) : 0};
-    };
-    const auto lhs = batch(left, *a);
-    const auto rhs = batch(right, *b);
-    return BatchedMatmulParams{{*a, *b}, lhs, rhs, static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(dims[0] * heads)};
+    const auto lhs = matrix_batch(left, *a);
+    const auto rhs = matrix_batch(right, *b);
+    return BatchedMatmulParams{{*a, *b}, lhs, rhs, static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(dims[0] * heads), weighted ? 1u : 0u};
+}
+
+[[nodiscard]] inline std::optional<CausalSoftmaxParams> causal_softmax_params(const TensorLayout& input, const TensorLayout& dy, float scale) noexcept {
+    assert(input.shape().rank() == 4 && input.shape() == dy.shape());
+    auto a = trailing_matrix_layout(input);
+    auto b = trailing_matrix_layout(dy);
+    if (!a || !b || input.shape().numel() > matrix_index_limit) {
+        return std::nullopt;
+    }
+    const auto scores = matrix_batch(input, *a);
+    const auto gradient = matrix_batch(dy, *b);
+    return CausalSoftmaxParams{{*a, *b}, scores, gradient, static_cast<std::uint32_t>(input.shape().dimensions()[1]), scale};
 }
 
 [[nodiscard]] inline std::optional<MatmulBiasParams> matmul_bias_params(const TensorLayout& left, const TensorLayout& right, const TensorLayout& bias, bool positive) noexcept {
