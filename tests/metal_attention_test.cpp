@@ -75,8 +75,17 @@ void test_weighted_tiles(const GpuEngine& gpu, std::size_t heads, std::size_t le
     const auto v = take(gpu.from_host<float>(dims, values));
     const auto y = read(gpu, take(gpu.batched_weighted_sum(p, v)));
     check(y.size() == values.size(), "one weighted result per value");
+    // P、V 分别占同一缓冲区的一半。共享内核应在完整块和尾块上保留有限值写回规则。
+    auto data = read(gpu, p);
+    data.insert(data.end(), values.begin(), values.end());
+    const auto packed = take(gpu.from_host<float>(shape({2, heads, length, length}), data));
+    const auto weights = take(gpu.slice_view(packed, 0, 0, 1));
+    const auto inputs = take(gpu.slice_view(packed, 0, 1, 1));
+    const auto shared = read(gpu, take(gpu.batched_weighted_sum(weights, inputs)));
+    check(shared.size() == values.size(), "one weighted result per shared value");
     for (std::size_t i = 0; i < values.size(); ++i) {
         check(std::abs(y[i] / values[i] - 1.f) < 5e-6f, "finite weighted sum in full and partial tiles");
+        check(std::abs(shared[i] / values[i] - 1.f) < 5e-6f, "finite weighted sum in shared tiles");
     }
 }
 

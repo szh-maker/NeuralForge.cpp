@@ -9,8 +9,16 @@
 
 namespace neuralforge::detail::metal {
 
-enum class MatmulKernel { naive, shared, tiled, register_tiled, register_tiled_4x4, simdgroup };
+enum class MatmulKernel { naive, shared, tiled, register_tiled, register_tiled_4x4, simdgroup, shared_tiled, shared_simdgroup };
 enum class MatmulEpilogue { none, bias, bias_relu };
+
+[[nodiscard]] constexpr bool uses_shared_input(MatmulKernel kernel) noexcept {
+    return kernel == MatmulKernel::shared || kernel == MatmulKernel::shared_tiled || kernel == MatmulKernel::shared_simdgroup;
+}
+
+[[nodiscard]] constexpr bool uses_simdgroup(MatmulKernel kernel) noexcept {
+    return kernel == MatmulKernel::simdgroup || kernel == MatmulKernel::shared_simdgroup;
+}
 
 // 线程限制属于具体的计算管线。同一台设备的不同内核可以有不同上限。
 struct MatmulCapabilities {
@@ -33,43 +41,48 @@ struct MatmulPlan {
 inline constexpr std::size_t matmul_tile = 16; // 与 matmul.metal 的 matmul_tile 一致。
 
 // 只在形状校验后调用。按 32 × 32 输出块估计并行度，与实际派发的线程组数分开。
-[[nodiscard]] constexpr MatmulKernel preferred_matmul_kernel(const MatrixPair& inputs, MatmulEpilogue epilogue, bool shared_input, std::size_t matrices) noexcept {
-    if (shared_input) {
+[[nodiscard]] constexpr MatmulKernel preferred_matmul_kernel(const MatrixPair& inputs, MatmulEpilogue epilogue, bool shared_input, std::optional<std::size_t> batch_count) noexcept {
+    // 只有批量入口支持一次绑定的分块乘法。单头单批次也要与普通二维乘法区分。
+    const bool batched = batch_count.has_value() && epilogue == MatmulEpilogue::none;
+    if (shared_input && !batched) {
         return MatmulKernel::shared;
     }
     const auto rows = static_cast<std::size_t>(inputs.left.rows);
     const auto cols = static_cast<std::size_t>(inputs.right.cols);
     const auto depth = static_cast<std::size_t>(inputs.left.cols);
     if (rows < matmul_tile || cols < matmul_tile || depth < matmul_tile) {
-        return MatmulKernel::naive;
+        return shared_input ? MatmulKernel::shared : MatmulKernel::naive;
     }
 
-    // 偏移不影响稠密布局。只识别行主序矩阵和它的直接转置，排除填充、切片间隔和广播。
-    const auto contiguous = [](const MatrixLayout& layout) {
-        return layout.col_stride == 1 && layout.row_stride == layout.cols;
+    // 打包 QKV 的各行之间还有其他头或投影。只放宽行间距，行内仍须连续且各行不重叠。
+    const auto row_major = [batched](const MatrixLayout& layout) {
+        return layout.col_stride == 1 && (layout.row_stride == layout.cols || (batched && layout.row_stride > layout.cols));
     };
-    const auto transposed = [](const MatrixLayout& layout) {
-        return layout.row_stride == 1 && layout.col_stride == layout.rows;
+    const auto transposed = [batched](const MatrixLayout& layout) {
+        return layout.row_stride == 1 && (layout.col_stride == layout.rows || (batched && layout.col_stride > layout.rows));
     };
-    const bool left_contiguous = contiguous(inputs.left);
-    const bool right_contiguous = contiguous(inputs.right);
+    const bool left_rows = row_major(inputs.left);
+    const bool right_rows = row_major(inputs.right);
+    const bool single_transpose = (left_rows && transposed(inputs.right)) || (transposed(inputs.left) && right_rows);
+    if (!(left_rows && right_rows) && !(single_transpose && epilogue == MatmulEpilogue::none)) {
+        return shared_input ? MatmulKernel::shared : MatmulKernel::tiled;
+    }
     // 同一次派发的所有批次和头都可并行。参数校验已限制 matrices × rows × cols。
-    const auto groups = ((rows - 1) / 32 + 1) * ((cols - 1) / 32 + 1) * matrices;
+    const auto groups = ((rows - 1) / 32 + 1) * ((cols - 1) / 32 + 1) * batch_count.value_or(1);
     constexpr std::size_t simdgroup_threshold = 32;
-    if (!left_contiguous || !right_contiguous) {
-        // Linear 的梯度和注意力的 Q × Kᵀ 都只转置一侧。
-        const bool single_transpose = (left_contiguous && transposed(inputs.right))
-                                   || (transposed(inputs.left) && right_contiguous);
-        return single_transpose && epilogue == MatmulEpilogue::none && groups >= simdgroup_threshold
-            ? MatmulKernel::simdgroup : MatmulKernel::tiled;
+    if (groups >= simdgroup_threshold) {
+        return shared_input ? MatmulKernel::shared_simdgroup : MatmulKernel::simdgroup;
+    }
+    if (shared_input) {
+        return MatmulKernel::shared_tiled;
+    }
+    if (single_transpose || inputs.left.row_stride != inputs.left.cols || inputs.right.row_stride != inputs.right.cols) {
+        return MatmulKernel::tiled;
     }
 
     // 128 × 784 × 64 对应 8 个输出块。实测仅加偏置时寄存器分块更快，带 ReLU 时 tiled 更快。
     const std::size_t register_threshold = epilogue == MatmulEpilogue::bias ? 8 : 9;
-    if (groups < register_threshold) {
-        return MatmulKernel::tiled;
-    }
-    return groups < simdgroup_threshold ? MatmulKernel::register_tiled : MatmulKernel::simdgroup;
+    return groups < register_threshold ? MatmulKernel::tiled : MatmulKernel::register_tiled;
 }
 
 // EngineBase 已处理空矩阵和融合操作的别名，这些情况没有可派发的计划。
@@ -80,8 +93,9 @@ template<typename Query>
     }
 [[nodiscard]] constexpr std::optional<MatmulPlan> select_matmul_plan(
     const MatrixPair& inputs, Query&& query, MatmulEpilogue epilogue, bool shared_input,
-    std::optional<MatmulKernel> requested = std::nullopt, std::size_t matrices = 1
+    std::optional<MatmulKernel> requested = std::nullopt, std::optional<std::size_t> batch_count = std::nullopt
 ) {
+    const auto matrices = batch_count.value_or(1);
     if (matrices == 0 || inputs.left.rows <= 0 || inputs.right.cols <= 0 || inputs.left.cols <= 0 || inputs.left.cols != inputs.right.rows
         || (shared_input && epilogue != MatmulEpilogue::none)) {
         return std::nullopt;
@@ -96,12 +110,12 @@ template<typename Query>
                           (cols - 1) / tile_cols + 1, (rows - 1) / tile_rows + 1, matrices};
     };
 
-    auto kernel = requested ? *requested : preferred_matmul_kernel(inputs, epilogue, shared_input, matrices);
-    if (shared_input != (kernel == MatmulKernel::shared)) {
+    auto kernel = requested ? *requested : preferred_matmul_kernel(inputs, epilogue, shared_input, batch_count);
+    if (shared_input != uses_shared_input(kernel) || (shared_input && !batch_count && kernel != MatmulKernel::shared)) {
         return std::nullopt;
     }
 
-    if (kernel == MatmulKernel::simdgroup) {
+    if (uses_simdgroup(kernel)) {
         const auto caps = query(kernel, epilogue);
         if (caps && caps->execution_width == 32 && caps->max_threads >= 128) {
             return plan(kernel, 32, 32, 128, 1);
@@ -109,8 +123,9 @@ template<typename Query>
         if (requested) {
             return std::nullopt;
         }
-        // 输出较窄时优先保留更多并行线程组。
-        kernel = rows >= 256 && cols >= 256 ? MatmulKernel::register_tiled_4x4 : MatmulKernel::register_tiled;
+        // 共享输入的回退也必须只绑定一次。独立输入较窄时优先保留更多并行线程组。
+        kernel = shared_input ? MatmulKernel::shared_tiled
+                              : (rows >= 256 && cols >= 256 ? MatmulKernel::register_tiled_4x4 : MatmulKernel::register_tiled);
     }
 
     constexpr auto tile = matmul_tile;
@@ -126,7 +141,7 @@ template<typename Query>
         kernel = kernel == MatmulKernel::register_tiled_4x4 ? MatmulKernel::register_tiled : MatmulKernel::tiled;
     }
 
-    if (kernel == MatmulKernel::tiled) {
+    if (kernel == MatmulKernel::tiled || kernel == MatmulKernel::shared_tiled) {
         const auto caps = query(kernel, epilogue);
         if (!caps) {
             return std::nullopt;
@@ -137,7 +152,7 @@ template<typename Query>
         if (requested) {
             return std::nullopt;
         }
-        kernel = MatmulKernel::naive;
+        kernel = shared_input ? MatmulKernel::shared : MatmulKernel::naive;
     }
 
     const auto caps = query(kernel, epilogue);

@@ -247,6 +247,17 @@ kernel void batched_matmul_shared_f32(device const float* input [[buffer(0)]], d
     batched_matmul_element(input, input, output, params, position);
 }
 
+inline void batched_matmul_tiled_element(
+    device const float* left, device const float* right, device float* output, constant BatchedMatmulParams& params,
+    uint3 position, uint2 lane, threadgroup MatmulTiles& tiles
+) {
+    const uint3 offsets = matmul_offsets(params, position.z);
+    const float sum = matmul_tiled_dot(left + offsets.x, right + offsets.y, params.inputs, position.xy, lane, tiles);
+    if (in_product(params.inputs, position.xy)) {
+        output[offsets.z + position.y * uint(params.inputs.right.cols) + position.x] = matmul_result(sum, params.weighted != 0);
+    }
+}
+
 kernel void batched_matmul_tiled_f32(
     device const float* left [[buffer(0)]],
     device const float* right [[buffer(1)]],
@@ -256,11 +267,18 @@ kernel void batched_matmul_tiled_f32(
     uint3 lane [[thread_position_in_threadgroup]]
 ) {
     threadgroup MatmulTiles tiles;
-    const uint3 offsets = matmul_offsets(params, position.z);
-    const float sum = matmul_tiled_dot(left + offsets.x, right + offsets.y, params.inputs, position.xy, lane.xy, tiles);
-    if (in_product(params.inputs, position.xy)) {
-        output[offsets.z + position.y * uint(params.inputs.right.cols) + position.x] = matmul_result(sum, params.weighted != 0);
-    }
+    batched_matmul_tiled_element(left, right, output, params, position, lane.xy, tiles);
+}
+
+kernel void batched_matmul_shared_tiled_f32(
+    device const float* input [[buffer(0)]],
+    device float* output [[buffer(2)]],
+    constant BatchedMatmulParams& params [[buffer(3)]],
+    uint3 position [[thread_position_in_grid]],
+    uint3 lane [[thread_position_in_threadgroup]]
+) {
+    threadgroup MatmulTiles tiles;
+    batched_matmul_tiled_element(input, input, output, params, position, lane.xy, tiles);
 }
 
 kernel void batched_matmul_register_tiled_f32(

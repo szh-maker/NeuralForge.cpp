@@ -46,6 +46,7 @@ ctest --test-dir build --output-on-failure
 cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEURALFORGE_ENABLE_SAFETENSORS=OFF
 cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
+    metal_batched_matmul_test metal_causal_softmax_test metal_attention_test \
     metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
@@ -127,6 +128,13 @@ cmake --build build-metal-release --target attention_benchmark
 ```
 
 只测 CPU 时用 `--backend cpu`。Metal 将每个样本中的调用放在同一个命令批次中，即使 `--ops-per-sample 1` 也只在样本末尾等待。多次调用时，耗时按每次完整前向或反向报告。最后一个样本的所有结果在计时结束后读回并逐元素校验。参考实现逐行遍历可见键，独立计算输出和梯度。
+
+对于上面两组尺寸，打包布局的行步长为 `4 × 3 × 64 = 768` 个元素。按[自动选择规则](../components/storage.md#metal-矩阵运算)，支持 SIMD-group 的设备优先用 `shared_simdgroup` 计算共享缓冲区中的 `Q × Kᵀ`，用 `simdgroup` 计算 `P × V` 和四个反向乘积。可用以下命令检查调度、带尾块的视图、强制指定的共享内核和完整注意力结果。
+
+```sh
+cmake --build build-metal-release --target metal_matmul_plan_test metal_batched_matmul_test metal_matmul_fusion_test metal_attention_test
+ctest --test-dir build-metal-release -R '^metal_(matmul_plan|batched_matmul|matmul_fusion|attention)_test$' --output-on-failure
+```
 
 ## 矩阵乘法基准
 

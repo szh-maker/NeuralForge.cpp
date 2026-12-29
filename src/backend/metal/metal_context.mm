@@ -401,7 +401,7 @@ id<MTLComputePipelineState> GpuContext::State::pipeline_for(NSString* name, bool
     if (pipeline) {
         return pipeline;
     }
-    // 两条 SIMD-group 管线共用可选库，单个入口创建失败不影响另一条管线。
+    // 各 SIMD-group 管线共用可选库，单个入口创建失败不影响其余管线。
     if (simdgroup && [unavailable_simdgroup_pipelines containsObject:name]) {
         return nil;
     }
@@ -733,6 +733,10 @@ static NSString* matmul_entry(metal::MatmulKernel kernel, metal::MatmulEpilogue 
         return entry(@"matmul_f32", @"matmul_bias_f32", @"batched_matmul_f32");
     case metal::MatmulKernel::shared:
         return batched ? @"batched_matmul_shared_f32" : @"matmul_shared_f32";
+    case metal::MatmulKernel::shared_tiled:
+        return @"batched_matmul_shared_tiled_f32";
+    case metal::MatmulKernel::shared_simdgroup:
+        return @"batched_matmul_shared_simdgroup_f32";
     case metal::MatmulKernel::tiled:
         return entry(@"matmul_tiled_f32", @"matmul_bias_tiled_f32", @"batched_matmul_tiled_f32");
     case metal::MatmulKernel::register_tiled:
@@ -754,7 +758,7 @@ GpuContext::ComputeResult GpuContext::State::dispatch_matmul(
         id<MTLComputePipelineState> pipeline = nil;
         constexpr bool batched = std::same_as<Params, metal::BatchedMatmulParams>;
         const auto query = [&](metal::MatmulKernel kernel, metal::MatmulEpilogue operation) -> std::optional<metal::MatmulCapabilities> {
-            pipeline = pipeline_for(matmul_entry(kernel, operation, batched), kernel == metal::MatmulKernel::simdgroup);
+            pipeline = pipeline_for(matmul_entry(kernel, operation, batched), metal::uses_simdgroup(kernel));
             if (!pipeline) {
                 return std::nullopt;
             }
@@ -791,7 +795,7 @@ GpuContext::ComputeResult GpuContext::State::dispatch_matmul(
 #endif
         const auto groups = MTLSizeMake(plan->groups_x, plan->groups_y, plan->groups_z);
         const auto threads = MTLSizeMake(plan->threads_x, plan->threads_y, 1);
-        const Buffer* second = plan->kernel == metal::MatmulKernel::shared ? nullptr : &right;
+        const Buffer* second = metal::uses_shared_input(plan->kernel) ? nullptr : &right;
         return encode(pipeline, left, second, output, params, groups, threads, bias);
     }
 }

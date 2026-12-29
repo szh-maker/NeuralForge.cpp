@@ -108,6 +108,35 @@ void test_interleaved_heads(const CpuEngine& cpu, const GpuEngine& gpu) {
     check(read(gpu, *output) == read(cpu, expected), "reuse shared-input product within one command batch");
 }
 
+void test_packed_products(const CpuEngine& cpu, const GpuEngine& gpu) {
+    // 8 个矩阵各有 2 × 2 个输出块，正好达到 SIMD-group 阈值，M、N、K 均有尾块。
+    constexpr std::size_t batches = 2, heads = 4, tokens = 35, width = 37;
+    const auto packed = input(gpu, shape({batches, tokens, heads, 3 * width}), 8);
+    const auto view = take(gpu.permute_view(packed, {0, 2, 1, 3}));
+    const auto part = [&](std::size_t offset) { return take(gpu.slice_view(view, 3, offset, width)); };
+    const auto transpose = [&](const Tensor<float>& x) { return take(gpu.permute_view(x, {0, 1, 3, 2})); };
+    const auto q = part(0);
+    const auto k = part(width);
+    const auto v = part(2 * width);
+    const auto ds = input(gpu, shape({batches, heads, tokens, tokens}), 9);
+    const auto dy = input(gpu, shape({batches, heads, tokens, width}), 10);
+
+    // Q 和 K 共享输入。用单位矩阵作概率，检查加权写回能逐元素还原带间隔的 V。
+    check_product(cpu, gpu, q, transpose(k));
+    std::size_t index = 0;
+    const auto p = take(gpu.generate<float>(ds.layout().shape(), [&] {
+        const auto offset = index++ % (tokens * tokens);
+        return offset / tokens == offset % tokens ? 1.f : 0.f;
+    }));
+    const auto output = take(gpu.batched_weighted_sum(p, v));
+    check(read(gpu, output) == read(gpu, v), "identity weights preserve interleaved value rows");
+
+    // 反向的 dK、dP 和 dQ 分别转置左侧、转置右侧和不转置。
+    check_product(cpu, gpu, transpose(ds), q);
+    check_product(cpu, gpu, dy, transpose(v));
+    check_product(cpu, gpu, ds, k);
+}
+
 void test_boundaries(const GpuEngine& gpu) {
     const auto zeros = [&](std::initializer_list<std::size_t> dims) { return take(gpu.zeros<float>(shape(dims))); };
     const auto empty = take(gpu.batched_matmul(zeros({0, 2, 3}), zeros({0, 3, 4})));
@@ -136,5 +165,6 @@ int main() {
     const auto cpu = take(CpuEngine::create());
     test_batches(cpu, *gpu);
     test_interleaved_heads(cpu, *gpu);
+    test_packed_products(cpu, *gpu);
     test_boundaries(*gpu);
 }

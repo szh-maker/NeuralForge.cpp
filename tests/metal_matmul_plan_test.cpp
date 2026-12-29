@@ -12,6 +12,7 @@ namespace {
 using neuralforge::detail::metal::MatmulCapabilities;
 using neuralforge::detail::metal::MatmulEpilogue;
 using neuralforge::detail::metal::MatmulKernel;
+using neuralforge::detail::metal::MatrixLayout;
 using neuralforge::detail::metal::MatrixPair;
 using neuralforge::detail::metal::select_matmul_plan;
 
@@ -140,10 +141,81 @@ void test_batched_selection() {
     check(forced && forced->kernel == tiled && forced->groups_x == 4 && forced->groups_y == 8 && forced->groups_z == 8,
           "explicit kernel keeps all heads and uses its own tile dimensions");
     const auto alias = select_matmul_plan(scores, query, operation, true, std::nullopt, 8);
-    check(alias && alias->kernel == shared && alias->groups_z == 8, "shared storage retains a single binding");
+    check(alias && alias->kernel == shared_simdgroup && alias->groups_x == 4 && alias->groups_y == 4 && alias->groups_z == 8
+          && alias->threads_x == 128 && alias->threads_y == 1, "shared storage retains a single binding and the SIMD grid");
     const auto unsupported = [](MatmulKernel, MatmulEpilogue) { return std::optional{MatmulCapabilities{16, 256}}; };
     const auto fallback = select_matmul_plan(scores, unsupported, operation, false, std::nullopt, 8);
     check(fallback && fallback->kernel == register_tiled && fallback->groups_z == 8, "narrow SIMD fallback preserves all heads");
+}
+
+void test_packed_attention() {
+    using enum MatmulKernel;
+    const auto query = [](MatmulKernel, MatmulEpilogue) { return std::optional{MatmulCapabilities{32, 256}}; };
+    const auto expect = [&](const MatrixPair& pair, bool aliased, std::size_t matrices, MatmulKernel expected) {
+        const auto plan = select_matmul_plan(pair, query, MatmulEpilogue::none, aliased, std::nullopt, matrices);
+        check(plan && plan->kernel == expected && plan->groups_z == matrices, "batched kernel for pitched or irregular views");
+    };
+
+    // [B,T,H,3D] 取 B=2、H=4、D=64，每个头相邻两个位置间隔 768 个元素。
+    for (const auto length : {128, 512}) {
+        const MatrixPair scores{{length, 64, 0, 768, 1}, {64, length, 0, 1, 768}};
+        expect(scores, true, 8, shared_simdgroup);  // Q × Kᵀ
+        expect({{length, 64, 0, 64, 1}, scores.right}, false, 8, simdgroup);  // dY × Vᵀ
+        expect({{length, length, 0, length, 1}, scores.left}, false, 8, simdgroup);  // P × V、dS × K
+        expect({{length, length, 0, 1, length}, scores.left}, false, 8, simdgroup);  // dSᵀ × Q
+    }
+
+    constexpr MatrixPair pitched{{32, 64, 0, 768, 1}, {64, 32, 0, 1, 768}};
+    expect(pitched, true, 31, shared_tiled);
+    expect(pitched, true, 32, shared_simdgroup);
+    expect(pitched, false, 31, tiled);
+    expect(pitched, false, 32, simdgroup);
+    expect({pitched.left, {64, 32, 0, 768, 1}}, false, 31, tiled);
+    expect(inputs(256, 256, 256), true, 1, shared_simdgroup);
+    expect(inputs(128, 15, 128), true, 8, shared);
+    // 负步长、广播、跨列切片、重叠行和双侧转置保留通用路径。
+    for (const auto left : {MatrixLayout{32, 64, 1984, -64, 1}, MatrixLayout{32, 64, 0, 0, 1},
+                            MatrixLayout{32, 64, 0, 128, 2}, MatrixLayout{32, 64, 0, 63, 1}, MatrixLayout{32, 64, 0, 1, 32}}) {
+        expect({left, pitched.right}, true, 32, shared);
+        expect({left, pitched.right}, false, 32, tiled);
+    }
+}
+
+void test_shared_fallback() {
+    using enum MatmulKernel;
+    constexpr auto operation = MatmulEpilogue::none;
+    constexpr MatrixPair pair{{128, 64, 0, 768, 1}, {64, 128, 0, 1, 768}};
+    const auto unsupported = [](MatmulKernel kernel, MatmulEpilogue) -> std::optional<MatmulCapabilities> {
+        if (kernel == shared_simdgroup) {
+            return std::nullopt;
+        }
+        return MatmulCapabilities{32, 256};
+    };
+    const auto fallback = select_matmul_plan(pair, unsupported, operation, true, std::nullopt, 8);
+    check(fallback && fallback->kernel == shared_tiled && fallback->groups_x == 8 && fallback->groups_y == 8
+          && fallback->groups_z == 8 && fallback->threads_x == 16 && fallback->threads_y == 16,
+          "missing shared SIMD pipeline falls back to single-binding tiles");
+    const auto missing = [](MatmulKernel kernel, MatmulEpilogue) -> std::optional<MatmulCapabilities> {
+        check(kernel == shared_simdgroup || kernel == shared_tiled, "stop at a missing shared tiled pipeline");
+        return std::nullopt;
+    };
+    check(!select_matmul_plan(pair, missing, operation, true, std::nullopt, 8), "report missing base pipeline");
+    const auto limited = [](MatmulKernel, MatmulEpilogue) { return std::optional{MatmulCapabilities{16, 128}}; };
+    const auto last = select_matmul_plan(pair, limited, operation, true, std::nullopt, 8);
+    check(last && last->kernel == shared && last->groups_x == 8 && last->groups_y == 16 && last->groups_z == 8,
+          "narrow SIMD and insufficient tile capacity fall back to the shared scalar kernel");
+    const auto supported = [](MatmulKernel, MatmulEpilogue) { return std::optional{MatmulCapabilities{32, 256}}; };
+    for (const auto kernel : {shared_simdgroup, shared_tiled}) {
+        const auto forced = select_matmul_plan(pair, supported, operation, true, kernel, 8);
+        check(forced && forced->kernel == kernel, "explicit single-binding batch kernel");
+        check(!select_matmul_plan(pair, limited, operation, true, kernel, 8), "forced shared kernels never fall back");
+        check(!select_matmul_plan(pair, supported, operation, false, kernel, 8), "shared kernels require aliasing");
+        check(!select_matmul_plan(pair, supported, operation, true, kernel), "shared batch kernels require batch parameters");
+        check(!select_matmul_plan(pair, supported, MatmulEpilogue::bias, true, kernel, 8), "shared kernels reject fusion");
+    }
+    for (const auto kernel : {simdgroup, tiled}) {
+        check(!select_matmul_plan(pair, supported, operation, true, kernel, 8), "shared buffers reject two-input kernels");
+    }
 }
 
 void test_automatic_layouts() {
@@ -315,6 +387,8 @@ int main() {
     test_selection();
     test_automatic_selection();
     test_batched_selection();
+    test_packed_attention();
+    test_shared_fallback();
     test_automatic_layouts();
     test_automatic_fallback();
     test_fallback();

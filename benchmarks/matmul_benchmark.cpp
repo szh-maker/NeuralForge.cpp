@@ -102,6 +102,10 @@ constexpr std::string_view kernel_name(MatmulKernel kernel) {
         return "simdgroup";
     case MatmulKernel::shared:
         return "shared";
+    case MatmulKernel::shared_tiled:
+        return "shared_tiled";
+    case MatmulKernel::shared_simdgroup:
+        return "shared_simdgroup";
     }
     std::unreachable();
 }
@@ -400,6 +404,8 @@ const char* failure_message(std::optional<MatmulKernel> kernel) {
     case MatmulKernel::naive:
         return "Metal naive matmul failed";
     case MatmulKernel::shared:
+    case MatmulKernel::shared_tiled:
+    case MatmulKernel::shared_simdgroup:
         return "Metal shared matmul failed";
     }
     std::unreachable();

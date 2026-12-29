@@ -74,6 +74,43 @@ void test_fused_views(const GpuEngine& gpu) {
     }
 }
 
+void test_shared_kernels(const GpuEngine& gpu) {
+    // 强制选择每个单缓冲区入口，防止自动回退掩盖管线加载或参数绑定错误。
+    constexpr std::size_t length = 33, width = 17;
+    const auto shape = Shape::create({1, length, 3 * width});
+    check(shape.has_value(), "create packed input shape");
+    std::array<float, length * 3 * width> data{};
+    for (std::size_t row = 0; row < length; ++row) {
+        const auto offset = row * 3 * width;
+        data[offset + row % width] = 1.f;
+        for (std::size_t col = 0; col < width; ++col) {
+            data[offset + width + col] = static_cast<float>(row * width + col);
+        }
+    }
+    const auto packed = gpu.from_host<float>(*shape, data);
+    check(packed.has_value(), "upload packed inputs");
+    const auto q = gpu.slice_view(*packed, 2, 0, width);
+    const auto k = gpu.slice_view(*packed, 2, width, width);
+    check(q && k, "slice interleaved queries and keys");
+    const auto kt = gpu.permute_view(*k, {0, 2, 1});
+    check(kt.has_value(), "transpose packed keys");
+    const bool simdgroup = neuralforge::detail::metal::supports_simdgroup_matmul();
+    for (const auto kernel : {MatmulKernel::shared, MatmulKernel::shared_tiled, MatmulKernel::shared_simdgroup}) {
+        if (kernel == MatmulKernel::shared_simdgroup && !simdgroup) {
+            continue;
+        }
+        std::array<double, 1> sample{};
+        MatmulProbe probe{kernel, 0, 1, sample};
+        const auto scores = gpu.batched_matmul(*q, *kt);
+        std::array<float, length * length> actual{};
+        check(scores && probe.complete() && gpu.read(*scores, actual), "execute the requested single-binding kernel");
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const auto expected = (i % length) * width + (i / length) % width;
+            check(actual[i] == static_cast<float>(expected), "each query selects one component of every key");
+        }
+    }
+}
+
 void test_classification_batch(const GpuEngine& gpu) {
     const auto matrix = Shape::create({2, 2});
     const auto row = Shape::create({1, 2});
@@ -112,5 +149,6 @@ int main() {
     }
     check(gpu.has_value(), "create Metal engine");
     test_fused_views(*gpu);
+    test_shared_kernels(*gpu);
     test_classification_batch(*gpu);
 }
