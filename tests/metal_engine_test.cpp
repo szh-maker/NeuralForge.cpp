@@ -564,6 +564,11 @@ void test_inplace(const GpuEngine& gpu, const GpuEngine& other) {
     auto end = gpu.slice_view(*base, 0, 2, 2);
     check(end && gpu.add_scaled_inplace(*end, *shifted, 2.f) && gpu.read(*base, out)
           && out == std::array{1.f, 2.f, 5.f, 6.f, 9.f, 12.f, 17.f, 20.f}, "update disjoint ranges of one buffer");
+    const auto bias = gpu.slice_view(*separate, 0, 2, 1);
+    check(bias.has_value(), "slice a row of an independent buffer");
+    const auto broadcast = gpu.broadcast_view(*bias, dst->layout().shape());
+    check(broadcast && gpu.add_scaled_inplace(*dst, *broadcast, -2.f) && gpu.read(*base, out)
+          && out == std::array{1.f, 2.f, -5.f, -6.f, -1.f, 0.f, 17.f, 20.f}, "repeat an independent offset row");
 
     const auto empty_shape = Shape::create({2, 0, 3});
     check(empty_shape.has_value(), "create empty update shape");

@@ -47,6 +47,16 @@ struct BatchedMatmulParams {
     std::uint32_t weighted;
 };
 
+struct HeadLayoutParams {
+    std::uint32_t heads;
+    std::uint32_t tokens;
+    std::uint32_t width;
+    std::uint32_t rows;
+    std::uint32_t q_offset;
+    std::uint32_t k_offset;
+    std::uint32_t v_offset;
+};
+
 struct CausalSoftmaxParams {
     MatrixPair inputs;
     MatrixBatch scores;
@@ -96,6 +106,7 @@ struct InplaceParams {
     std::int32_t dst_offset;
     std::int32_t src_offset;
     float alpha;
+    std::int32_t row_width;
 };
 
 static_assert(sizeof(MatrixLayout) == 5 * sizeof(std::int32_t));
@@ -103,24 +114,30 @@ static_assert(sizeof(MatrixPair) == 2 * sizeof(MatrixLayout));
 static_assert(sizeof(MatmulBiasParams) == sizeof(MatrixPair) + sizeof(MatrixLayout) + sizeof(std::uint32_t));
 static_assert(sizeof(MatrixBatch) == 3 * sizeof(std::int32_t));
 static_assert(sizeof(BatchedMatmulParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + 3 * sizeof(std::uint32_t));
+static_assert(sizeof(HeadLayoutParams) == 7 * sizeof(std::uint32_t));
 static_assert(sizeof(CausalSoftmaxParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + sizeof(std::uint32_t) + sizeof(float));
 static_assert(sizeof(GatherParams) == sizeof(MatrixLayout) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(ScaledPair) == sizeof(MatrixPair) + sizeof(float));
 static_assert(sizeof(ClassificationParams) == sizeof(MatrixPair) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(CrossEntropyParams) == sizeof(ClassificationParams) + sizeof(float));
 static_assert(sizeof(BatchStats) == 12 && offsetof(BatchStats, loss) == 4 && offsetof(BatchStats, correct) == 8);
-static_assert(sizeof(InplaceParams) == 4 * sizeof(std::int32_t));
+static_assert(sizeof(InplaceParams) == 5 * sizeof(std::int32_t));
 
-// 两个连续视图可以是任意秩。线程索引按元素平铺，需同时检查偏移后的末尾地址。
+// 连续输入按元素平铺。独立的广播行按列读取，保留原始偏移。
 [[nodiscard]] inline std::optional<InplaceParams> inplace_params(const TensorLayout& dst, const TensorLayout& src, float alpha) noexcept {
     assert(dst.shape() == src.shape() && !dst.shape().empty());
-    assert(dst.is_contiguous() && src.is_contiguous());
+    assert(dst.is_contiguous());
+    const bool broadcast = src.is_broadcast_row();
+    if (!broadcast && !src.is_contiguous()) {
+        return std::nullopt;
+    }
     const auto count = dst.shape().numel();
     if (count > matrix_index_limit || dst.address_bounds()->last > matrix_index_limit || src.address_bounds()->last > matrix_index_limit) {
         return std::nullopt;
     }
     return InplaceParams{static_cast<std::int32_t>(count), static_cast<std::int32_t>(dst.offset()),
-                         static_cast<std::int32_t>(src.offset()), alpha};
+                         static_cast<std::int32_t>(src.offset()), alpha,
+                         broadcast ? static_cast<std::int32_t>(src.shape().dimensions()[1]) : 0};
 }
 
 // 末两轴定义矩阵。地址上限覆盖整张视图，包括批次和头维度的偏移。

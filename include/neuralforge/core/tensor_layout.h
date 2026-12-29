@@ -66,6 +66,8 @@ public:
 
     [[nodiscard]] std::optional<AddressBounds> address_bounds() const noexcept;
     [[nodiscard]] bool is_contiguous() const noexcept;
+    // 非空二维布局，至少两行共用同一段连续元素。
+    [[nodiscard]] bool is_broadcast_row() const noexcept;
 
     // storage_elements 是存储可容纳的元素数量。
     [[nodiscard]] std::expected<void, LayoutError> validate_storage(size_type storage_elements) const noexcept;
@@ -221,6 +223,11 @@ inline TensorLayout& TensorLayout::operator=(TensorLayout other) noexcept {
         expected_stride *= dimensions[axis];
     }
     return true;
+}
+
+[[nodiscard]] inline bool TensorLayout::is_broadcast_row() const noexcept {
+    const auto dims = shape_.dimensions();
+    return dims.size() == 2 && dims[0] > 1 && dims[1] > 0 && strides_[0] == 0 && (dims[1] == 1 || strides_[1] == 1);
 }
 
 [[nodiscard]] inline std::expected<void, LayoutError> TensorLayout::validate_storage(size_type storage_elements) const noexcept {

@@ -12,6 +12,8 @@
 
 这里 `B` 为批次大小，`H` 为头数，`T` 为序列长度。已有 `[B,T,H,D]` 数据可以用 `engine.permute_view(x, {0, 2, 1, 3})` 交换中间两轴。支持同一分配中的交错切片、负步长和显式广播，详见[多头矩阵布局](../architecture/data-layout.md#多头矩阵布局)。
 
+输入为尚未投影的 `[B,T,C]` 序列时，可以直接使用[因果多头自注意力](multi-head-attention.md) 完成投影、分头、注意力计算和合头。
+
 ## 调用
 
 只做推理时调用 `attention.forward(engine, q, k, v)`，得到 `EngineResult<Tensor<float>>`。训练时调用 `forward_train`，保留返回的训练记录，使用 `pass->output` 计算后续结果。下面的示例给定上游梯度，演示如何取回三个输入梯度。

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -92,6 +93,9 @@ private:
     template<CpuValue T, CpuValue L, CpuValue R>
     [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output, bool weighted) const
         requires detail::CpuBatchedProduct<T, L, R>;
+
+    template<TrainingValue T, std::size_t N>
+    [[nodiscard]] static EngineResult<void> pack_heads_impl(const std::array<const Tensor<T>*, N>& inputs, Tensor<T>& output);
 
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> add_column_bias_impl(const Tensor<T>& input, const Tensor<T>& bias, Tensor<T>& output);
@@ -366,6 +370,29 @@ EngineResult<void> CpuEngine::matmul_impl(const Tensor<L>& left, const Tensor<R>
         }
         for (std::size_t batch = 0; batch < batches; ++batch) {
             compute(batch, 0, cols);
+        }
+    }
+    return {};
+}
+
+template<TrainingValue T, std::size_t N>
+EngineResult<void> CpuEngine::pack_heads_impl(const std::array<const Tensor<T>*, N>& inputs, Tensor<T>& output) {
+    const auto dims = inputs.front()->layout().shape().dimensions();
+    const auto heads = dims[1], tokens = dims[2], width = dims[3];
+    std::array<const T*, N> sources{};
+    for (std::size_t i = 0; i < N; ++i) {
+        const auto& allocation = *storage_of(*inputs[i]).cpu_handle();
+        sources[i] = allocation.span().data() + inputs[i]->layout().offset();
+    }
+    auto* dst = contiguous_span(output).data();
+    for (std::size_t b = 0; b < dims[0]; ++b) {
+        for (std::size_t t = 0; t < tokens; ++t) {
+            for (std::size_t h = 0; h < heads; ++h) {
+                const auto offset = ((b * heads + h) * tokens + t) * width;
+                for (const auto* src : sources) {
+                    dst = std::copy_n(src + offset, width, dst);
+                }
+            }
         }
     }
     return {};
@@ -678,6 +705,20 @@ template<CpuValue T, typename Op>
 EngineResult<void> CpuEngine::binary_inplace(Tensor<T>& dst, const Tensor<T>& src, Op op) const {
     const auto out = contiguous_span(dst);
     const bool shared = storage_of(src).cpu_handle() == storage_of(dst).cpu_handle();
+    // 整数加法需要先验证整个目标区间，只有浮点运算可以直接按行更新。
+    if constexpr (TrainingValue<T>) {
+        if (!shared && src.layout().is_broadcast_row()) {
+            const auto width = src.layout().shape().dimensions()[1];
+            const auto offset = static_cast<std::size_t>(src.layout().offset());
+            const auto row = std::as_const(*storage_of(src).cpu_handle()).span().subspan(offset, width);
+            for (std::size_t i = 0; i < out.size(); i += width) {
+                if (auto status = op(out.subspan(i, width), row); !status) {
+                    return status;
+                }
+            }
+            return {};
+        }
+    }
     return with_contiguous_source(dst, src, shared, [&](const Tensor<T>& input) {
         const auto& handle = storage_of(input).cpu_handle();
         const auto offset = static_cast<std::size_t>(input.layout().offset());

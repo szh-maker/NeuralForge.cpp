@@ -107,6 +107,18 @@ void test_rectangular_layer(const CpuEngine& cpu) {
     check_values(cpu, dw, std::array<T, 6>{5, 11, 17, 11, 25, 39}, "weight gradient without dx");
     check_values(cpu, db, std::array<T, 2>{3, 7}, "bias gradient without dx");
 
+    const auto rows = take(cpu.transpose_view(x));
+    const auto projected = take(layer.forward_rows(cpu, rows));
+    const auto gradient = take(layer.backward_rows(cpu, rows, take(cpu.transpose_view(dy))));
+    check(projected.layout().is_contiguous() && gradient.dx.layout().is_contiguous()
+          && gradient.dx.layout().shape() == rows.layout().shape(), "row projections preserve contiguous token features");
+    check_values(cpu, projected, std::array<T, 4>{8, 12, 11, 14}, "forward with row bias");
+    check_values(cpu, gradient.dx, std::array<T, 6>{-2, 2, 9, -2, 4, 12}, "row input gradient");
+    check_values(cpu, gradient.dw, std::array<T, 6>{5, 11, 17, 11, 25, 39}, "row weight gradient");
+    check_values(cpu, gradient.db, std::array<T, 2>{3, 7}, "row bias gradient");
+    const auto invalid = layer.backward_rows(cpu, rows, rows);
+    check(!invalid && invalid.error().code == EngineErrorCode::shape_mismatch, "reject the wrong output width");
+
     auto empty = take(cpu.zeros<T>(shape(3, 0)));
     auto empty_y = take(layer.forward(cpu, empty));
     auto empty_grad = take(layer.backward(cpu, empty, empty_y));

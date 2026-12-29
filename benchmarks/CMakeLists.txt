@@ -1,4 +1,5 @@
-foreach(target IN ITEMS matmul_benchmark causal_softmax_benchmark attention_benchmark)
+set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark)
+foreach(target IN ITEMS matmul_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
@@ -16,7 +17,7 @@ if(neuralforge_build_tests)
     add_test(NAME benchmark_test COMMAND benchmark_test)
 
     set(causal_args --batch 2x3 --seq-len 65 --head-dim 7 --warmup 1 --iterations 2 --ops-per-sample 3)
-    foreach(target IN ITEMS causal_softmax_benchmark attention_benchmark)
+    foreach(target IN LISTS attention_benchmarks)
         add_test(NAME ${target}_cpu COMMAND ${target} --threads 2 ${causal_args})
         set_tests_properties(${target}_cpu PROPERTIES PASS_REGULAR_EXPRESSION
             "batch=2 +heads=3 +seq_len=65 +head_dim=7[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
@@ -49,6 +50,11 @@ if(neuralforge_build_tests)
     endif()
     add_test(NAME attention_benchmark_input_overflow COMMAND attention_benchmark --batch 1x1 --seq-len 2 --head-dim 9223372036854775808)
     set_tests_properties(attention_benchmark_input_overflow PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME multi_head_attention_benchmark_weight_overflow COMMAND multi_head_attention_benchmark
+        --batch 1x1 --seq-len 1 --head-dim 4294967296)
+    add_test(NAME multi_head_attention_benchmark_invalid_layout COMMAND multi_head_attention_benchmark --layout packed)
+    set_tests_properties(multi_head_attention_benchmark_weight_overflow multi_head_attention_benchmark_invalid_layout
+        PROPERTIES WILL_FAIL TRUE)
 
     add_executable(metal_matmul_probe_test ../tests/metal_matmul_probe_test.cpp)
     target_include_directories(metal_matmul_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

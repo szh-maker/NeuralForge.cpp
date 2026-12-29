@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <concepts>
@@ -75,6 +76,13 @@ class EngineBase {
         requires(const Derived& engine, const Tensor<L>& left, const Tensor<R>& right, Tensor<Out>& output) {
             { engine.batched_matmul_impl(left, right, output, false) } -> std::same_as<EngineResult<void>>;
         };
+
+    template<TrainingValue T, std::size_t N>
+    static constexpr bool supports_pack_heads = supports_storage<T> && requires(
+        const Derived& engine, const std::array<const Tensor<T>*, N>& inputs, Tensor<T>& output
+    ) {
+        { engine.pack_heads_impl(inputs, output) } -> std::same_as<EngineResult<void>>;
+    };
 
     template<typename T>
     static constexpr bool supports_add_column_bias = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
@@ -280,6 +288,14 @@ public:
     [[nodiscard]] EngineResult<Tensor<T>> batched_weighted_sum(const Tensor<accumulator_t<T>>& weights, const Tensor<T>& values) const
         requires supports_batched_matmul<T, accumulator_t<T>, T>;
 
+    // 连续 [B,H,T,D] 按位置合并各头，返回独立连续的 [B,T,H*D]。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> merge_heads(const Tensor<T>& input) const requires supports_pack_heads<T, 1>;
+
+    // 三个连续 [B,H,T,D] 按每个头 Q、K、V 的顺序写成 [B,T,H*3D]。Metal 要求输入分配互相独立。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> pack_qkv(const Tensor<T>& q, const Tensor<T>& k, const Tensor<T>& v) const requires supports_pack_heads<T, 3>;
+
     // 同一上下文的 (M,K) × (K,N) 加 (M,1) 列偏置，返回独立连续的 (M,N) 张量。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<Tensor<T>> matmul_bias(const Tensor<T>& left, const Tensor<T>& right, const Tensor<T>& bias) const requires supports_matmul_bias<T>;
@@ -434,6 +450,9 @@ private:
 
     template<typename Out, typename L, typename R>
     [[nodiscard]] EngineResult<Tensor<Out>> batched_product(const Tensor<L>& left, const Tensor<R>& right, bool weighted) const;
+
+    template<TrainingValue T, std::size_t N>
+    [[nodiscard]] EngineResult<Tensor<T>> pack_heads(const std::array<const Tensor<T>*, N>& inputs) const;
 
     template<typename T, typename Kernel>
     [[nodiscard]] EngineResult<Tensor<T>> compute_matrix(const Shape& shape, Kernel kernel) const;
@@ -1029,6 +1048,52 @@ EngineResult<Tensor<Out>> EngineBase<Derived, Context>::batched_product(const Te
             return derived().zero_impl(output);
         }
         return derived().batched_matmul_impl(left, right, output, weighted);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::merge_heads(const Tensor<T>& input) const requires supports_pack_heads<T, 1> {
+    return pack_heads(std::array{&input});
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::pack_qkv(const Tensor<T>& q, const Tensor<T>& k, const Tensor<T>& v) const requires supports_pack_heads<T, 3> {
+    return pack_heads(std::array{&q, &k, &v});
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T, std::size_t N>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::pack_heads(const std::array<const Tensor<T>*, N>& inputs) const {
+    for (const auto* input : inputs) {
+        if (auto status = check_compute_input(*input, 4); !status) {
+            return std::unexpected(status.error());
+        }
+        if (input->layout_.shape() != inputs.front()->layout_.shape()) {
+            return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+        }
+        if (!input->layout_.is_contiguous()) {
+            return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
+        }
+    }
+    // 零批次也要保证合并后的特征维本身可表示。
+    const auto dims = inputs.front()->layout_.shape().dimensions();
+    if (dims[3] != 0 && dims[1] > std::numeric_limits<std::size_t>::max() / N / dims[3]) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    if constexpr (requires { derived().check_pack_qkv(inputs); }) {
+        if (auto status = derived().check_pack_qkv(inputs); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    const auto shape = Shape::create({dims[0], dims[2], dims[1] * dims[3] * N});
+    if (!shape) {
+        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+        return std::unexpected(EngineError{code});
+    }
+    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        return derived().pack_heads_impl(inputs, output);
     });
 }
 

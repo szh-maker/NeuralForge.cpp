@@ -85,6 +85,7 @@ private:
         ComputeResult (*gather_columns)(State&, BufferView, std::span<const std::size_t>, std::size_t, Buffer&);
         ComputeResult (*matmul_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, bool, Buffer&);
+        ComputeResult (*pack_heads_f32)(State&, std::span<const BufferView>, Buffer&);
         ComputeResult (*matmul_bias_f32)(State&, BufferView, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*add_column_bias_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*sum_columns_f32)(State&, BufferView, Buffer&);

@@ -47,12 +47,14 @@ struct InplaceParams {
     int dst_offset;
     int src_offset;
     float alpha;
+    int row_width;
 };
 
 // The engine snapshots shifted overlaps before dispatch. Each destination has one writer.
 inline void add_scaled_element(device float* dst, device const float* src, constant InplaceParams& params, uint index) {
     if (index < uint(params.count)) {
-        dst[params.dst_offset + int(index)] += params.alpha * src[params.src_offset + int(index)];
+        const uint source = params.row_width == 0 ? index : index % uint(params.row_width);
+        dst[params.dst_offset + int(index)] += params.alpha * src[params.src_offset + int(source)];
     }
 }
 

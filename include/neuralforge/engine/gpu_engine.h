@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -97,6 +99,12 @@ private:
 
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const;
+
+    [[nodiscard]] static EngineResult<void> check_pack_qkv(const std::array<const Tensor<float>*, 3>& inputs) noexcept;
+
+    template<std::size_t N>
+    [[nodiscard]] EngineResult<void> pack_heads_impl(const std::array<const Tensor<float>*, N>& inputs, Tensor<float>& output) const;
+
     [[nodiscard]] EngineResult<void> matmul_bias_impl(
         const Tensor<float>& left, const Tensor<float>& right, const Tensor<float>& bias, bool positive, Tensor<float>& output
     ) const;
@@ -358,6 +366,26 @@ inline EngineResult<void> GpuEngine::batched_matmul_impl(const Tensor<float>& le
     return compute_result(context().run<&Operations::batched_matmul_f32>(buffer_view(left), buffer_view(right), weighted, dst));
 }
 
+inline EngineResult<void> GpuEngine::check_pack_qkv(const std::array<const Tensor<float>*, 3>& inputs) noexcept {
+    // 打包内核需要三个独立的输入绑定。在分配三倍大小的输出前检查，空批次无需绑定。
+    const auto& [q, k, v] = inputs;
+    if (q->layout().shape().empty()) {
+        return {};
+    }
+    if (storage_of(*q).shares_allocation(storage_of(*k)) || storage_of(*q).shares_allocation(storage_of(*v)) ||
+        storage_of(*k).shares_allocation(storage_of(*v))) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    return {};
+}
+
+template<std::size_t N>
+EngineResult<void> GpuEngine::pack_heads_impl(const std::array<const Tensor<float>*, N>& inputs, Tensor<float>& output) const {
+    const auto views = std::apply([](const auto*... input) { return std::array{buffer_view(*input)...}; }, inputs);
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::pack_heads_f32>(views, dst));
+}
+
 inline EngineResult<void> GpuEngine::matmul_bias_impl(
     const Tensor<float>& left, const Tensor<float>& right, const Tensor<float>& bias, bool positive, Tensor<float>& output
 ) const {
@@ -473,9 +501,13 @@ inline EngineResult<void> GpuEngine::add_scaled_inplace_impl(Tensor<float>& dst,
     }
     const auto& target = storage_of(dst).gpu_handle();
     const bool shared = target == storage_of(src).gpu_handle();
-    return with_contiguous_source(dst, src, shared, [&](const Tensor<float>& input) {
+    const auto dispatch = [&](const Tensor<float>& input) {
         return compute_result(context().run<&Operations::add_scaled_inplace_f32>(*target->buffer_, dst.layout(), buffer_view(input), alpha));
-    });
+    };
+    if (!shared && src.layout().is_broadcast_row()) {
+        return dispatch(src);
+    }
+    return with_contiguous_source(dst, src, shared, dispatch);
 }
 
 } // namespace neuralforge

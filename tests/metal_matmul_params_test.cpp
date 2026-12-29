@@ -123,7 +123,17 @@ void test_inplace_params() {
     check(dst && src, "create continuous offset layouts");
     const auto params = inplace_params(*dst, *src, -0.25f);
     check(params && params->count == 6 && params->dst_offset == 19 && params->src_offset == 2
-          && params->alpha == -0.25f, "flat update preserves offsets and signed scale");
+          && params->alpha == -0.25f && params->row_width == 0, "flat update preserves offsets and signed scale");
+    const auto matrix = Shape::create({2, 3});
+    check(matrix.has_value(), "create row broadcast shape");
+    const auto rows = TensorLayout::contiguous(*matrix, 5);
+    const auto bias = TensorLayout::strided(*matrix, {0, 1}, 7);
+    const auto gapped = TensorLayout::strided(*matrix, {0, 2}, 7);
+    check(rows && bias && gapped, "create row broadcast layouts");
+    const auto repeated = inplace_params(*rows, *bias, 0.5f);
+    check(repeated && repeated->count == 6 && repeated->row_width == 3 && repeated->src_offset == 7
+          && repeated->dst_offset == 5 && repeated->alpha == 0.5f, "encode a repeated row with offsets");
+    check(!inplace_params(*rows, *gapped, 1.f), "strided rows need a contiguous copy");
     constexpr std::ptrdiff_t limit = std::numeric_limits<std::int32_t>::max();
     if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
         const auto last = TensorLayout::contiguous(*shape, limit - 5);

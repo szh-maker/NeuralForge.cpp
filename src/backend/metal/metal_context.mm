@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -102,6 +103,7 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult batched_matmul_f32(
         State& state, BufferView left, BufferView right, bool weighted, Buffer& output
     );
+    [[nodiscard]] static ComputeResult pack_heads_f32(State& state, std::span<const BufferView> inputs, Buffer& output);
     [[nodiscard]] static ComputeResult matmul_bias_f32(
         State& state, BufferView left, BufferView right, BufferView bias, bool positive, Buffer& output
     );
@@ -462,6 +464,7 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .gather_columns = State::gather_columns,
         .matmul_f32 = State::matmul_f32,
         .batched_matmul_f32 = State::batched_matmul_f32,
+        .pack_heads_f32 = State::pack_heads_f32,
         .matmul_bias_f32 = State::matmul_bias_f32,
         .add_column_bias_f32 = State::add_column_bias_f32,
         .sum_columns_f32 = State::sum_columns_f32,
@@ -816,6 +819,31 @@ GpuContext::ComputeResult GpuContext::State::batched_matmul_f32(
         return std::unexpected(ComputeError::size_overflow);
     }
     return state.dispatch_matmul(left.buffer, right.buffer, output, *params);
+}
+
+GpuContext::ComputeResult GpuContext::State::pack_heads_f32(State& state, std::span<const BufferView> inputs, Buffer& output) {
+    // EngineBase 已校验连续、同形、非空，且输入与输出的逻辑元素数均不超过索引上限。
+    for (const auto& input : inputs) {
+        if (input.layout.address_bounds()->last > metal::matrix_index_limit) {
+            return std::unexpected(ComputeError::size_overflow);
+        }
+    }
+    const auto& first = inputs.front();
+    const auto dims = first.layout.shape().dimensions();
+    metal::HeadLayoutParams params{
+        static_cast<std::uint32_t>(dims[1]), static_cast<std::uint32_t>(dims[2]), static_cast<std::uint32_t>(dims[3]),
+        static_cast<std::uint32_t>(first.layout.shape().numel() / dims[3]), static_cast<std::uint32_t>(first.layout.offset()), 0, 0
+    };
+    const auto grid = MTLSizeMake(params.width, params.rows, 1);
+    if (inputs.size() == 1) {
+        return state.dispatch(@"merge_heads_f32", first.buffer, nullptr, output, params, grid);
+    }
+    const auto& k = inputs[1];
+    const auto& v = inputs[2];
+    assert(&first.buffer != &k.buffer && &first.buffer != &v.buffer && &k.buffer != &v.buffer);
+    params.k_offset = static_cast<std::uint32_t>(k.layout.offset());
+    params.v_offset = static_cast<std::uint32_t>(v.layout.offset());
+    return state.dispatch(@"pack_qkv_f32", first.buffer, &k.buffer, output, params, grid, nil, 0, &v.buffer);
 }
 
 GpuContext::ComputeResult GpuContext::State::matmul_bias_f32(

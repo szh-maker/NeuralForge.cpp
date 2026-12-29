@@ -45,6 +45,14 @@ concept LinearForward = FusedLinearForward<E, T> || requires(const E& engine, co
 };
 
 template<typename E, typename T>
+concept LinearRowsForward = requires(const E& engine, const Tensor<T>& x, Tensor<T>& y) {
+    { engine.transpose_view(x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.matmul(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.broadcast_view(x, x.layout().shape()) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.add_inplace(y, x) } -> std::same_as<EngineResult<void>>;
+};
+
+template<typename E, typename T>
 concept LinearBackward = ChecksMatrix<E, T> && requires(const E& engine, const Tensor<T>& x) {
     { engine.transpose_view(x) } -> std::same_as<EngineResult<Tensor<T>>>;
     { engine.matmul(x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
@@ -61,7 +69,7 @@ struct LinearGradients {
     LinearGradients(LinearGradients&&) noexcept = default;
     LinearGradients& operator=(LinearGradients other) noexcept;
 
-    Tensor<T> dx;  // [in_features, batch_size]
+    Tensor<T> dx;  // 与输入同形，按行投影时为 [tokens, in_features]。
     Tensor<T> dw;  // [out_features, in_features]
     Tensor<T> db;  // [out_features, 1]
 };
@@ -107,6 +115,10 @@ public:
     template<detail::LinearForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
+    // X [tokens, in] × Wᵀ + bᵀ。返回连续的 [tokens, out]，权重和偏置格式保持不变。
+    template<detail::LinearRowsForward<T> Engine>
+    [[nodiscard]] EngineResult<Tensor<T>> forward_rows(const Engine& engine, const Tensor<T>& input) const;
+
     // 仅在引擎支持融合时提供。形状与 forward 相同，计算 ReLU(W × X + b)。
     template<detail::FusedLinearReLU<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward_relu(const Engine& engine, const Tensor<T>& input) const;
@@ -114,6 +126,10 @@ public:
     // dy 与前向输出同形。前向到反向之间，调用方须保持输入和权重的值不变。
     template<detail::LinearBackward<T> Engine>
     [[nodiscard]] EngineResult<LinearGradients<T>> backward(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const;
+
+    // dX = dY × W，dW = dYᵀ × X，db 沿 token 轴求和，返回 [out, 1]。
+    template<detail::LinearBackward<T> Engine>
+    [[nodiscard]] EngineResult<LinearGradients<T>> backward_rows(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const;
 
     // 与 backward 使用相同的输入和校验，按权重、偏置的顺序返回梯度，跳过 dX。
     template<detail::LinearBackward<T> Engine>
@@ -250,6 +266,31 @@ EngineResult<Tensor<T>> Linear<T>::forward(const Engine& engine, const Tensor<T>
 }
 
 template<TrainingValue T>
+template<detail::LinearRowsForward<T> Engine>
+EngineResult<Tensor<T>> Linear<T>::forward_rows(const Engine& engine, const Tensor<T>& input) const {
+    auto wt = engine.transpose_view(weight_);
+    if (!wt) {
+        return std::unexpected(wt.error());
+    }
+    auto y = engine.matmul(input, *wt);
+    if (!y) {
+        return y;
+    }
+    auto row = engine.transpose_view(bias_);
+    if (!row) {
+        return std::unexpected(row.error());
+    }
+    auto bias = engine.broadcast_view(*row, y->layout().shape());
+    if (!bias) {
+        return std::unexpected(bias.error());
+    }
+    if (auto status = engine.add_inplace(*y, *bias); !status) {
+        return std::unexpected(status.error());
+    }
+    return y;
+}
+
+template<TrainingValue T>
 template<detail::FusedLinearReLU<T> Engine>
 EngineResult<Tensor<T>> Linear<T>::forward_relu(const Engine& engine, const Tensor<T>& input) const {
     return engine.matmul_bias_positive(weight_, input, bias_);
@@ -265,6 +306,29 @@ EngineResult<LinearGradients<T>> Linear<T>::backward(const Engine& engine, const
     }
     auto& [dw, db] = *gradients;
     return LinearGradients<T>{std::move(*dx), std::move(dw), std::move(db)};
+}
+
+template<TrainingValue T>
+template<detail::LinearBackward<T> Engine>
+EngineResult<LinearGradients<T>> Linear<T>::backward_rows(const Engine& engine, const Tensor<T>& input, const Tensor<T>& dy) const {
+    // 参数梯度沿用列样本实现。直接计算 dY × W，令 dX 的每行特征连续。
+    auto xt = engine.transpose_view(input);
+    if (!xt) {
+        return std::unexpected(xt.error());
+    }
+    auto dyt = engine.transpose_view(dy);
+    if (!dyt) {
+        return std::unexpected(dyt.error());
+    }
+    auto params = backward_parameters(engine, *xt, *dyt);
+    if (!params) {
+        return std::unexpected(params.error());
+    }
+    auto dx = engine.matmul(dy, weight_);
+    if (!dx) {
+        return std::unexpected(dx.error());
+    }
+    return LinearGradients<T>{std::move(*dx), std::move((*params)[0]), std::move((*params)[1])};
 }
 
 template<TrainingValue T>

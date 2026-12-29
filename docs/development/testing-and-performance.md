@@ -46,7 +46,7 @@ ctest --test-dir build --output-on-failure
 cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEURALFORGE_ENABLE_SAFETENSORS=OFF
 cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
-    metal_batched_matmul_test metal_causal_softmax_test metal_attention_test \
+    metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
     metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
@@ -135,6 +135,24 @@ cmake --build build-metal-release --target attention_benchmark
 cmake --build build-metal-release --target metal_matmul_plan_test metal_batched_matmul_test metal_matmul_fusion_test metal_attention_test
 ctest --test-dir build-metal-release -R '^metal_(matmul_plan|batched_matmul|matmul_fusion|attention)_test$' --output-on-failure
 ```
+
+## 多头注意力基准
+
+[`multi_head_attention_benchmark`](../../benchmarks/multi_head_attention_benchmark.cpp) 测量[多头自注意力](../components/multi-head-attention.md) 的完整前向和反向。输入和上游梯度均为 `[B,T,H*D]`。QKV 布局由投影确定，此基准不接受 `--layout`。
+
+| 操作 | 计时范围 | 校验对象 |
+| --- | --- | --- |
+| `forward` | QKV 投影、分头视图、因果注意力、合头、输出投影 | 输出 |
+| `backward` | 复用预先生成的训练记录，计算输出投影梯度、注意力反向、梯度打包和 QKV 投影梯度 | `dx` 及四个参数梯度 |
+
+```sh
+cmake --build build-metal-release --target multi_head_attention_benchmark multi_head_attention_test head_layout_test metal_multi_head_attention_test
+ctest --test-dir build-metal-release -R '^((metal_)?multi_head_attention|head_layout)_test$' --output-on-failure
+./build-metal-release/benchmarks/multi_head_attention_benchmark --backend both --threads 8 --batch 2x4 --seq-len 128 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/multi_head_attention_benchmark --backend both --threads 8 --batch 2x4 --seq-len 512 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+各后端使用相同的单精度输入、权重和偏置，上游梯度按 `1 / sqrt(B*T)` 缩放。计时不含初始化、结果读回和校验。Metal 每次采样使用一个命令批次。`max_abs` 为最后一组结果相对于同一层 CPU 双精度计算的最大绝对误差。独立公式与中心差分由[单元测试](../../tests/multi_head_attention_checks.h) 负责。
 
 ## 矩阵乘法基准
 

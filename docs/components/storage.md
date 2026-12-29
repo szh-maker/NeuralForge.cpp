@@ -348,7 +348,7 @@ M、N、K 任一维小于 16 时，独立输入使用 `naive`，共享输入使�
 2. 在 `forward` 和 `backward` 后，用 `param.accumulate_grad(gpu, delta)` 累加梯度。多次反向传播期间参数值应保持不变。
 3. `optimizer.step(gpu, param)` 在 Metal 上执行 `value += (-learning_rate) * grad`。更新后梯度保留，下一轮累积前调用 `param.zero_grad(gpu)`。
 
-原地加法要求同形且目标连续，允许标量和任意秩。源不连续或与目标错位重叠时，先按逻辑顺序复制源值。相同区间或互不相交的连续区间可以直接计算。同一缓冲区只绑定一次。校验或创建快照失败时，目标保持原值。GPU 命令执行失败时返回 `execution_failure`，目标可能已部分更新。
+原地加法要求同形且目标连续，允许标量和任意秩。相同区间或互不相交的连续区间可以直接计算。独立缓冲区的一行连续偏置广播到多行时，内核直接按列读取同一行。对于其他非连续源和错位重叠的视图，先按逻辑顺序复制源值。同一缓冲区只绑定一次。校验或创建快照失败时，目标保持原值。GPU 命令执行失败时返回 `execution_failure`，目标可能已部分更新。
 
 [单层测试](../../tests/metal_engine_test.cpp) 中的 `run_sgd_step` 演示如何传入上游梯度并比较参数更新前后的预测。[多层测试](../../tests/metal_activation_test.cpp) 中的 `xor_step` 用同一个训练函数分别接收 `CpuEngine` 和 `GpuEngine`，组合两个全连接层、ReLU 和 Softmax，检查一次全批量更新前后的 MSE。
 

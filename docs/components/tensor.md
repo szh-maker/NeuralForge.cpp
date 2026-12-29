@@ -1,6 +1,6 @@
 # Tensor 与 CPU 引擎原型
 
-[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`permute_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`batched_matmul()`、`batched_matmul_as<Out>()`、`batched_weighted_sum()`、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
+[公共 CpuEngine](../../include/neuralforge/engine/cpu_engine.h) 提供 `create()`、`zeros<T>()`、`generate<T>()`、`from_host<T>()`、`reshape_view()`、`transpose_view()`、`permute_view()`、`slice_view()`、`broadcast_view()`、`read()`、`write()`、`clone()`、`copy_from()`、`gather_columns()`、`matmul()`、`batched_matmul()`、`batched_matmul_as<Out>()`、`batched_weighted_sum()`、[`merge_heads()`、`pack_qkv()`](#合头与打包)、`add_column_bias()`、`sum_columns()`、`where_positive()`、`zero_inplace()`、`add_inplace()` 和 `add_scaled_inplace()`。
 
 `generate<T>(shape, generator)` 先分配连续存储，再按行主序逐元素调用同一宿主生成器并完整写入。标量调用一次，空张量或分配失败时不调用。引擎不复制生成器，生成器和类型转换抛出的异常直接向上传播。[参数初始化器](initializer.md) 通过这个接口生成权重，无需额外的宿主数组。
 
@@ -18,7 +18,7 @@
 
 `cpu.zero_inplace(dst)` 清零目标区间，`cpu.add_inplace(dst, src)` 将同形源张量逐元素加到目标上。`cpu.add_scaled_inplace(dst, src, alpha)` 对满足 `TrainingValue` 的类型执行 `dst += alpha * src`。缩放因子与乘加运算使用 `accumulator_t<T>`，因此 `f16` 在 `float` 中完成乘加后才写回，`double` 保持双精度。
 
-所有张量须属于当前上下文，目标必须连续。两种加法都要求源和目标同形。源视图非连续或与目标错位重叠时，引擎先按逻辑顺序复制源值。连续区间完全重合或互不相交时可以直接累加。校验或复制失败时，目标保持原值。
+所有张量须属于当前上下文，目标必须连续。两种加法都要求源和目标同形。连续区间完全重合或互不相交时可以直接累加。浮点源从独立存储的一行连续元素广播到多行时，可直接重复读取该行。对于其他非连续源和错位重叠的视图，引擎先按逻辑顺序复制源值。校验或复制失败时，目标保持原值。
 
 对除 `bool` 外的整数，`cpu.add_inplace` 在写入前检查所有元素。只要有一个和超出元素类型的表示范围，就返回 `arithmetic_overflow`，整个目标张量保持原值。这也适用于用 `std::size_t` 累加混淆矩阵的场景。`gpu.add_inplace` 仅支持 `float`。
 
@@ -72,6 +72,12 @@ neuralforge::EngineResult<neuralforge::Tensor<float>> attention_scores(const Eng
 ```
 
 [CPU 测试](../../tests/batched_matmul_test.cpp) 和 [Metal 测试](../../tests/metal_batched_matmul_test.cpp) 还演示了从同一块存储切出 Q、K、V。将原始相关性得分交给[因果 Softmax](softmax.md#因果-softmax) 做缩放、掩码和沿键轴的归一化，再将概率与 `[B,H,T,D]` 的 V 相乘。[组合测试](../../tests/causal_softmax_checks.h) 用三个位置检查未来的高分键不会改变之前的输出。
+
+### 合头与打包
+
+`engine.merge_heads(x)` 将连续的 `[B,H,T,D]` 重排为独立连续的 `[B,T,H*D]`。`engine.pack_qkv(q, k, v)` 接受三个同形的连续张量，在每个头内按 Q、K、V 的顺序写入 `[B,T,3*H*D]`。两者均支持带偏移的连续视图和空批次，非连续输入返回 `unsupported_layout`。
+
+CPU 支持训练浮点类型，Metal 支持 `float`。Metal 打包非空输入时要求三个缓冲区独立，共享分配时会在分配输出前返回 `invalid_argument`。[多头注意力](multi-head-attention.md) 的反向用此操作打包独立的 `dQ`、`dK`、`dV`。前向从一次投影结果切出三个视图，无需再次打包。
 
 ### CPU 并行矩阵乘法
 

@@ -77,6 +77,11 @@ void test_public_api_and_views() {
           "transposed and reversed addressing");
     check(*broadcast->offset_of({1, 3}) == 1 && broadcast->validate_storage(2).has_value(),
           "broadcast shares positions and requires only two storage elements");
+    const auto row = TensorLayout::strided(make_shape({3, 4}), {0, 1}, 7);
+    const auto single = TensorLayout::strided(make_shape({2, 1}), {0, -2});
+    const auto gap = TensorLayout::strided(make_shape({2, 3}), {0, 2});
+    check(row && single && gap && row->is_broadcast_row() && single->is_broadcast_row()
+          && !gap->is_broadcast_row() && !broadcast->is_broadcast_row(), "only dense repeated rows can be read in one span");
 }
 
 void test_errors_and_extremes() {

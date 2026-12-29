@@ -12,7 +12,7 @@
 
 ## 网络批次布局
 
-网络以列为样本，输入、输出和各层参数采用以下形状。
+`Sequential` 以列为样本，输入、输出和全连接层参数采用以下形状。
 
 | 数据 | 形状 |
 | --- | --- |
@@ -29,13 +29,15 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 - 权重梯度累加：`dW += G × transpose(X)`。
 - 偏置梯度累加：`db += sum(G, axis=1, keepdims=true)`。
 
-后续序列模型若将样本与时间步展平到列，采用 `column = batch_index * sequence_length + time_index`。相关测试必须包含多个样本，避免 batch 为 1 时掩盖索引错误。
+序列层使用 `[B,T,C]`。`Linear::forward_rows` 将展平后的 `[B*T,C]` 作为输入，每行一个 token，`row = batch_index * T + time_index`。它按 `Y = X × Wᵀ + bᵀ` 投影，权重和偏置的存储约定与列样本相同。`backward_rows` 计算 `dX = G × W`、`dW = Gᵀ × X`，并沿 token 轴求和得到列向量 `db`。
 
 ## 多头矩阵布局
 
 [批量矩阵乘法](../components/tensor.md#批量矩阵乘法) 将批次 B 和可选的头 H 放在矩阵轴之前。输入 `[B,T,H,D]` 可通过 `permute_view` 变成 `[B,H,T,D]`，每个头的行步长仍为 `H × D`。矩阵首元素的位置为 `offset + b × batch_stride + h × head_stride`，不能假定相邻的头在存储中相隔一整张矩阵。输出使用新的连续存储。
 
 [因果缩放点积注意力](../components/attention.md) 使用同一布局。Q 和 K 共享形状 `[B,H,T,D]`，V 与输出共享形状 `[B,H,T,Dv]`。概率矩阵的最后两轴依次表示查询位置和键位置。反向分别返回 Q、K、V 各自逻辑形状的梯度。
+
+[因果多头自注意力](../components/multi-head-attention.md) 将投影结果视为 `[B,T,H,3D]`。其中 `D = C / H`，每个头内依次存放 Q、K、V。分头只改变布局，每个头的行步长为 `3C`。合头时按批次、位置、头、特征的顺序写入新的连续存储。
 
 ## 数据集与批次遍历
 
