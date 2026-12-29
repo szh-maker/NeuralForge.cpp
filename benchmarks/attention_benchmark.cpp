@@ -1,5 +1,5 @@
-#include "attention_runner.h"
 #include "benchmark_runner.h"
+#include "sequence_runner.h"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +20,7 @@
 namespace {
 
 using namespace neuralforge;
-using benchmark::AttentionOptions;
+using benchmark::SequenceOptions;
 using benchmark::check;
 using benchmark::take;
 using Attention = ScaledDotProductAttention<float>;
@@ -31,17 +31,17 @@ struct Data {
     std::vector<double> output, dq, dk, dv;
 
     template<typename Engine>
-    std::array<Tensor<float>, 3> inputs(const Engine& engine, const AttentionOptions& options) const;
+    std::array<Tensor<float>, 3> inputs(const Engine& engine, const SequenceOptions& options) const;
 
     template<typename Engine>
-    void run(const Engine& engine, AttentionOptions options) const;
+    void run(const Engine& engine, SequenceOptions options) const;
 };
 
 // 直接遍历每个查询的可见键。双精度参考仅复用两行工作区，不调用被测引擎。
-Data make_data(const AttentionOptions& options, const Shape& scores) {
+Data make_data(const SequenceOptions& options, const Shape& scores) {
     const auto length = options.length;
-    const auto width = options.head_dim;
-    const auto shape = benchmark::attention_shape(options, width);
+    const auto width = options.width;
+    const auto shape = benchmark::sequence_shape(options, width);
     const auto count = shape.numel();
     const auto operations = options.samples.operations;
     check(operations <= std::vector<Attention::Gradients>{}.max_size() &&
@@ -103,7 +103,7 @@ Data make_data(const AttentionOptions& options, const Shape& scores) {
 }
 
 template<typename Engine>
-std::array<Tensor<float>, 3> Data::inputs(const Engine& engine, const AttentionOptions& options) const {
+std::array<Tensor<float>, 3> Data::inputs(const Engine& engine, const SequenceOptions& options) const {
     if (options.layout != "packed") {
         return {take(engine.template from_host<float>(shape, q), "Cannot upload queries"),
                 take(engine.template from_host<float>(shape, k), "Cannot upload keys"),
@@ -114,7 +114,7 @@ std::array<Tensor<float>, 3> Data::inputs(const Engine& engine, const AttentionO
     const auto batches = options.batch.batches;
     const auto heads = options.batch.heads;
     const auto length = options.length;
-    const auto width = options.head_dim;
+    const auto width = options.width;
     const auto packed_shape = take(Shape::create({batches, length, heads, 3 * width}), "Packed QKV shape overflow");
     std::vector<float> packed(packed_shape.numel());
     for (std::size_t b = 0; b < batches; ++b) {
@@ -135,11 +135,11 @@ std::array<Tensor<float>, 3> Data::inputs(const Engine& engine, const AttentionO
 }
 
 template<typename Engine>
-void Data::run(const Engine& engine, AttentionOptions options) const {
+void Data::run(const Engine& engine, SequenceOptions options) const {
     const auto [queries, keys, values] = inputs(engine, options);
     const auto upstream = take(engine.template from_host<float>(shape, dy), "Cannot upload upstream gradients");
     std::vector<float> host(shape.numel());
-    const auto inner = static_cast<double>(std::max(options.length, options.head_dim));
+    const auto inner = static_cast<double>(std::max(options.length, options.width));
     const double absolute = std::max(1e-5, std::numeric_limits<float>::epsilon() * std::sqrt(inner));
     const auto verify = [&](const char* name, const Tensor<float>& result, std::span<const double> expected) {
         check(result.layout().shape() == shape, "Wrong attention result shape");
@@ -160,7 +160,7 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
     // 单次注意力也包含多个内核，统一在样本结束时同步。
     options.samples.force_group = true;
     const auto forward = [&] { return attention.forward(engine, queries, keys, values); };
-    benchmark::measure_attention(engine, options, "forward", forward, [&](const auto& result) {
+    benchmark::measure_sequence(engine, options, "forward", forward, [&](const auto& result) {
         return verify("output", result, output);
     });
 
@@ -168,7 +168,7 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
     const auto pass = take(attention.forward_train(engine, queries, keys, values), "Cannot prepare attention training pass");
     verify("training output", pass.output, output);
     const auto backward = [&] { return attention.backward(engine, pass, upstream); };
-    benchmark::measure_attention(engine, options, "backward", backward, [&](const auto& gradients) {
+    benchmark::measure_sequence(engine, options, "backward", backward, [&](const auto& gradients) {
         return std::max({verify("dQ", gradients.dq, dq), verify("dK", gradients.dk, dk), verify("dV", gradients.dv, dv)});
     });
 }
@@ -176,5 +176,5 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
 } // namespace
 
 int main(int argc, char** argv) {
-    return neuralforge::benchmark::run_attention(argc, argv, "attention", make_data);
+    return neuralforge::benchmark::run_sequence(argc, argv, "attention", make_data);
 }

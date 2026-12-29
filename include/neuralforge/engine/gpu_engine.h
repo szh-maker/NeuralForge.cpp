@@ -100,7 +100,8 @@ private:
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const;
 
-    [[nodiscard]] static EngineResult<void> check_pack_qkv(const std::array<const Tensor<float>*, 3>& inputs) noexcept;
+    template<std::size_t N>
+    [[nodiscard]] static EngineResult<void> check_independent_inputs(const std::array<const Tensor<float>*, N>& inputs) noexcept;
 
     template<std::size_t N>
     [[nodiscard]] EngineResult<void> pack_heads_impl(const std::array<const Tensor<float>*, N>& inputs, Tensor<float>& output) const;
@@ -117,6 +118,12 @@ private:
     [[nodiscard]] EngineResult<void> normalized_exp_columns_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> causal_softmax_impl(const Tensor<float>& input, float scale, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> causal_softmax_backward_impl(const Tensor<float>& probabilities, const Tensor<float>& dy, float scale, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> layer_norm_impl(
+        const Tensor<float>& input, const Tensor<float>& gamma, const Tensor<float>& beta,
+        float epsilon, Tensor<float>& output, Tensor<float>* cache
+    ) const;
+    [[nodiscard]] EngineResult<void> layer_norm_backward_impl(const Tensor<float>& cache, const Tensor<float>& gamma, const Tensor<float>& dy, LayerNormGradients<float>& gradients) const;
+    [[nodiscard]] EngineResult<void> layer_norm_parameter_gradients_impl(const Tensor<float>& cache, const Tensor<float>& dy, std::array<Tensor<float>, 2>& gradients) const;
     [[nodiscard]] EngineResult<void> argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const;
 
     template<detail::GpuTrainingTarget Target>
@@ -366,15 +373,18 @@ inline EngineResult<void> GpuEngine::batched_matmul_impl(const Tensor<float>& le
     return compute_result(context().run<&Operations::batched_matmul_f32>(buffer_view(left), buffer_view(right), weighted, dst));
 }
 
-inline EngineResult<void> GpuEngine::check_pack_qkv(const std::array<const Tensor<float>*, 3>& inputs) noexcept {
-    // 打包内核需要三个独立的输入绑定。在分配三倍大小的输出前检查，空批次无需绑定。
-    const auto& [q, k, v] = inputs;
-    if (q->layout().shape().empty()) {
+template<std::size_t N>
+EngineResult<void> GpuEngine::check_independent_inputs(const std::array<const Tensor<float>*, N>& inputs) noexcept {
+    // 打包与 LayerNorm 内核需要独立绑定，空批次无需绑定。
+    if (inputs.front()->layout().shape().empty()) {
         return {};
     }
-    if (storage_of(*q).shares_allocation(storage_of(*k)) || storage_of(*q).shares_allocation(storage_of(*v)) ||
-        storage_of(*k).shares_allocation(storage_of(*v))) {
-        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    for (std::size_t i = 1; i < N; ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (storage_of(*inputs[i]).shares_allocation(storage_of(*inputs[j]))) {
+                return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+            }
+        }
     }
     return {};
 }
@@ -455,6 +465,31 @@ inline EngineResult<void> GpuEngine::causal_softmax_impl(const Tensor<float>& in
 inline EngineResult<void> GpuEngine::causal_softmax_backward_impl(const Tensor<float>& probabilities, const Tensor<float>& dy, float scale, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::causal_softmax_backward_f32>(buffer_view(probabilities), buffer_view(dy), scale, dst));
+}
+
+inline EngineResult<void> GpuEngine::layer_norm_impl(
+    const Tensor<float>& input, const Tensor<float>& gamma, const Tensor<float>& beta,
+    float epsilon, Tensor<float>& output, Tensor<float>* cache
+) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    auto* saved = cache ? storage_of(*cache).gpu_handle()->buffer_.get() : nullptr;
+    return compute_result(context().run<&Operations::layer_norm_f32>(
+        buffer_view(input), buffer_view(gamma), buffer_view(beta), epsilon, dst, saved));
+}
+
+inline EngineResult<void> GpuEngine::layer_norm_backward_impl(const Tensor<float>& cache, const Tensor<float>& gamma, const Tensor<float>& dy, LayerNormGradients<float>& gradients) const {
+    auto& dx = *storage_of(gradients.dx).gpu_handle()->buffer_;
+    auto status = context().run<&Operations::layer_norm_dx_f32>(buffer_view(cache), buffer_view(gamma), buffer_view(dy), dx);
+    if (!status) {
+        return compute_result(status);
+    }
+    return layer_norm_parameter_gradients_impl(cache, dy, gradients.dparams);
+}
+
+inline EngineResult<void> GpuEngine::layer_norm_parameter_gradients_impl(const Tensor<float>& cache, const Tensor<float>& dy, std::array<Tensor<float>, 2>& gradients) const {
+    auto& dgamma = *storage_of(gradients[0]).gpu_handle()->buffer_;
+    auto& dbeta = *storage_of(gradients[1]).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::layer_norm_params_f32>(buffer_view(cache), buffer_view(dy), dgamma, dbeta));
 }
 
 inline EngineResult<void> GpuEngine::argmax_columns_impl(const Tensor<float>& scores, Tensor<std::size_t>& output) const {

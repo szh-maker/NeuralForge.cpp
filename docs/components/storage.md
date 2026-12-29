@@ -280,7 +280,7 @@ M、N、K 任一维小于 16 时，独立输入使用 `naive`，共享输入使�
 
 [SIMD-group 内核](../../src/backend/metal/matmul_simdgroup.metal) 将 128 个线程分成四个 SIMD-group，每组负责 32 × 32 输出块的一个 16 × 16 象限。每个象限用四个 8 × 8 矩阵累加结果。普通乘法的完整输出块直接写回。边缘块和融合操作先写入线程组内存，同步后按逻辑行列处理并写回有效元素。开启 Metal 时，CMake 会单独嵌入这份源码。每个上下文首次需要时检查设备能力，普通和融合入口共用编译好的库，分别缓存管线的创建结果。
 
-各 `.metal` 文件都包含 [metal_common.h](../../src/backend/metal/metal_common.h)，共享矩阵布局、索引计算和补偿求和，可以独立编译。[CMake](../../cmake/Gpu.cmake) 将公共定义放在生成源码的开头，移除各文件对该头文件的引用，保留 `<metal_stdlib>`。修改公共头或任一内核后，下次构建会自动更新 `metal/matrix_source.h`。发布程序无需携带着色器源文件。
+各 `.metal` 文件都包含 [metal_common.h](../../src/backend/metal/metal_common.h)，共享矩阵布局、索引计算和补偿求和，可以独立编译。[CMake](../../cmake/Gpu.cmake) 将公共定义放在生成源码的开头，移除各文件对该头文件的引用，保留 `<metal_stdlib>`。生成的头文件按源文件分段存放字符串，在编译期拼接，避免单个字面量超长。修改公共头或任一内核后，下次构建会自动更新 `metal/matrix_source.h`。发布程序无需携带着色器源文件。
 
 [Metal 上下文](../../src/backend/metal/metal_context.mm) 首次计算时[编译内嵌源码](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28source%3Aoptions%3A%29)，按需缓存计算管线。默认每次提交后[等待命令完成](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted%28%29)并检查状态。计算失败时不会自动改用 CPU。
 
@@ -315,6 +315,18 @@ M、N、K 任一维小于 16 时，独立输入使用 `naive`，共享输入使�
 - `gpu.with_deferred_metrics` 返回 `EngineResult<GpuEngine::BatchTotals>`。宿主将各批的单精度平均损失乘以实际样本数，按批次顺序用 `double` 累加到 `weighted_loss`，同时累计正确数 `correct` 和样本数 `total`。当 `total > 0` 时，平均损失为 `weighted_loss / total`，准确率为 `static_cast<double>(correct) / total`。
 - 设备发现标签非法、得分无法分类或批平均损失非有限时，会跳过从该批开始的 `add_inplace` 和 `add_scaled_inplace` 写入，包括 SGD 参数更新。错误可能到下一次同步才报告，必须检查 `with_deferred_metrics` 的返回值。失败不会回滚之前的更新。
 - 延迟模式使用 16 个缓存，每个最多保留 32 个缓冲区、4 MiB 数据。整组最多保留 512 个缓冲区，合计不超过 64 MiB。整组成功完成后才可按上述规则复用。连续训练轮次之间只保留缓冲区，每轮重新初始化统计记录和校验标记。这些上限只约束缓存。
+
+## Metal 层归一化
+
+[LayerNorm](layer-norm.md) 使用连续的 `float` 输入。[前向内核](../../src/backend/metal/layer_norm.metal) 以线程组为单位处理特征行。训练前向同时写入独立缓存，反向的两个内核分别归约特征轴和所有前导轴。非空调用的各个只读输入需要独立缓冲区。
+
+前向和 `dx` 有两种行归约实现。通用内核使用线程组共享内存做树形归约。可选内核每行使用一个完整的 32 线程 SIMD-group，直接归约最小值、最大值及各项和。两种实现从同一份源码编译，使用不同的入口名，训练缓存布局相同。
+
+自动选择暂以 `32 ≤ C ≤ 1024` 为尝试 SIMD-group 的范围，每个线程最多处理 32 个特征。设备不支持可选库、管线创建失败、执行宽度不为 32 或线程组容量不足时，回退到通用内核。可用 [LayerNorm 基准](../development/testing-and-performance.md#layernorm-基准) 在目标设备上核对这个范围。
+
+`dgamma` 和 `dbeta` 在一次派发中计算。按列归约时，每个线程组处理一个特征。二维分块时，`8 × 32` 个线程处理相邻的 8 个特征，每列分成 32 份累加，再在组内合并。尾块中越界的线程以零参与同步。每列只有一个线程组写入，无需原子操作或中间张量。
+
+参数梯度暂在行数至少为 64、特征数至少为 32 时尝试分块。对 `[B,T,C]` 输入，行数为 `B × T`。管线不可用或线程组无法容纳 256 个线程时回退到按列归约。独立计算参数梯度时复用相同的派发路径。
 
 ## Metal 激活函数与损失
 

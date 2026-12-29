@@ -65,6 +65,15 @@ struct CausalSoftmaxParams {
     float scale;
 };
 
+struct LayerNormParams {
+    std::uint32_t rows;
+    std::uint32_t cols;
+    std::uint32_t input_offset;
+    std::uint32_t gamma_offset;
+    std::uint32_t aux_offset;
+    float epsilon;
+};
+
 struct GatherParams {
     MatrixLayout input;
     std::int32_t columns;
@@ -116,6 +125,7 @@ static_assert(sizeof(MatrixBatch) == 3 * sizeof(std::int32_t));
 static_assert(sizeof(BatchedMatmulParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + 3 * sizeof(std::uint32_t));
 static_assert(sizeof(HeadLayoutParams) == 7 * sizeof(std::uint32_t));
 static_assert(sizeof(CausalSoftmaxParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + sizeof(std::uint32_t) + sizeof(float));
+static_assert(sizeof(LayerNormParams) == 5 * sizeof(std::uint32_t) + sizeof(float));
 static_assert(sizeof(GatherParams) == sizeof(MatrixLayout) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(ScaledPair) == sizeof(MatrixPair) + sizeof(float));
 static_assert(sizeof(ClassificationParams) == sizeof(MatrixPair) + 2 * sizeof(std::uint32_t));
@@ -217,6 +227,44 @@ static_assert(sizeof(InplaceParams) == 5 * sizeof(std::int32_t));
     const auto scores = matrix_batch(input, *a);
     const auto gradient = matrix_batch(dy, *b);
     return CausalSoftmaxParams{{*a, *b}, scores, gradient, static_cast<std::uint32_t>(input.shape().dimensions()[1]), scale};
+}
+
+// 以下仅按形状判断。派发时还要校验设备和具体管线的线程限制。
+inline constexpr std::size_t layer_norm_lanes = 32;
+inline constexpr std::size_t layer_norm_tile_cols = 8;
+inline constexpr std::size_t layer_norm_tile_rows = 32;
+
+[[nodiscard]] constexpr bool prefer_layer_norm_simdgroup(std::size_t cols) noexcept {
+    // 每个 lane 处理 1 到 32 个特征。
+    return cols >= layer_norm_lanes && cols <= layer_norm_lanes * 32;
+}
+
+[[nodiscard]] constexpr bool prefer_layer_norm_tiled(std::size_t rows, std::size_t cols) noexcept {
+    // 每个分区至少处理两行，每组负责八个相邻特征。
+    return rows >= 2 * layer_norm_tile_rows && cols >= 4 * layer_norm_tile_cols;
+}
+
+// 参数梯度只读取 dy 和 cache。前向和输入梯度还需绑定 gamma。
+[[nodiscard]] inline std::optional<LayerNormParams> layer_norm_params(const TensorLayout& input, const TensorLayout& aux) noexcept {
+    assert(input.is_contiguous() && aux.is_contiguous());
+    assert(!input.shape().empty() && !input.shape().is_scalar());
+    if (input.address_bounds()->last > matrix_index_limit || aux.address_bounds()->last > matrix_index_limit) {
+        return std::nullopt;
+    }
+    const auto cols = input.shape().dimensions().back();
+    return LayerNormParams{static_cast<std::uint32_t>(input.shape().numel() / cols), static_cast<std::uint32_t>(cols),
+                           static_cast<std::uint32_t>(input.offset()), 0, static_cast<std::uint32_t>(aux.offset()), 0.f};
+}
+
+[[nodiscard]] inline std::optional<LayerNormParams> layer_norm_params(const TensorLayout& input, const TensorLayout& gamma, const TensorLayout& aux, float epsilon) noexcept {
+    assert(gamma.is_contiguous());
+    auto params = layer_norm_params(input, aux);
+    if (!params || gamma.address_bounds()->last > matrix_index_limit) {
+        return std::nullopt;
+    }
+    params->gamma_offset = static_cast<std::uint32_t>(gamma.offset());
+    params->epsilon = epsilon;
+    return params;
 }
 
 [[nodiscard]] inline std::optional<MatmulBiasParams> matmul_bias_params(const TensorLayout& left, const TensorLayout& right, const TensorLayout& bias, bool positive) noexcept {

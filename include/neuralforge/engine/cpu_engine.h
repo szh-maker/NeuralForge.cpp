@@ -26,6 +26,7 @@
 #include <neuralforge/engine/detail/cross_entropy.h>
 #include <neuralforge/engine/detail/inplace.h>
 #include <neuralforge/engine/detail/integer.h>
+#include <neuralforge/engine/detail/layer_norm.h>
 #include <neuralforge/engine/detail/matmul.h>
 #include <neuralforge/engine/detail/normalized_exp.h>
 #include <neuralforge/engine/detail/transfer.h>
@@ -127,6 +128,18 @@ private:
     template<TrainingValue T>
     [[nodiscard]] EngineResult<void> causal_softmax_backward_impl(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale, Tensor<T>& output) const;
 
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> layer_norm_impl(
+        const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta,
+        accumulator_t<T> epsilon, Tensor<T>& output, Tensor<accumulator_t<T>>* cache
+    ) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> layer_norm_backward_impl(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& gamma, const Tensor<T>& dy, LayerNormGradients<T>& gradients) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> layer_norm_parameter_gradients_impl(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& dy, std::array<Tensor<T>, 2>& gradients) const;
+
     template<TrainingValue T, TrainingTarget<T> Target>
     [[nodiscard]] static EngineResult<accumulator_t<T>> negative_log_softmax_sum_impl(const Tensor<T>& input, const Tensor<Target>& target, std::size_t divisor);
 
@@ -151,6 +164,9 @@ private:
     [[nodiscard]] static std::span<T> contiguous_span(Tensor<T>& output);
 
     template<CpuValue T>
+    [[nodiscard]] static std::span<const T> contiguous_span(const Tensor<T>& input);
+
+    template<CpuValue T>
     static void copy_to_contiguous(const Tensor<T>& input, std::span<T> destination);
 
     template<CpuValue T>
@@ -170,6 +186,9 @@ private:
 
     template<TrainingValue T, typename Transform>
     void transform_causal_rows(Tensor<T>& output, Transform transform) const;
+
+    template<typename Task>
+    void run_layer_norm_blocks(std::size_t elements, std::size_t blocks, const Task& task) const;
 
     template<CpuValue T, typename Op>
     [[nodiscard]] EngineResult<void> binary_inplace(Tensor<T>& dst, const Tensor<T>& src, Op op) const;
@@ -247,6 +266,13 @@ std::span<T> CpuEngine::contiguous_span(Tensor<T>& output) {
     const auto& handle = storage_of(output).cpu_handle();
     const auto& layout = output.layout();
     return handle->span().subspan(static_cast<std::size_t>(layout.offset()), layout.shape().numel());
+}
+
+template<CpuValue T>
+std::span<const T> CpuEngine::contiguous_span(const Tensor<T>& input) {
+    const auto& handle = storage_of(input).cpu_handle();
+    const auto& layout = input.layout();
+    return std::as_const(*handle).span().subspan(static_cast<std::size_t>(layout.offset()), layout.shape().numel());
 }
 
 template<CpuValue T>
@@ -570,6 +596,82 @@ template<TrainingValue T>
 EngineResult<void> CpuEngine::causal_softmax_backward_impl(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale, Tensor<T>& output) const {
     transform_causal_rows(output, [&](std::size_t batch, std::size_t query, std::span<T> visible) {
         detail::causal_softmax_gradient(matrix_reader(probabilities, batch), matrix_reader(dy, batch), query, scale, visible);
+    });
+    return {};
+}
+
+template<typename Task>
+void CpuEngine::run_layer_norm_blocks(std::size_t elements, std::size_t blocks, const Task& task) const {
+    if (executor_ && elements >= 16384 && executor_->parallel_for(blocks, task)) {
+        return;
+    }
+    for (std::size_t i = 0; i < blocks; ++i) {
+        task(i);
+    }
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::layer_norm_impl(
+    const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta,
+    accumulator_t<T> epsilon, Tensor<T>& output, Tensor<accumulator_t<T>>* cache
+) const {
+    const auto x = contiguous_span(input);
+    const auto scale = contiguous_span(gamma);
+    const auto shift = contiguous_span(beta);
+    const auto y = contiguous_span(output);
+    const auto saved = cache ? contiguous_span(*cache) : std::span<accumulator_t<T>>{};
+    const auto width = scale.size();
+    const auto rows = x.size() / width;
+    constexpr std::size_t block_rows = 8;
+    run_layer_norm_blocks(x.size(), 1 + (rows - 1) / block_rows, [&](std::size_t block) noexcept {
+        const auto first = block * block_rows;
+        const auto end = std::min(rows, first + block_rows);
+        for (auto row = first; row < end; ++row) {
+            const auto stats = cache ? saved.subspan(row * (width + 1), width + 1) : saved;
+            detail::layer_norm_row<T>(x.subspan(row * width, width), scale, shift, epsilon, y.subspan(row * width, width), stats);
+        }
+    });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::layer_norm_backward_impl(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& gamma, const Tensor<T>& dy, LayerNormGradients<T>& gradients) const {
+    const auto saved = contiguous_span(cache);
+    const auto scale = contiguous_span(gamma);
+    const auto upstream = contiguous_span(dy);
+    const auto dx = contiguous_span(gradients.dx);
+    const auto dg = contiguous_span(gradients.dparams[0]);
+    const auto db = contiguous_span(gradients.dparams[1]);
+    const auto width = scale.size();
+    const auto rows = dx.size() / width;
+    constexpr std::size_t block_rows = 8;
+    const auto row_blocks = 1 + (rows - 1) / block_rows;
+    const auto col_blocks = 1 + (width - 1) / detail::layer_norm_block;
+    // 行块写入 dX，列块写入 dgamma 和 dbeta，两者只读同一份缓存，可一起派发。
+    run_layer_norm_blocks(dx.size(), row_blocks + col_blocks, [&](std::size_t block) noexcept {
+        if (block < col_blocks) {
+            detail::layer_norm_parameter_gradients<T>(saved, upstream, dg, db, block * detail::layer_norm_block);
+            return;
+        }
+        const auto first = (block - col_blocks) * block_rows;
+        const auto end = std::min(rows, first + block_rows);
+        for (auto row = first; row < end; ++row) {
+            detail::layer_norm_input_gradient<T>(saved.subspan(row * (width + 1), width + 1), scale,
+                                                 upstream.subspan(row * width, width), dx.subspan(row * width, width));
+        }
+    });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::layer_norm_parameter_gradients_impl(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& dy, std::array<Tensor<T>, 2>& gradients) const {
+    const auto saved = contiguous_span(cache);
+    const auto upstream = contiguous_span(dy);
+    const auto dg = contiguous_span(gradients[0]);
+    const auto db = contiguous_span(gradients[1]);
+    const auto blocks = 1 + (dg.size() - 1) / detail::layer_norm_block;
+    run_layer_norm_blocks(upstream.size(), blocks, [&](std::size_t block) noexcept {
+        detail::layer_norm_parameter_gradients<T>(saved, upstream, dg, db, block * detail::layer_norm_block);
     });
     return {};
 }

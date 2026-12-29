@@ -79,6 +79,12 @@ neuralforge::EngineResult<neuralforge::Tensor<float>> attention_scores(const Eng
 
 CPU 支持训练浮点类型，Metal 支持 `float`。Metal 打包非空输入时要求三个缓冲区独立，共享分配时会在分配输出前返回 `invalid_argument`。[多头注意力](multi-head-attention.md) 的反向用此操作打包独立的 `dQ`、`dK`、`dV`。前向从一次投影结果切出三个视图，无需再次打包。
 
+### 末轴归一化
+
+`engine.layer_norm(x, gamma, beta, epsilon)` 对连续的 `[...,C]` 输入按行归一化。`layer_norm_train` 还返回 `[...,C+1]` 的缓存，供 `layer_norm_backward(cache, gamma, dy)` 计算输入梯度和两个参数梯度。布局与参数顺序见 [LayerNorm](layer-norm.md)。
+
+`engine.layer_norm_parameter_gradients(cache, dy)` 只计算参数梯度，按顺序返回两个独立的 `[1,C]` 张量 `dgamma` 和 `dbeta`。无需传入 `gamma`，也不会分配 `dx`。前导轴为空时两组梯度均为零。
+
 ### CPU 并行矩阵乘法
 
 使用 `CpuEngine::create(4)` 时，调用线程和 3 个常驻工作线程共同计算。无参 `create()` 与 `create(1)` 都走单线程路径，传 0 返回 `invalid_argument`。创建线程失败返回 `initialization_failure`，内存分配失败返回 `allocation_failure`。使用 CMake 目标 `neuralforge::neuralforge` 会自动传递系统线程库依赖。

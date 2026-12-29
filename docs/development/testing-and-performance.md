@@ -47,7 +47,7 @@ cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEU
 cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
-    metal_cross_entropy_test metal_classification_test metal_gather_test
+    metal_layer_norm_test metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -153,6 +153,39 @@ ctest --test-dir build-metal-release -R '^((metal_)?multi_head_attention|head_la
 ```
 
 各后端使用相同的单精度输入、权重和偏置，上游梯度按 `1 / sqrt(B*T)` 缩放。计时不含初始化、结果读回和校验。Metal 每次采样使用一个命令批次。`max_abs` 为最后一组结果相对于同一层 CPU 双精度计算的最大绝对误差。独立公式与中心差分由[单元测试](../../tests/multi_head_attention_checks.h) 负责。
+
+## LayerNorm 基准
+
+[`layer_norm_benchmark`](../../benchmarks/layer_norm_benchmark.cpp) 测量 [LayerNorm](../components/layer-norm.md) 处理连续 `[B,T,C]` 输入的耗时。`--batch` 只传批次大小，`--features` 传整个特征轴宽度。与上面的多头注意力对照时，取 `C = H × D = 256`。
+
+```sh
+cmake --build build-metal-release --target layer_norm_benchmark layer_norm_test metal_layer_norm_test metal_layer_norm_probe_test
+ctest --test-dir build-metal-release -R '^(metal_)?layer_norm(_probe)?_test$' --output-on-failure
+./build-metal-release/benchmarks/layer_norm_benchmark --backend both --kernel auto --params-kernel all --threads 8 --batch 2 --seq-len 128 --features 256 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/layer_norm_benchmark --backend both --kernel auto --params-kernel all --threads 8 --batch 2 --seq-len 512 --features 256 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+`forward` 计时推理前向。`backward` 复用计时前的训练记录，计算 `dx`、`dgamma`、`dbeta`。两个后端使用相同的单精度数据，参考值由独立的双精度公式计算。`max_abs` 分别报告推理输出的最大绝对误差和三项梯度中的最大绝对误差。训练前向输出在计时外单独校验。
+
+| `--kernel` | Metal 前向和 `dx` 的行归约 |
+| --- | --- |
+| `auto` | 默认按[特征数和管线能力](../components/storage.md#metal-层归一化)选择，输出实际使用的内核 |
+| `threadgroup` | 强制使用共享内存树形归约 |
+| `simdgroup` | 强制每行使用一个 SIMD-group，设备或管线不支持时报告错误 |
+| `all` | 逐一测量两种实现，回退时省略重复行，CPU 只测一次 |
+
+| `--params-kernel` | Metal 参数梯度归约 |
+| --- | --- |
+| `auto` | 默认按行数、特征数和管线能力选择 |
+| `column` | 每个线程组处理一个特征 |
+| `tiled` | 每组用 `8 × 32` 个线程处理相邻 8 个特征，管线不支持时报告错误 |
+| `all` | 对比两种实现的完整反向，另加 `params` 行单独测量参数梯度 |
+
+每个样本的所有操作合并到一个 Metal 命令缓冲区。`median_ms` 是包含分配、编码、提交和等待的端到端中位耗时。`gpu_ms` 取同一组正式样本的 GPU 起止时间差的中位数。两列均除以每组操作数，单位为毫秒。CPU 或时间戳不可用时，`gpu_ms` 显示 `-`。
+
+同一后端的反向对照复用同一份自动选择的训练前向缓存。上面的命令固定 `dx` 的行归约，将两种参数梯度实现分别用于 `backward` 和 `params`。后者只计算 `dgamma` 和 `dbeta`，`max_abs` 取两组梯度的最大绝对误差。先核对误差和实际内核，再比较 `params` 的 `gpu_ms` 与 `backward` 的 `median_ms`。两个操作分别采样，无法用中位数之差精确推算 `dx` 的耗时。
+
+要测试所有组合，可用 `--kernel all --params-kernel all`。两种行归约和两种参数梯度归约均可用时，Metal 输出两行前向、四行完整反向和两行独立参数梯度。某种实现不可用时，`all` 省略回退产生的重复行。
 
 ## 矩阵乘法基准
 

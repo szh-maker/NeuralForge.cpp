@@ -14,6 +14,7 @@
 #include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <neuralforge/core/allocation.h>
 #include <neuralforge/core/context.h>
@@ -144,6 +145,27 @@ class EngineBase {
     template<typename T>
     static constexpr bool supports_causal_softmax_backward = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& p, accumulator_t<T> scale, Tensor<T>& output) {
         { engine.causal_softmax_backward_impl(p, p, scale, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_layer_norm = supports_storage<T> && supports_storage<accumulator_t<T>> && requires(
+        const Derived& engine, const Tensor<T>& x, accumulator_t<T> epsilon, Tensor<T>& y, Tensor<accumulator_t<T>>* cache
+    ) {
+        { engine.layer_norm_impl(x, x, x, epsilon, y, cache) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_layer_norm_backward = supports_storage<T> && supports_storage<accumulator_t<T>> && requires(
+        const Derived& engine, const Tensor<accumulator_t<T>>& cache, const Tensor<T>& x, LayerNormGradients<T>& gradients
+    ) {
+        { engine.layer_norm_backward_impl(cache, x, x, gradients) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_layer_norm_parameter_gradients = supports_storage<T> && supports_storage<accumulator_t<T>> && requires(
+        const Derived& engine, const Tensor<accumulator_t<T>>& cache, const Tensor<T>& dy, std::array<Tensor<T>, 2>& gradients
+    ) {
+        { engine.layer_norm_parameter_gradients_impl(cache, dy, gradients) } -> std::same_as<EngineResult<void>>;
     };
 
     template<TrainingValue T, TrainingTarget<T> Target>
@@ -351,6 +373,29 @@ public:
     [[nodiscard]] EngineResult<Tensor<T>> causal_softmax_backward(const Tensor<T>& probabilities, const Tensor<T>& dy, accumulator_t<T> scale) const
         requires supports_causal_softmax_backward<T>;
 
+    // 校验可训练的 [1,C] 参数，要求连续、互不重叠且能同时绑定到计算内核。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> check_layer_norm_parameters(const Tensor<T>& gamma, const Tensor<T>& beta) const requires supports_layer_norm<T>;
+
+    // 按连续输入 [...,C] 的末轴做总体方差归一化，再应用 [1,C] 的缩放和平移。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> layer_norm(const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta, accumulator_t<T> epsilon) const
+        requires supports_layer_norm<T>;
+
+    // 训练前向同时生成 [...,C+1] 的独立缓存。推理使用 layer_norm 可省去这次分配。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<LayerNormTraining<T>> layer_norm_train(const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta, accumulator_t<T> epsilon) const
+        requires supports_layer_norm<T>;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<LayerNormGradients<T>> layer_norm_backward(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& gamma, const Tensor<T>& dy) const
+        requires supports_layer_norm_backward<T>;
+
+    // 只计算 [1,C] 的 dgamma、dbeta。输入为训练缓存 [...,C+1] 和上游梯度 [...,C]，无需 gamma 或 dx。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<std::array<Tensor<T>, 2>> layer_norm_parameter_gradients(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& dy) const
+        requires supports_layer_norm_parameter_gradients<T>;
+
     // 对非空 [classes, batch] 得分计算 -sum(target * log_softmax(input)) / divisor，除数须为正。
     // target 为 [1, batch] 的整数类别或同形概率分布，非法标签返回 invalid_argument。
     template<TrainingValue T, TrainingTarget<T> Target>
@@ -471,6 +516,15 @@ private:
 
     template<TrainingValue T>
     [[nodiscard]] EngineResult<void> check_causal_softmax(const Tensor<T>& input, accumulator_t<T> scale) const noexcept;
+
+    template<bool Backward, TrainingValue T, typename U>
+    [[nodiscard]] EngineResult<void> check_layer_norm(const Tensor<T>& input, const Tensor<U>& aux, const Tensor<T>* gamma = nullptr) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<accumulator_t<T>>> allocate_layer_norm_cache(const Shape& shape) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<std::array<Tensor<T>, 2>> allocate_layer_norm_gradients(const Shape& parameters, bool empty) const;
 
     template<typename T, typename Transform>
     [[nodiscard]] EngineResult<Tensor<T>> transform_view(const Tensor<T>& input, Transform transform) const;
@@ -1082,8 +1136,8 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::pack_heads(const std::arra
     if (dims[3] != 0 && dims[1] > std::numeric_limits<std::size_t>::max() / N / dims[3]) {
         return std::unexpected(EngineError{EngineErrorCode::size_overflow});
     }
-    if constexpr (requires { derived().check_pack_qkv(inputs); }) {
-        if (auto status = derived().check_pack_qkv(inputs); !status) {
+    if constexpr (N == 3 && requires { derived().check_independent_inputs(inputs); }) {
+        if (auto status = derived().check_independent_inputs(inputs); !status) {
             return std::unexpected(status.error());
         }
     }
@@ -1350,6 +1404,200 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::causal_softmax_backward(co
     return compute_matrix<T>(shape, [&](Tensor<T>& output) {
         return derived().causal_softmax_backward_impl(probabilities, dy, scale, output);
     });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<void> EngineBase<Derived, Context>::check_layer_norm_parameters(const Tensor<T>& gamma, const Tensor<T>& beta) const
+    requires supports_layer_norm<T> {
+    const std::array parameters{&gamma, &beta};
+    for (const auto* param : parameters) {
+        if (auto status = check_compute_input(*param, 2); !status) {
+            return status;
+        }
+    }
+    const auto& shape = gamma.layout_.shape();
+    if (shape.dimensions()[0] != 1 || shape.empty() || shape != beta.layout_.shape()) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (auto status = check_disjoint(gamma, beta); !status) {
+        return status;
+    }
+    if constexpr (requires { derived().check_independent_inputs(parameters); }) {
+        return derived().check_independent_inputs(parameters);
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<bool Backward, TrainingValue T, typename U>
+EngineResult<void> EngineBase<Derived, Context>::check_layer_norm(const Tensor<T>& input, const Tensor<U>& aux, const Tensor<T>* gamma) const {
+    assert(Backward || gamma);
+    const auto& shape = input.layout_.shape();
+    if (auto status = check_compute_input(input, std::max<std::size_t>(1, shape.rank())); !status) {
+        return status;
+    }
+    if (auto status = check_compute_input(aux, Backward ? shape.rank() : 2); !status) {
+        return status;
+    }
+    const auto dims = shape.dimensions();
+    if (dims.back() == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (dims.back() > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    if (gamma) {
+        if (auto status = check_compute_input(*gamma, 2); !status) {
+            return status;
+        }
+        const auto params = gamma->layout_.shape().dimensions();
+        if (params[0] != 1 || params[1] != dims.back()) {
+            return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+        }
+    }
+    if constexpr (Backward) {
+        // 校验每个前导维度，避免把相同总行数的不同序列配到一起。
+        const auto cache = aux.layout_.shape().dimensions();
+        if (cache.back() != dims.back() + 1 || !std::equal(dims.begin(), dims.end() - 1, cache.begin())) {
+            return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+        }
+    } else if (aux.layout_.shape() != gamma->layout_.shape()) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (!input.layout_.is_contiguous() || !aux.layout_.is_contiguous() || (gamma && !gamma->layout_.is_contiguous())) {
+        return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
+    }
+    if constexpr (requires { derived().check_independent_inputs(std::array{&input, &aux}); }) {
+        return gamma ? derived().check_independent_inputs(std::array{&input, &aux, gamma})
+                     : derived().check_independent_inputs(std::array{&input, &aux});
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<accumulator_t<T>>> EngineBase<Derived, Context>::allocate_layer_norm_cache(const Shape& shape) const {
+    try {
+        const auto dims = shape.dimensions();
+        std::vector<std::size_t> sizes(dims.begin(), dims.end());
+        // 末轴已与非空参数核对，并通过参数字节数上限检查。
+        ++sizes.back();
+        const auto cache = Shape::create(sizes);
+        if (!cache) {
+            const auto code = cache.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+            return std::unexpected(EngineError{code});
+        }
+        if (auto status = check_kernel_size(*cache); !status) {
+            return std::unexpected(status.error());
+        }
+        return allocate<accumulator_t<T>>(*cache);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::layer_norm(const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta, accumulator_t<T> epsilon) const
+    requires supports_layer_norm<T> {
+    if (!std::isfinite(epsilon) || epsilon <= 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    if (auto status = check_layer_norm<false>(input, beta, &gamma); !status) {
+        return std::unexpected(status.error());
+    }
+    return compute_matrix<T>(input.layout_.shape(), [&](Tensor<T>& output) {
+        return derived().layer_norm_impl(input, gamma, beta, epsilon, output, nullptr);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<LayerNormTraining<T>> EngineBase<Derived, Context>::layer_norm_train(const Tensor<T>& input, const Tensor<T>& gamma, const Tensor<T>& beta, accumulator_t<T> epsilon) const
+    requires supports_layer_norm<T> {
+    if (!std::isfinite(epsilon) || epsilon <= 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    if (auto status = check_layer_norm<false>(input, beta, &gamma); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = input.layout_.shape();
+    auto cache = allocate_layer_norm_cache<T>(shape);
+    if (!cache) {
+        return std::unexpected(cache.error());
+    }
+    auto output = compute_matrix<T>(shape, [&](Tensor<T>& y) {
+        return derived().layer_norm_impl(input, gamma, beta, epsilon, y, &*cache);
+    });
+    if (!output) {
+        return std::unexpected(output.error());
+    }
+    return LayerNormTraining<T>{std::move(*output), std::move(*cache)};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<std::array<Tensor<T>, 2>> EngineBase<Derived, Context>::allocate_layer_norm_gradients(const Shape& parameters, bool empty) const {
+    auto dg = empty ? zeros<T>(parameters) : allocate<T>(parameters);
+    if (!dg) {
+        return std::unexpected(dg.error());
+    }
+    auto db = empty ? zeros<T>(parameters) : allocate<T>(parameters);
+    if (!db) {
+        return std::unexpected(db.error());
+    }
+    return std::array{std::move(*dg), std::move(*db)};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<std::array<Tensor<T>, 2>> EngineBase<Derived, Context>::layer_norm_parameter_gradients(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& dy) const
+    requires supports_layer_norm_parameter_gradients<T> {
+    if (auto status = check_layer_norm<true>(dy, cache); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = dy.layout_.shape();
+    const auto params = Shape::create({1, shape.dimensions().back()});
+    if (!params) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+    if (auto status = check_kernel_size(*params); !status) {
+        return std::unexpected(status.error());
+    }
+    auto gradients = allocate_layer_norm_gradients<T>(*params, shape.empty());
+    if (!gradients || shape.empty()) {
+        return gradients;
+    }
+    if (auto status = derived().layer_norm_parameter_gradients_impl(cache, dy, *gradients); !status) {
+        return std::unexpected(status.error());
+    }
+    return gradients;
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<LayerNormGradients<T>> EngineBase<Derived, Context>::layer_norm_backward(const Tensor<accumulator_t<T>>& cache, const Tensor<T>& gamma, const Tensor<T>& dy) const
+    requires supports_layer_norm_backward<T> {
+    if (auto status = check_layer_norm<true>(dy, cache, &gamma); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto& shape = dy.layout_.shape();
+    auto dx = allocate<T>(shape);
+    if (!dx) {
+        return std::unexpected(dx.error());
+    }
+    auto dparams = allocate_layer_norm_gradients<T>(gamma.layout_.shape(), shape.empty());
+    if (!dparams) {
+        return std::unexpected(dparams.error());
+    }
+    LayerNormGradients<T> gradients{std::move(*dx), std::move(*dparams)};
+    if (!shape.empty()) {
+        if (auto status = derived().layer_norm_backward_impl(cache, gamma, dy, gradients); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    return gradients;
 }
 
 template<typename Derived, DeviceContext Context>

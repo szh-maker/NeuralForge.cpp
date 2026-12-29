@@ -39,10 +39,11 @@ set(neuralforge_headers
     backend/cpu/cpu_context backend/cpu/cpu_allocation backend/cpu/cpu_executor backend/gpu/gpu_context backend/gpu/gpu_allocation
     engine/storage engine/tensor engine/engine_result engine/engine engine/engine_base
     engine/cpu_engine engine/gpu_engine engine/detail/transfer engine/detail/classification
-    engine/detail/causal_softmax engine/detail/cross_entropy engine/detail/inplace engine/detail/integer engine/detail/matmul engine/detail/normalized_exp
+    engine/detail/causal_softmax engine/detail/cross_entropy engine/detail/inplace engine/detail/integer engine/detail/layer_norm
+    engine/detail/matmul engine/detail/normalized_exp
     ops/matrix_ops ops/matrix_expr
     nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/scaled_dot_product_attention nn/multi_head_attention
-    nn/mse_loss nn/cross_entropy_loss
+    nn/layer_norm nn/mse_loss nn/cross_entropy_loss
     optim/sgd metrics/accuracy model/sequential
     data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result io/mnist_idx io/detail/file_io)
 set(neuralforge_components neuralforge::neuralforge)
@@ -116,7 +117,7 @@ if(neuralforge_build_tests)
         foreach(test IN ITEMS
                 metal_allocation_test metal_engine_test metal_batched_matmul_test metal_gather_test
                 metal_activation_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test
-                metal_cross_entropy_test metal_classification_test)
+                metal_layer_norm_test metal_cross_entropy_test metal_classification_test)
             neuralforge_add_test(${test})
             target_link_libraries(${test} PRIVATE neuralforge::gpu)
             set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
@@ -142,6 +143,7 @@ if(neuralforge_build_tests)
     neuralforge_add_test(attention_test)
     neuralforge_add_test(head_layout_test)
     neuralforge_add_test(multi_head_attention_test)
+    neuralforge_add_test(layer_norm_test)
     neuralforge_add_test(mse_loss_test)
     neuralforge_add_test(cross_entropy_loss_test)
     neuralforge_add_test(classification_metrics_test)

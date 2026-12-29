@@ -33,6 +33,7 @@
 #include "command_schedule.h"
 #include "matmul_plan.h"
 #ifdef NEURALFORGE_METAL_BENCHMARK
+#include "layer_norm_probe.h"
 #include "matmul_probe.h"
 #endif
 #include "matrix_params.h"
@@ -122,6 +123,11 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult causal_softmax_backward_f32(
         State& state, BufferView probabilities, BufferView dy, float scale, Buffer& output
     );
+    [[nodiscard]] static ComputeResult layer_norm_f32(
+        State& state, BufferView input, BufferView gamma, BufferView beta, float epsilon, Buffer& output, Buffer* cache
+    );
+    [[nodiscard]] static ComputeResult layer_norm_dx_f32(State& state, BufferView cache, BufferView gamma, BufferView dy, Buffer& dx);
+    [[nodiscard]] static ComputeResult layer_norm_params_f32(State& state, BufferView cache, BufferView dy, Buffer& dgamma, Buffer& dbeta);
     [[nodiscard]] static ComputeResult argmax_columns_f32(State& state, BufferView scores, Buffer& output);
     template<bool ConfusionMatrix>
     [[nodiscard]] static ComputeResult classification_f32(State& state, BufferView scores, TargetView target, Buffer& output);
@@ -146,16 +152,20 @@ struct GpuContext::State {
     template<Dispatch Mode = Dispatch::standard, typename Params>
     [[nodiscard]] ComputeResult encode(
         id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
-        const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra
+        const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra, Buffer* saved = nullptr
     );
     template<typename Params>
     [[nodiscard]] ComputeResult dispatch_matmul(
         const Buffer& left, const Buffer& right, Buffer& output, const Params& params, const Buffer* bias = nullptr
     );
+    [[nodiscard]] ComputeResult dispatch_layer_norm_rows(
+        NSString* name, NSString* simd_name, const Buffer& first, const Buffer& second,
+        Buffer& output, const metal::LayerNormParams& params, const Buffer& extra, Buffer* saved = nullptr
+    );
     template<Dispatch Mode = Dispatch::standard, typename Params>
     [[nodiscard]] ComputeResult dispatch(
         NSString* name, const Buffer& first, const Buffer* second, Buffer& output, const Params& params,
-        MTLSize grid, NSString* shared_name = nil, NSUInteger reduction_count = 0, const Buffer* extra = nullptr
+        MTLSize grid, NSString* shared_name = nil, NSUInteger reduction_count = 0, const Buffer* extra = nullptr, Buffer* saved = nullptr
     );
 };
 
@@ -266,11 +276,19 @@ void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexce
         return;
     }
 #ifdef NEURALFORGE_METAL_BENCHMARK
-    if (auto* probe = metal::MatmulProbe::active(); probe && !deferred) {
+    auto* matmul = metal::MatmulProbe::active();
+    auto* layer_norm = metal::LayerNormProbe::active();
+    if (!deferred && (matmul || layer_norm)) {
+        double start = 0, end = 0;
         if (@available(macOS 10.15, *)) {
-            probe->completed(buffer.GPUStartTime, buffer.GPUEndTime, wait);
-        } else {
-            probe->completed(0, 0, wait);
+            start = buffer.GPUStartTime;
+            end = buffer.GPUEndTime;
+        }
+        if (matmul) {
+            matmul->completed(start, end, wait);
+        }
+        if (layer_norm) {
+            layer_norm->completed(start, end);
         }
     }
 #endif
@@ -381,7 +399,7 @@ GpuContext::ComputeResult GpuContext::State::with_command_batch(State& state, vo
     return status;
 }
 
-static bool supports_simdgroup_matrix(id<MTLDevice> device) noexcept {
+static bool supports_simdgroup_library(id<MTLDevice> device) noexcept {
     if (@available(macOS 11.0, *)) {
         return [device supportsFamily:MTLGPUFamilyApple7];
     }
@@ -391,7 +409,7 @@ static bool supports_simdgroup_matrix(id<MTLDevice> device) noexcept {
 #ifdef NEURALFORGE_METAL_BENCHMARK
 bool metal::supports_simdgroup_matmul() noexcept {
     @autoreleasepool {
-        return supports_simdgroup_matrix(MTLCreateSystemDefaultDevice());
+        return supports_simdgroup_library(MTLCreateSystemDefaultDevice());
     }
 }
 #endif
@@ -412,7 +430,7 @@ id<MTLComputePipelineState> GpuContext::State::pipeline_for(NSString* name, bool
             return nil;
         }
         simdgroup_library_attempted = true;
-        if (!supports_simdgroup_matrix(device)) {
+        if (!supports_simdgroup_library(device)) {
             return nil;
         }
     }
@@ -426,7 +444,7 @@ id<MTLComputePipelineState> GpuContext::State::pipeline_for(NSString* name, bool
 #else
         options.fastMathEnabled = NO;
 #endif
-        NSString* source = [NSString stringWithUTF8String:simdgroup ? simdgroup_source : matrix_source];
+        NSString* source = [NSString stringWithUTF8String:simdgroup ? simdgroup_source.data() : matrix_source.data()];
         selected = [device newLibraryWithSource:source options:options error:nil];
         if (!selected) {
             return nil;
@@ -475,6 +493,9 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .softmax_backward_f32 = State::softmax_backward_f32,
         .causal_softmax_f32 = State::causal_softmax_f32,
         .causal_softmax_backward_f32 = State::causal_softmax_backward_f32,
+        .layer_norm_f32 = State::layer_norm_f32,
+        .layer_norm_dx_f32 = State::layer_norm_dx_f32,
+        .layer_norm_params_f32 = State::layer_norm_params_f32,
         .argmax_columns_f32 = State::argmax_columns_f32,
         .count_correct_f32 = State::classification_f32<false>,
         .confusion_matrix_f32 = State::classification_f32<true>,
@@ -597,7 +618,7 @@ std::span<std::byte> GpuContext::State::map(State& state, Buffer* buffer, std::s
 template<GpuContext::State::Dispatch Mode, typename Params>
 GpuContext::ComputeResult GpuContext::State::dispatch(
     NSString* name, const Buffer& first, const Buffer* second, Buffer& output, const Params& params,
-    MTLSize grid, NSString* shared_name, NSUInteger reduction_count, const Buffer* extra
+    MTLSize grid, NSString* shared_name, NSUInteger reduction_count, const Buffer* extra, Buffer* saved
 ) {
     @autoreleasepool {
         // 两个视图共享同一分配时，内核只绑定一次输入缓冲区。
@@ -613,12 +634,12 @@ GpuContext::ComputeResult GpuContext::State::dispatch(
         // 归约时 grid 表示独立归约的个数，每个线程组负责一项。宽度为 2 的幂且不超过工作区容量。
         if (reduction_count != 0) {
             const auto width = std::bit_floor(std::min<NSUInteger>({reduction_count, pipeline.maxTotalThreadsPerThreadgroup, 256}));
-            return encode<Mode>(pipeline, first, second, output, params, grid, MTLSizeMake(width, 1, 1), extra);
+            return encode<Mode>(pipeline, first, second, output, params, grid, MTLSizeMake(width, 1, 1), extra, saved);
         }
         const auto width = pipeline.threadExecutionWidth;
         const auto height = std::min(grid.height, pipeline.maxTotalThreadsPerThreadgroup / width);
         const auto groups = MTLSizeMake((grid.width + width - 1) / width, (grid.height + height - 1) / height, 1);
-        return encode<Mode>(pipeline, first, second, output, params, groups, MTLSizeMake(width, height, 1), extra);
+        return encode<Mode>(pipeline, first, second, output, params, groups, MTLSizeMake(width, height, 1), extra, saved);
     }
 }
 
@@ -626,7 +647,7 @@ GpuContext::ComputeResult GpuContext::State::dispatch(
 template<GpuContext::State::Dispatch Mode, typename Params>
 GpuContext::ComputeResult GpuContext::State::encode(
     id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
-    const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra
+    const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra, Buffer* saved
 ) {
     constexpr bool check_values = Mode == Dispatch::checked;
     // 每次提交独占校验标记，避免同一上下文并发调用时互相覆盖。
@@ -672,6 +693,9 @@ GpuContext::ComputeResult GpuContext::State::encode(
         [encoder setBuffer:error_flag->resource offset:0 atIndex:4];
     } else if (extra) {
         [encoder setBuffer:extra->resource offset:0 atIndex:4];
+    }
+    if (saved) {
+        [encoder setBuffer:saved->resource offset:0 atIndex:5];
     }
 
     [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
@@ -949,6 +973,89 @@ GpuContext::ComputeResult GpuContext::State::causal_softmax_backward_f32(
     const auto rows = probabilities.layout.shape().numel() / length;
     return state.dispatch(@"causal_softmax_backward_f32", probabilities.buffer, &dy.buffer, output, *params,
                           MTLSizeMake(rows, 1, 1), @"causal_softmax_backward_shared_f32", length);
+}
+
+GpuContext::ComputeResult GpuContext::State::dispatch_layer_norm_rows(
+    NSString* name, NSString* simd_name, const Buffer& first, const Buffer& second,
+    Buffer& output, const metal::LayerNormParams& params, const Buffer& extra, Buffer* saved
+) {
+    @autoreleasepool {
+        constexpr auto lanes = metal::layer_norm_lanes;
+        bool try_simd = metal::prefer_layer_norm_simdgroup(params.cols);
+#ifdef NEURALFORGE_METAL_BENCHMARK
+        auto* probe = metal::LayerNormProbe::active();
+        if (probe && probe->requested()) {
+            try_simd = probe->requested() == metal::LayerNormKernel::simdgroup;
+        }
+#endif
+        id<MTLComputePipelineState> pipeline = try_simd ? pipeline_for(simd_name, true) : nil;
+        // SIMD 归约的有效范围是一个完整的 SIMD-group，不能跨组归约同一行。
+        const bool use_simd = pipeline && pipeline.threadExecutionWidth == lanes && pipeline.maxTotalThreadsPerThreadgroup >= lanes;
+#ifdef NEURALFORGE_METAL_BENCHMARK
+        if (probe) {
+            probe->dispatched(use_simd ? metal::LayerNormKernel::simdgroup : metal::LayerNormKernel::threadgroup);
+        }
+#endif
+        const auto grid = MTLSizeMake(params.rows, 1, 1);
+        if (use_simd) {
+            return encode(pipeline, first, &second, output, params, grid, MTLSizeMake(lanes, 1, 1), &extra, saved);
+        }
+        return dispatch(name, first, &second, output, params, grid, nil, params.cols, &extra, saved);
+    }
+}
+
+GpuContext::ComputeResult GpuContext::State::layer_norm_f32(
+    State& state, BufferView input, BufferView gamma, BufferView beta, float epsilon, Buffer& output, Buffer* cache
+) {
+    const auto params = metal::layer_norm_params(input.layout, gamma.layout, beta.layout, epsilon);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    NSString* name = cache ? @"layer_norm_train_f32" : @"layer_norm_f32";
+    NSString* simd_name = cache ? @"layer_norm_train_simdgroup_f32" : @"layer_norm_simdgroup_f32";
+    return state.dispatch_layer_norm_rows(name, simd_name, input.buffer, gamma.buffer, output, *params, beta.buffer, cache);
+}
+
+GpuContext::ComputeResult GpuContext::State::layer_norm_dx_f32(State& state, BufferView cache, BufferView gamma, BufferView dy, Buffer& dx) {
+    const auto params = metal::layer_norm_params(dy.layout, gamma.layout, cache.layout, 0.f);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    return state.dispatch_layer_norm_rows(@"layer_norm_dx_f32", @"layer_norm_dx_simdgroup_f32",
+                                          cache.buffer, dy.buffer, dx, *params, gamma.buffer);
+}
+
+GpuContext::ComputeResult GpuContext::State::layer_norm_params_f32(State& state, BufferView cache, BufferView dy, Buffer& dgamma, Buffer& dbeta) {
+    const auto params = metal::layer_norm_params(dy.layout, cache.layout);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    @autoreleasepool {
+        // 与 layer_norm_params_tiled_f32 的共享内存布局一致。短序列和窄行保留按列归约。
+        constexpr auto features = metal::layer_norm_tile_cols;
+        constexpr auto partitions = metal::layer_norm_tile_rows;
+        bool try_tiled = metal::prefer_layer_norm_tiled(params->rows, params->cols);
+#ifdef NEURALFORGE_METAL_BENCHMARK
+        auto* probe = metal::LayerNormProbe::active();
+        if (probe && probe->requested_params()) {
+            try_tiled = probe->requested_params() == metal::LayerNormParamsKernel::tiled;
+        }
+#endif
+        id<MTLComputePipelineState> pipeline = try_tiled ? state.pipeline_for(@"layer_norm_params_tiled_f32") : nil;
+        const bool tiled = pipeline && pipeline.maxTotalThreadsPerThreadgroup >= features * partitions;
+#ifdef NEURALFORGE_METAL_BENCHMARK
+        if (probe) {
+            probe->dispatched_params(tiled ? metal::LayerNormParamsKernel::tiled : metal::LayerNormParamsKernel::column);
+        }
+#endif
+        if (tiled) {
+            const auto groups = MTLSizeMake((params->cols + features - 1) / features, 1, 1);
+            return state.encode(pipeline, cache.buffer, &dy.buffer, dgamma, *params,
+                                groups, MTLSizeMake(features, partitions, 1), &dbeta);
+        }
+        return state.dispatch(@"layer_norm_params_f32", cache.buffer, &dy.buffer, dgamma, *params,
+                              MTLSizeMake(params->cols, 1, 1), nil, params->rows, &dbeta);
+    }
 }
 
 GpuContext::ComputeResult GpuContext::State::argmax_columns_f32(State& state, BufferView scores, Buffer& output) {

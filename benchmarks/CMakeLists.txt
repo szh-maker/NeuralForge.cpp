@@ -1,11 +1,12 @@
 set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark)
-foreach(target IN ITEMS matmul_benchmark ${attention_benchmarks})
+foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
         NEURALFORGE_BENCHMARK_BUILD="$<CONFIG> ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}")
 endforeach()
 target_include_directories(matmul_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_include_directories(layer_norm_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 if(NEURALFORGE_ENABLE_METAL)
     target_compile_definitions(neuralforge_metal PRIVATE NEURALFORGE_METAL_BENCHMARK=1)
 endif()
@@ -56,10 +57,44 @@ if(neuralforge_build_tests)
     set_tests_properties(multi_head_attention_benchmark_weight_overflow multi_head_attention_benchmark_invalid_layout
         PROPERTIES WILL_FAIL TRUE)
 
-    add_executable(metal_matmul_probe_test ../tests/metal_matmul_probe_test.cpp)
-    target_include_directories(metal_matmul_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
-    target_link_libraries(metal_matmul_probe_test PRIVATE neuralforge::neuralforge)
-    add_test(NAME metal_matmul_probe_test COMMAND metal_matmul_probe_test)
+    set(layer_norm_args --batch 2 --seq-len 65 --features 257 --warmup 1 --iterations 2 --ops-per-sample 3)
+    add_test(NAME layer_norm_benchmark_cpu COMMAND layer_norm_benchmark --threads 2 ${layer_norm_args})
+    set_tests_properties(layer_norm_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+        "batch=2 +seq_len=65 +features=257[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME layer_norm_benchmark_single COMMAND layer_norm_benchmark --batch 1 --seq-len 1 --features 1 --iterations 1 --warmup 0)
+    add_test(NAME layer_norm_benchmark_invalid_batch COMMAND layer_norm_benchmark --batch 2x3)
+    add_test(NAME layer_norm_benchmark_invalid_length COMMAND layer_norm_benchmark --seq-len 0)
+    add_test(NAME layer_norm_benchmark_invalid_features COMMAND layer_norm_benchmark --features 0)
+    add_test(NAME layer_norm_benchmark_invalid_dim COMMAND layer_norm_benchmark --head-dim 64)
+    add_test(NAME layer_norm_benchmark_invalid_kernel COMMAND layer_norm_benchmark --backend metal --kernel unknown)
+    add_test(NAME layer_norm_benchmark_cpu_kernel COMMAND layer_norm_benchmark --backend cpu --kernel all)
+    add_test(NAME layer_norm_benchmark_invalid_params_kernel COMMAND layer_norm_benchmark --backend metal --params-kernel simdgroup)
+    add_test(NAME layer_norm_benchmark_cpu_params_kernel COMMAND layer_norm_benchmark --backend cpu --params-kernel all)
+    add_test(NAME attention_benchmark_invalid_kernel COMMAND attention_benchmark --kernel auto)
+    add_test(NAME attention_benchmark_invalid_params_kernel COMMAND attention_benchmark --params-kernel auto)
+    add_test(NAME layer_norm_benchmark_overflow COMMAND layer_norm_benchmark --seq-len 4294967296 --features 4294967296)
+    add_test(NAME layer_norm_benchmark_group_overflow COMMAND layer_norm_benchmark
+        --batch 1 --seq-len 1 --features 1024 --ops-per-sample 2251799813685248)
+    set_tests_properties(layer_norm_benchmark_invalid_batch layer_norm_benchmark_invalid_length layer_norm_benchmark_invalid_features
+        layer_norm_benchmark_invalid_kernel layer_norm_benchmark_cpu_kernel attention_benchmark_invalid_kernel
+        layer_norm_benchmark_invalid_params_kernel layer_norm_benchmark_cpu_params_kernel attention_benchmark_invalid_params_kernel
+        layer_norm_benchmark_invalid_dim layer_norm_benchmark_overflow layer_norm_benchmark_group_overflow PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME layer_norm_benchmark_metal COMMAND layer_norm_benchmark --backend both ${layer_norm_args})
+        add_test(NAME layer_norm_benchmark_metal_all COMMAND layer_norm_benchmark --backend both --kernel all ${layer_norm_args})
+        add_test(NAME layer_norm_benchmark_metal_params COMMAND layer_norm_benchmark --backend both --params-kernel all ${layer_norm_args})
+        add_test(NAME layer_norm_benchmark_metal_combinations COMMAND layer_norm_benchmark --backend metal
+            --kernel all --params-kernel all ${layer_norm_args})
+        set_tests_properties(layer_norm_benchmark_metal layer_norm_benchmark_metal_all layer_norm_benchmark_metal_params
+            layer_norm_benchmark_metal_combinations PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    foreach(target IN ITEMS metal_matmul_probe_test metal_layer_norm_probe_test)
+        add_executable(${target} ../tests/${target}.cpp)
+        target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+        target_link_libraries(${target} PRIVATE neuralforge::neuralforge)
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
 
     set(smoke_args --shape 7x67x19 --shape 17x67x19 --layout all --warmup 1 --iterations 2)
     set(epilogue_args --shape 33x17x65 --layout all --epilogue all --ops-per-sample 3 --warmup 1 --iterations 2)

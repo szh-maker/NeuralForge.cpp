@@ -1,5 +1,5 @@
-#include "attention_runner.h"
 #include "benchmark_runner.h"
+#include "sequence_runner.h"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +23,7 @@
 namespace {
 
 using namespace neuralforge;
-using benchmark::AttentionOptions;
+using benchmark::SequenceOptions;
 using benchmark::check;
 using benchmark::take;
 
@@ -39,13 +39,13 @@ struct Data {
     MultiHeadAttention<double>::Gradients gradients;
 
     template<typename Engine>
-    void run(const Engine& engine, AttentionOptions options) const;
+    void run(const Engine& engine, SequenceOptions options) const;
 };
 
 // 固定生成顺序，权重、偏置和输入都先取 float 值，双精度参考使用完全相同的样本。
 template<typename T, typename Engine>
-Inputs<T> make_inputs(const Engine& engine, const AttentionOptions& options) {
-    const auto width = options.batch.heads * options.head_dim;
+Inputs<T> make_inputs(const Engine& engine, const SequenceOptions& options) {
+    const auto width = options.batch.heads * options.width;
     const auto tokens = options.batch.batches * options.length;
     std::mt19937 rng{5489};
     const auto generate = [&](std::initializer_list<std::size_t> dimensions, float scale) {
@@ -68,9 +68,9 @@ Inputs<T> make_inputs(const Engine& engine, const AttentionOptions& options) {
             generate(dimensions, 1.f), generate(dimensions, 1.f / std::sqrt(static_cast<float>(tokens)))};
 }
 
-Data make_data(const AttentionOptions& options, const Shape&) {
-    const auto count = benchmark::attention_shape(options, options.head_dim).numel();
-    const auto width = options.batch.heads * options.head_dim;
+Data make_data(const SequenceOptions& options, const Shape&) {
+    const auto count = benchmark::sequence_shape(options, options.width).numel();
+    const auto width = options.batch.heads * options.width;
     const auto weights = take(Shape::create({width, width}), "Projection weight shape overflow").numel();
     const auto largest = std::max(count, weights);
     check(largest <= std::vector<double>{}.max_size() / 3, "QKV projection size overflow");
@@ -88,7 +88,7 @@ Data make_data(const AttentionOptions& options, const Shape&) {
 }
 
 template<typename Engine>
-void Data::run(const Engine& engine, AttentionOptions options) const {
+void Data::run(const Engine& engine, SequenceOptions options) const {
     const auto [layer, x, dy] = make_inputs<float>(engine, options);
     std::vector<float> host;
     std::vector<double> expected;
@@ -111,7 +111,7 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
 
     options.samples.force_group = true;
     const auto forward = [&] { return layer.forward(engine, x); };
-    benchmark::measure_attention(engine, options, "forward", forward, [&](const auto& result) {
+    benchmark::measure_sequence(engine, options, "forward", forward, [&](const auto& result) {
         return verify("output", result, output);
     });
 
@@ -119,7 +119,7 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
     const auto pass = take(layer.forward_train(engine, x), "Cannot prepare multi-head attention training pass");
     verify("training output", pass.output, output);
     const auto backward = [&] { return layer.backward(engine, pass, dy); };
-    benchmark::measure_attention(engine, options, "backward", backward, [&](const auto& result) {
+    benchmark::measure_sequence(engine, options, "backward", backward, [&](const auto& result) {
         constexpr std::array names{"qkv.weight", "qkv.bias", "out.weight", "out.bias"};
         double error = verify("dX", result.dx, gradients.dx);
         for (std::size_t i = 0; i < names.size(); ++i) {
@@ -132,5 +132,5 @@ void Data::run(const Engine& engine, AttentionOptions options) const {
 } // namespace
 
 int main(int argc, char** argv) {
-    return neuralforge::benchmark::run_attention(argc, argv, "multi_head_attention", make_data);
+    return neuralforge::benchmark::run_sequence(argc, argv, "multi_head_attention", make_data);
 }

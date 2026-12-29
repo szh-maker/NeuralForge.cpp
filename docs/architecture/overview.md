@@ -4,7 +4,7 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@
 
 - Matrix 管理 CPU 数据。L1 算法通过其公开访问接口计算；优化内核隐藏在后端内部。
 - Tensor 提供形状、类型和设备信息。CPU 和 GPU 引擎负责各自的存储访问和跨上下文复制。
-- `EngineBase` 校验上下文与布局并组织输出分配。`CpuEngine` 负责 CPU 内存访问和重叠区间处理。[内部计算函数](../../include/neuralforge/engine/detail) 通过只读访问器或 `std::span` 完成分类统计、归一化指数、交叉熵和原地累加，不依赖存储句柄。
+- `EngineBase` 校验上下文与布局并组织输出分配。`CpuEngine` 负责 CPU 内存访问和重叠区间处理。[内部计算函数](../../include/neuralforge/engine/detail) 通过只读访问器或 `std::span` 完成分类统计、归一化指数、层归一化、交叉熵和原地累加，不依赖存储句柄。
 - Layer、Loss、Optimizer 不读取 Tensor 的 CPU 数组，不自行启动线程或调用 GPU API。
 - `CpuEngine` 的副本共享同一组工作线程。矩阵乘法划分输出列，`CpuExecutor` 通过协程派发任务并等待所有工作线程完成。调度器只接收块编号和计算函数。Tensor 仅持有存储上下文，不持有执行器。
 - `core/` 的设备和上下文契约不依赖具体后端。`Storage` 可以持有 CPU 或 GPU 资源，`CpuEngine` 只访问归属当前 CPU 上下文的资源。算法组件通过引擎操作 Tensor。
@@ -38,6 +38,8 @@
 [`ScaledDotProductAttention<T>`](../components/attention.md) 是独立的三输入组件。它在算法层组合批量矩阵乘法、轴置换和因果 Softmax，训练记录随每次前向返回。CPU 和 Metal 共用前向与反向公式，设备调度留在引擎中。
 
 [`MultiHeadAttention<T>`](../components/multi-head-attention.md) 组合两个 `Linear<T>` 和 `ScaledDotProductAttention<T>`，接收三维序列张量。分头使用共享视图，合头和反向打包由引擎负责。参数与梯度按两个投影的前向顺序排列。
+
+[`LayerNorm<T>`](../components/layer-norm.md) 维护缩放和平移参数，训练记录持有独立缓存。引擎负责沿最后一维归一化和计算梯度，层与注意力通过连续的 `[B,T,C]` 张量连接。
 
 [Storage 与引擎草案](../components/storage.md) 规定 Tensor 复制布局并共享 allocation。共享同一存储的视图可观察写入，需要独立副本时调用引擎的 `clone`。设备资源持有释放所需的后端上下文。[公共 CPU 引擎](../components/tensor.md) 已实现这一契约。Matrix 保持深拷贝语义。
 

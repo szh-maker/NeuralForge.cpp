@@ -96,6 +96,9 @@ private:
         ComputeResult (*softmax_backward_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*causal_softmax_f32)(State&, BufferView, float, Buffer&);
         ComputeResult (*causal_softmax_backward_f32)(State&, BufferView, BufferView, float, Buffer&);
+        ComputeResult (*layer_norm_f32)(State&, BufferView, BufferView, BufferView, float, Buffer&, Buffer*);
+        ComputeResult (*layer_norm_dx_f32)(State&, BufferView, BufferView, BufferView, Buffer&);
+        ComputeResult (*layer_norm_params_f32)(State&, BufferView, BufferView, Buffer&, Buffer&);
         ComputeResult (*argmax_columns_f32)(State&, BufferView, Buffer&);
         ComputeResult (*count_correct_f32)(State&, BufferView, TargetView, Buffer&);
         ComputeResult (*confusion_matrix_f32)(State&, BufferView, TargetView, Buffer&);

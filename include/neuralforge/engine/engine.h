@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <span>
@@ -12,6 +13,19 @@
 #include <neuralforge/engine/tensor.h>
 
 namespace neuralforge {
+
+// 每行缓存 C 个标准化特征和一个标准差倒数，反向无需再次读取原始输入。
+template<TrainingValue T>
+struct LayerNormTraining {
+    Tensor<T> output;
+    Tensor<accumulator_t<T>> cache;
+};
+
+template<TrainingValue T>
+struct LayerNormGradients {
+    Tensor<T> dx;
+    std::array<Tensor<T>, 2> dparams;  // dgamma、dbeta，形状均为 [1,C]。
+};
 
 // 同一批得分的损失、预测正确的样本数和得分梯度。梯度与得分同形，拥有独立存储。
 template<TrainingValue T>

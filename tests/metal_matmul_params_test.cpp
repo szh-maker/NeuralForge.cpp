@@ -17,6 +17,7 @@ using neuralforge::detail::metal::batched_matmul_params;
 using neuralforge::detail::metal::causal_softmax_params;
 using neuralforge::detail::metal::gather_params;
 using neuralforge::detail::metal::inplace_params;
+using neuralforge::detail::metal::layer_norm_params;
 using neuralforge::detail::metal::matmul_bias_params;
 using neuralforge::detail::metal::matmul_params;
 using neuralforge::detail::metal::matrix_layout;
@@ -115,6 +116,40 @@ void test_causal_softmax_params() {
     check(repeated && !causal_softmax_params(*repeated, *repeated, 1.f), "reject oversized broadcast attention output");
 }
 
+void test_layer_norm_params() {
+    using neuralforge::detail::metal::prefer_layer_norm_simdgroup;
+    using neuralforge::detail::metal::prefer_layer_norm_tiled;
+    static_assert(!prefer_layer_norm_simdgroup(31) && prefer_layer_norm_simdgroup(32));
+    static_assert(prefer_layer_norm_simdgroup(1024) && !prefer_layer_norm_simdgroup(1025));
+    static_assert(!prefer_layer_norm_tiled(63, 32) && !prefer_layer_norm_tiled(64, 31));
+    static_assert(prefer_layer_norm_tiled(64, 32) && prefer_layer_norm_tiled(65, 33));
+
+    const auto tokens = Shape::create({2, 3, 5});
+    const auto params = Shape::create({1, 5});
+    const auto saved = Shape::create({2, 3, 6});
+    check(tokens && params && saved, "create LayerNorm shapes");
+    const auto x = TensorLayout::contiguous(*tokens, 7);
+    const auto gamma = TensorLayout::contiguous(*params, 3);
+    const auto beta = TensorLayout::contiguous(*params, 5);
+    const auto cache = TensorLayout::contiguous(*saved, 11);
+    check(x && gamma && beta && cache, "create continuous LayerNorm views");
+    const auto forward = layer_norm_params(*x, *gamma, *beta, 0.25f);
+    const auto backward = layer_norm_params(*x, *gamma, *cache, 0.f);
+    check(forward && forward->rows == 6 && forward->cols == 5 && forward->epsilon == 0.25f &&
+          forward->input_offset == 7 && forward->gamma_offset == 3 && forward->aux_offset == 5,
+          "flatten token axes and preserve input and parameter offsets");
+    check(backward && backward->aux_offset == 11 && backward->cols == 5, "use cache offset and original feature count");
+    const auto gradients = layer_norm_params(*x, *cache);
+    check(gradients && gradients->rows == 6 && gradients->cols == 5 && gradients->input_offset == 7 &&
+          gradients->aux_offset == 11 && gradients->gamma_offset == 0, "parameter gradients only bind dy and cache");
+    constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+    if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
+        const auto beyond = TensorLayout::contiguous(*saved, limit);
+        check(beyond && !layer_norm_params(*x, *gamma, *beyond, 0.f) && !layer_norm_params(*x, *beyond),
+              "reject cache crossing the Metal index limit");
+    }
+}
+
 void test_inplace_params() {
     const auto shape = Shape::create({2, 1, 3});
     check(shape.has_value(), "create rank-three update shape");
@@ -193,6 +228,7 @@ int main() {
     test_layouts();
     test_batched_params();
     test_causal_softmax_params();
+    test_layer_norm_params();
     test_inplace_params();
     test_index_limits();
     std::puts("Metal matrix parameter checks passed");

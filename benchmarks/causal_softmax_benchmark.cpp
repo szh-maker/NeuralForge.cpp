@@ -1,5 +1,5 @@
-#include "attention_runner.h"
 #include "benchmark_runner.h"
+#include "sequence_runner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +15,7 @@
 namespace {
 
 using namespace neuralforge;
-using benchmark::AttentionOptions;
+using benchmark::SequenceOptions;
 using benchmark::check;
 using benchmark::take;
 
@@ -26,14 +26,14 @@ struct Data {
     std::vector<double> probabilities, dx;
 
     template<typename Engine>
-    void run(const Engine& engine, const AttentionOptions& options) const;
+    void run(const Engine& engine, const SequenceOptions& options) const;
 };
 
 // 独立参考按行计算，仅读取含对角线的前缀，上三角保留零值。
-Data make_data(const AttentionOptions& options, const Shape& shape) {
+Data make_data(const SequenceOptions& options, const Shape& shape) {
     const auto count = shape.numel();
     const auto length = options.length;
-    const float scale = 1.f / std::sqrt(static_cast<float>(options.head_dim));
+    const float scale = 1.f / std::sqrt(static_cast<float>(options.width));
     Data data{shape, scale, std::vector<float>(count), std::vector<float>(count), std::vector<double>(count), std::vector<double>(count)};
     std::mt19937 rng{5489};
     const auto sample = [&] { return static_cast<float>(rng() >> 8) * 0x1p-23f - 1.f; };
@@ -81,12 +81,12 @@ double verify(std::span<const float> actual, std::span<const double> expected, s
 }
 
 template<typename Engine>
-void Data::run(const Engine& engine, const AttentionOptions& options) const {
+void Data::run(const Engine& engine, const SequenceOptions& options) const {
     const auto input = take(engine.template from_host<float>(shape, logits), "Cannot upload logits");
     const auto upstream = take(engine.template from_host<float>(shape, dy), "Cannot upload upstream gradients");
     std::vector<float> host(shape.numel());
     const auto measure = [&](const char* name, const auto& compute, std::span<const double> expected, double factor) {
-        benchmark::measure_attention(engine, options, name, compute, [&](const auto& output) {
+        benchmark::measure_sequence(engine, options, name, compute, [&](const auto& output) {
             check(output.layout().shape() == shape, "Wrong output shape");
             check(engine.read(output, host).has_value(), "Cannot read result");
             return verify(host, expected, options.length, factor);
@@ -103,5 +103,5 @@ void Data::run(const Engine& engine, const AttentionOptions& options) const {
 } // namespace
 
 int main(int argc, char** argv) {
-    return neuralforge::benchmark::run_attention(argc, argv, "causal_softmax", make_data);
+    return neuralforge::benchmark::run_sequence(argc, argv, "causal_softmax", make_data);
 }

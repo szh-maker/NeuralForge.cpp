@@ -28,6 +28,7 @@ set(metal_kernels
     "${metal_dir}/activation.metal"
     "${metal_dir}/softmax.metal"
     "${metal_dir}/causal_softmax.metal"
+    "${metal_dir}/layer_norm.metal"
     "${metal_dir}/head_layout.metal"
     "${metal_dir}/classification.metal"
     "${metal_dir}/cross_entropy.metal")
@@ -38,25 +39,43 @@ file(READ "${metal_common}" common_source)
 string(REGEX REPLACE "(^|\n)[ \t]*#[ \t]*pragma[ \t]+once[ \t]*[\r\n]*" "\\1"
     common_source "${common_source}")
 
-function(neuralforge_embed_metal output)
-    set(source "${common_source}\n")
+function(neuralforge_embed_metal output preamble)
+    set(source "${preamble}${common_source}\n")
+    set(parts "R\"metal(${source})metal\"")
     foreach(kernel_path IN LISTS ARGN)
         file(READ "${kernel_path}" kernel_source)
         string(REGEX REPLACE "(^|\n)[ \t]*#[ \t]*include[ \t]*\"metal_common[.]h\"[ \t]*[\r\n]*" "\\1"
             kernel_source "${kernel_source}")
         string(APPEND source "${kernel_source}\n")
+        string(APPEND parts ",\nR\"metal(${kernel_source}\n)metal\"")
     endforeach()
     set("${output}" "${source}" PARENT_SCOPE)
+    set("${output}_parts" "${parts}" PARENT_SCOPE)
 endfunction()
 
-# Devices without SIMD-group matrix instructions still compile the base library.
-neuralforge_embed_metal(neuralforge_matrix_source ${metal_kernels})
-neuralforge_embed_metal(neuralforge_simdgroup_source "${simdgroup_kernel}")
+# Keep SIMD-group instructions out of the base library. Both LayerNorm variants
+# compile the same normalization, gradient and overflow handling code.
+neuralforge_embed_metal(neuralforge_matrix_source "" ${metal_kernels})
+neuralforge_embed_metal(neuralforge_simdgroup_source "#define NEURALFORGE_LAYER_NORM_SIMDGROUP 1\n"
+    "${simdgroup_kernel}" "${metal_dir}/layer_norm.metal")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/metal/matrix_source.h" CONTENT [=[
 #pragma once
+#include <algorithm>
+#include <array>
+#include <cstddef>
+
 namespace neuralforge::detail {
-inline constexpr char matrix_source[] = R"metal(@neuralforge_matrix_source@)metal";
-inline constexpr char simdgroup_source[] = R"metal(@neuralforge_simdgroup_source@)metal";
+// Keep each literal below the compiler limit even when the library exceeds 64 KiB.
+template<std::size_t... N>
+consteval auto join_metal_sources(const char (&...parts)[N]) {
+    std::array<char, (1 + ... + (N - 1))> text{};
+    auto* next = text.data();
+    ((next = std::copy_n(parts, N - 1, next)), ...);
+    return text;
+}
+
+inline constexpr auto matrix_source = join_metal_sources(@neuralforge_matrix_source_parts@);
+inline constexpr auto simdgroup_source = join_metal_sources(@neuralforge_simdgroup_source_parts@);
 }
 ]=] @ONLY)
 
