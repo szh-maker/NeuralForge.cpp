@@ -220,9 +220,11 @@ done
 `--ids both` 默认依次测量以下两种路径，也可以单独指定其中一种。
 
 - `checked` 直接传入原始 ID，前向和反向都检查取值。Metal 每次操作都要提交命令并等待读回越界标志。
-- `cached` 在计时前准备一次只读快照。前向复用快照，反向复用快照生成的训练记录。Metal 同组操作可以合并为一次提交。实际训练若每批更换 ID，每批都要计入准备快照的耗时 `prepare_ids_ms`。
+- `cached` 单独测量只读快照的准备时间。前向复用最后一份快照，反向复用该快照生成的训练记录。Metal 同组操作可以合并为一次提交。实际训练若每批更换 ID，每批都要计入准备快照的耗时 `prepare_ids_ms`。
 
-`--kernel` 只控制 Metal 的 `cached` 反向。默认 `auto` 暂定在某个 ID 至少出现 128 次且占比超过 50% 时分组。`atomic` 和 `grouped` 分别强制原子累加和分组归约。`all` 用相同数据依次测量这两个内核，分别准备快照，公共前向只测一次。比较 `checked` 与 `cached` 的同步开销时可指定 `--kernel atomic`，让两者使用相同的累加算法。
+`--kernel` 只控制 Metal 的 `cached` 反向。默认 `auto` 在某个 ID 至少出现 128 次且实际占比达到 50% 时分组。`atomic` 和 `grouped` 分别强制原子累加和分组归约。`all` 用相同数据依次测量这两个内核，分别准备快照，公共前向只测一次。比较 `checked` 与 `cached` 的同步开销时可指定 `--kernel atomic`，让两者使用相同的累加算法。
+
+快照准备独立预热 `--warmup` 次，再按 `--iterations` 采样。每次从相同输入新建一份快照。`prepare_ids_ms` 和 `group_ms` 分别取单份快照的中位数，均不除以 `--ops-per-sample`，也不计入前向或反向的 `median_ms`。
 
 `requested` 表示请求的内核，表中 `kernel` 表示实际执行的内核。`group_ms` 已包含在 `prepare_ids_ms` 中，计入选择、构建索引和上传的耗时。强制 `atomic` 时该项为零。成功建表后还会显示不同 ID 数 `group_count` 和单个 ID 最大出现次数 `max_frequency`。
 

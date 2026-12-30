@@ -2,7 +2,6 @@
 #include "sequence_runner.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +10,6 @@
 #include <limits>
 #include <optional>
 #include <random>
-#include <ratio>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -20,6 +18,7 @@
 #include <backend/metal/embedding_probe.h>
 #include <neuralforge/core/device.h>
 #include <neuralforge/core/shape.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/embedding.h>
 
@@ -84,6 +83,41 @@ Data make_data(const SequenceOptions& options, const Shape& shape) {
 
 const char* kernel_name(EmbeddingKernel kernel) {
     return kernel == EmbeddingKernel::atomic ? "atomic" : kernel == EmbeddingKernel::grouped ? "grouped" : "auto";
+}
+
+struct Preparation {
+    EmbeddingIds ids;
+    double median_ms;
+    double group_ms;
+    std::size_t groups;
+    std::size_t frequency;
+};
+
+template<typename Prepare>
+Preparation measure_preparation(const benchmark::Samples& samples, bool metal, EmbeddingKernel requested, const Prepare& prepare) {
+    std::optional<EmbeddingIds> last;
+    std::optional<detail::metal::EmbeddingPreparationProbe> probe;
+    std::vector<double> group_times(metal ? samples.iterations : 0);
+    std::size_t count = 0;
+    // 每个样本只准备一份独立快照，分组耗时已包含在准备耗时内。只保留最后一份给后续前反向。
+    const auto stats = benchmark::measure(samples.warmup, samples.iterations, [&] {
+        if (metal) {
+            probe.emplace(requested);
+        }
+        auto snapshot = take(prepare(), "Cannot prepare embedding IDs");
+        if (probe && count >= samples.warmup) {
+            group_times[count - samples.warmup] = probe->group_ms();
+        }
+        ++count;
+        return snapshot;
+    }, [&](const EmbeddingIds& snapshot) {
+        last.emplace(snapshot);
+    });
+    check(stats && last, "Invalid embedding preparation samples");
+    const auto grouping = benchmark::summarize(group_times);
+    check(!metal || grouping.has_value(), "Invalid embedding grouping samples");
+    return {*last, stats->median_ms, grouping ? grouping->median_ms : 0.,
+            probe ? probe->group_count() : 0, probe ? probe->max_frequency() : 0};
 }
 
 template<typename Engine, typename Operation, typename Verify>
@@ -188,35 +222,26 @@ void Data::run(const Engine& engine, const SequenceOptions& options) const {
     }
     const bool metal = engine.device().backend == BackendKind::metal;
     const auto run_cached = [&](EmbeddingKernel requested, bool time_forward) {
-        using Clock = std::chrono::steady_clock;
-        std::optional<detail::metal::EmbeddingPreparationProbe> probe;
-        if (metal) {
-            probe.emplace(requested);
-        }
-        const auto start = Clock::now();
-        const auto prepared = take(engine.prepare_embedding_ids(weight, input), "Cannot prepare embedding IDs");
-        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start);
-        const auto groups = probe ? probe->group_count() : 0;
-        const auto frequency = probe ? probe->max_frequency() : 0;
-        const auto group_ms = probe ? probe->group_ms() : 0.;
-        probe.reset();
-
+        const auto prepared = measure_preparation(options.samples, metal, requested, [&] {
+            return engine.prepare_embedding_ids(weight, input);
+        });
         if (time_forward) {
-            const auto forward = [&] { return layer.forward(engine, prepared); };
+            const auto forward = [&] { return layer.forward(engine, prepared.ids); };
             measure_embedding(engine, options.samples, "cached", "forward", forward, verify_forward);
         }
-        const auto pass = take(layer.forward_train(engine, prepared), "Cannot prepare embedding backward pass");
+        const auto pass = take(layer.forward_train(engine, prepared.ids), "Cannot prepare embedding backward pass");
         verify_forward(pass.output);
         const auto backward = [&] { return layer.backward(engine, pass, upstream); };
         measure_embedding(engine, options.samples, "cached", "backward", backward, verify_backward, requested);
-        std::printf("  %s prepare_ids_ms=%.6f", metal ? "metal" : "cpu", elapsed.count());
+        std::printf("  %s prepare_ids_ms=%.6f", metal ? "metal" : "cpu", prepared.median_ms);
         if (metal) {
-            std::printf(" requested=%s group_ms=%.6f", kernel_name(requested), group_ms);
-            if (groups != 0) {
-                std::printf(" group_count=%zu max_frequency=%zu", groups, frequency);
+            std::printf(" requested=%s group_ms=%.6f", kernel_name(requested), prepared.group_ms);
+            if (prepared.groups != 0) {
+                std::printf(" group_count=%zu max_frequency=%zu", prepared.groups, prepared.frequency);
             }
         }
-        std::puts(" (once, excluded from cached timings)");
+        std::printf(" (median per snapshot, samples=%zu, warmup=%zu, excluded from cached timings)\n",
+                    options.samples.iterations, options.samples.warmup);
     };
     if (metal && options.kernel == "all") {
         run_cached(EmbeddingKernel::atomic, true);

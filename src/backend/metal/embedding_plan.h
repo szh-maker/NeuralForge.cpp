@@ -8,7 +8,6 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace neuralforge::detail::metal {
@@ -60,54 +59,72 @@ struct EmbeddingPlan {
         plan.max_frequency = tokens;
         return plan;
     }
-    if (requested == EmbeddingKernel::automatic) {
-        // 保守起点。用 Boyer–Moore 投票筛出严格多数候选，再核实次数，低重复率路径无需分配。
-        auto candidate = first;
-        auto votes = prefix;
-        for (auto i = prefix; i < tokens; ++i) {
-            const auto id = id_at(i);
-            if (votes == 0) {
-                candidate = id;
-            }
-            if (candidate == id) {
-                ++votes;
-            } else {
-                --votes;
-            }
-        }
+    // Boyer–Moore 每次抵消两个不同 ID。若最终票数为零，恰占一半的 ID
+    // 必然出现在每一对中，因此只需核实最后一对的两个成员。
+    auto candidate = first;
+    auto votes = prefix;
+    for (auto i = prefix; i < tokens; ++i) {
+        const auto id = id_at(i);
         if (votes == 0) {
+            candidate = id;
+        }
+        if (candidate == id) {
+            ++votes;
+        } else {
+            --votes;
+        }
+    }
+    const auto last = id_at(tokens - 1);
+    if (requested == EmbeddingKernel::automatic && votes == 0) {
+        // 首尾两对没有共同 ID 时直接跳过第二遍扫描，均匀输入通常在这里返回。
+        const auto other = id_at(prefix);
+        if (candidate != first && last != first && candidate != other && last != other) {
             return {};
         }
-        std::size_t frequency = 0;
-        for (std::size_t i = 0; i < tokens; ++i) {
-            frequency += id_at(i) == candidate;
-        }
-        if (frequency < min_frequency || frequency <= tokens / 2) {
-            return {};
-        }
+    }
+    std::size_t candidate_count = 0, last_count = 0;
+    for (std::size_t i = 0; i < tokens; ++i) {
+        const auto id = id_at(i);
+        candidate_count += id == candidate;
+        last_count += id == last;
+    }
+    const auto frequency = std::max(candidate_count, last_count);
+    if (requested == EmbeddingKernel::automatic && (frequency < min_frequency || frequency < (tokens + 1) / 2)) {
+        return {};
     }
 
-    // 频次转成各组的写入游标，再从左到右一次填入所有 token 位置。
-    std::unordered_map<std::uint32_t, std::uint32_t> cursors;
+    // 高频行按输入顺序直接放到首段。其余位置用高 32 位 ID、低 32 位原位置
+    // 排序，一次分配即可保持组内顺序，临时空间与词表大小无关。
+    const auto hot = candidate_count >= last_count ? candidate : last;
+    std::vector<std::uint64_t> keys(tokens);
+    std::size_t front = 0, rest = frequency;
     for (std::size_t i = 0; i < tokens; ++i) {
-        ++cursors[id_at(i)];
+        const auto id = id_at(i);
+        const auto slot = id == hot ? front++ : rest++;
+        keys[slot] = (std::uint64_t{id} << 32) | i;
     }
-    plan.packed.resize(embedding_packed_size(cursors.size(), tokens));
-    plan.packed[0] = static_cast<std::uint32_t>(cursors.size());
+    std::ranges::sort(std::span{keys}.subspan(frequency));
+    std::size_t groups = 1;
+    for (std::size_t i = frequency; i < tokens; ++i) {
+        groups += (keys[i] >> 32) != (keys[i - 1] >> 32);
+    }
+
+    plan.packed.resize(embedding_packed_size(groups, tokens));
+    plan.packed[0] = static_cast<std::uint32_t>(groups);
+    const auto positions = 1 + 3 * groups;
     std::size_t header = 1;
-    std::uint32_t begin = 0;
-    for (auto& [id, count] : cursors) {
-        plan.max_frequency = std::max<std::size_t>(plan.max_frequency, count);
-        const auto end = begin + count;
-        plan.packed[header++] = id;
-        plan.packed[header++] = begin;
-        plan.packed[header++] = end;
-        count = begin;
+    for (std::size_t begin = 0; begin < tokens;) {
+        const auto id = keys[begin] >> 32;
+        auto end = begin;
+        do {
+            plan.packed[positions + end] = static_cast<std::uint32_t>(keys[end]);
+            ++end;
+        } while (end < tokens && (keys[end] >> 32) == id);
+        plan.packed[header++] = static_cast<std::uint32_t>(id);
+        plan.packed[header++] = static_cast<std::uint32_t>(begin);
+        plan.packed[header++] = static_cast<std::uint32_t>(end);
+        plan.max_frequency = std::max(plan.max_frequency, end - begin);
         begin = end;
-    }
-    for (std::size_t i = 0; i < tokens; ++i) {
-        auto& cursor = cursors.at(id_at(i));
-        plan.packed[header + cursor++] = static_cast<std::uint32_t>(i);
     }
     return plan;
 }

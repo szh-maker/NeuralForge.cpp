@@ -124,12 +124,15 @@ if(neuralforge_build_tests)
     set(embedding_args --batch 2 --seq-len 65 --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
     add_test(NAME embedding_benchmark_cpu COMMAND embedding_benchmark --threads 2 ${embedding_args})
     set(embedding_row " +[^\r\n]*")
+    set(embedding_ms "[0-9]+[.][0-9]+")
+    set(embedding_median " +[(]median per snapshot, samples=2, warmup=1, excluded from cached timings[)]")
     set(cpu_counts " +- +- +- +- +-[\r\n]+")
     string(CONCAT embedding_cpu_output
         "batch=2 +seq_len=65 +features=17 +vocab_size=37 +input=uniform +ids=both[\r\n]+"
         "[^\r\n]*ids +kernel +gpu_ms +wait_ms +commits +waits[\r\n]+"
         "cpu +forward${embedding_row}checked${cpu_counts}cpu +backward${embedding_row}checked${cpu_counts}"
-        "cpu +forward${embedding_row}cached${cpu_counts}cpu +backward${embedding_row}cached${cpu_counts} +cpu prepare_ids_ms=")
+        "cpu +forward${embedding_row}cached${cpu_counts}cpu +backward${embedding_row}cached${cpu_counts}"
+        " +cpu prepare_ids_ms=${embedding_ms}${embedding_median}")
     set_tests_properties(embedding_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION "${embedding_cpu_output}")
     add_test(NAME embedding_benchmark_repeated COMMAND embedding_benchmark --input repeated ${embedding_args})
     add_test(NAME embedding_benchmark_hot COMMAND embedding_benchmark --input hot ${embedding_args})
@@ -142,6 +145,8 @@ if(neuralforge_build_tests)
     set_tests_properties(embedding_benchmark_cached PROPERTIES PASS_REGULAR_EXPRESSION "cpu +backward${embedding_row}cached"
         FAIL_REGULAR_EXPRESSION "checked")
     add_test(NAME embedding_benchmark_single COMMAND embedding_benchmark --batch 1 --seq-len 1 --features 1 --vocab-size 1 --iterations 1 --warmup 0)
+    set_tests_properties(embedding_benchmark_single PROPERTIES PASS_REGULAR_EXPRESSION
+        "cpu prepare_ids_ms=${embedding_ms} +[(]median per snapshot, samples=1, warmup=0, excluded from cached timings[)]")
     add_test(NAME embedding_benchmark_invalid_vocab COMMAND embedding_benchmark --vocab-size 0)
     add_test(NAME embedding_benchmark_invalid_batch COMMAND embedding_benchmark --batch 2x3)
     add_test(NAME embedding_benchmark_invalid_input COMMAND embedding_benchmark --input standardized)
@@ -167,34 +172,44 @@ if(neuralforge_build_tests)
     if(NEURALFORGE_ENABLE_METAL)
         add_test(NAME embedding_benchmark_metal COMMAND embedding_benchmark --backend both ${embedding_args})
         add_test(NAME embedding_benchmark_metal_repeated COMMAND embedding_benchmark --backend metal --input repeated ${embedding_args})
-        set(embedding_times " +(-|[0-9.]+) +[0-9.]+")
+        set(embedding_times " +(-|${embedding_ms}) +${embedding_ms}")
+        set(embedding_auto " +metal prepare_ids_ms=${embedding_ms} requested=auto group_ms=${embedding_ms}")
         string(CONCAT embedding_metal_output
             "metal +forward${embedding_row}checked +-${embedding_times} +3 +3[\r\n]+"
             "metal +backward${embedding_row}checked +atomic${embedding_times} +3 +3[\r\n]+"
             "metal +forward${embedding_row}cached +-${embedding_times} +1 +1[\r\n]+"
-            "metal +backward${embedding_row}cached +(atomic|grouped)${embedding_times} +1 +1[\r\n]+ +metal prepare_ids_ms=")
+            "metal +backward${embedding_row}cached +(atomic|grouped)${embedding_times} +1 +1[\r\n]+"
+            "${embedding_auto}( group_count=[0-9]+ max_frequency=[0-9]+)?${embedding_median}")
         set_tests_properties(embedding_benchmark_metal embedding_benchmark_metal_repeated PROPERTIES SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "${embedding_metal_output}")
         add_test(NAME embedding_benchmark_metal_single COMMAND embedding_benchmark --backend metal --ids both
             --batch 1 --seq-len 3 --features 5 --vocab-size 2 --iterations 2 --warmup 0)
         set_tests_properties(embedding_benchmark_metal_single PROPERTIES SKIP_RETURN_CODE 77)
         set(embedding_hot_args --input hot --ids cached --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
+        # Both cases have 128 occurrences, distinguishing the ratio threshold from the minimum count.
+        add_test(NAME embedding_benchmark_metal_hot_below_half COMMAND embedding_benchmark --backend metal ${embedding_hot_args}
+            --batch 2 --seq-len 130 --hot-percent 49)
+        set_tests_properties(embedding_benchmark_metal_hot_below_half PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "metal +backward${embedding_row}cached +atomic${embedding_times} +1 +1[\r\n]+${embedding_auto}${embedding_median}")
+        string(CONCAT embedding_auto_grouped
+            "metal +backward${embedding_row}cached +grouped${embedding_times} +1 +1[\r\n]+"
+            "${embedding_auto} group_count=[0-9]+ max_frequency=")
         add_test(NAME embedding_benchmark_metal_hot_half COMMAND embedding_benchmark --backend metal ${embedding_hot_args}
             --batch 2 --seq-len 128 --hot-percent 50)
         set_tests_properties(embedding_benchmark_metal_hot_half PROPERTIES SKIP_RETURN_CODE 77
-            PASS_REGULAR_EXPRESSION "metal +backward${embedding_row}cached +atomic${embedding_times} +1 +1")
+            PASS_REGULAR_EXPRESSION "${embedding_auto_grouped}128${embedding_median}")
         add_test(NAME embedding_benchmark_metal_hot_majority COMMAND embedding_benchmark --backend metal ${embedding_hot_args}
             --batch 2 --seq-len 128 --hot-percent 75)
         set_tests_properties(embedding_benchmark_metal_hot_majority PROPERTIES SKIP_RETURN_CODE 77
-            PASS_REGULAR_EXPRESSION "metal +backward${embedding_row}cached +grouped${embedding_times} +1 +1[\r\n]+ +metal prepare_ids_ms=[^\r\n]+ max_frequency=192")
+            PASS_REGULAR_EXPRESSION "${embedding_auto_grouped}192${embedding_median}")
         add_test(NAME embedding_benchmark_metal_all COMMAND embedding_benchmark --backend both ${embedding_hot_args}
             --batch 1 --seq-len 65 --hot-percent 40 --kernel all)
         string(CONCAT embedding_all_output
             "metal +forward${embedding_row}cached +-${embedding_times} +1 +1[\r\n]+"
             "metal +backward${embedding_row}cached +atomic${embedding_times} +1 +1[\r\n]+"
-            " +metal prepare_ids_ms=[0-9.]+ requested=atomic group_ms=[^\r\n]+[\r\n]+"
+            " +metal prepare_ids_ms=${embedding_ms} requested=atomic group_ms=0[.]000000${embedding_median}[\r\n]+"
             "metal +backward${embedding_row}cached +grouped${embedding_times} +1 +1[\r\n]+"
-            " +metal prepare_ids_ms=[0-9.]+ requested=grouped group_ms=[0-9.]+ group_count=[0-9]+ max_frequency=26")
+            " +metal prepare_ids_ms=${embedding_ms} requested=grouped group_ms=${embedding_ms} group_count=[0-9]+ max_frequency=26${embedding_median}")
         set_tests_properties(embedding_benchmark_metal_all PROPERTIES SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "${embedding_all_output}")
     endif()
