@@ -20,6 +20,8 @@ class TensorLayout;
 
 namespace neuralforge::detail {
 
+struct EmbeddingGroups;
+
 template<typename T>
 class GpuAllocation;
 
@@ -48,6 +50,7 @@ private:
     friend class GpuAllocation;
 
     friend struct MetalAdapter;
+    friend struct EmbeddingGroups;
     using Factory = Result (*)(DeviceInfo);
     static inline constinit std::atomic<Factory> metal_factory_{nullptr};
 
@@ -83,8 +86,9 @@ private:
         std::span<std::byte> (*map)(State&, Buffer*, std::size_t) noexcept;
         ComputeResult (*with_command_batch)(State&, void*, void (*)(void*), BatchTotals*);
         ComputeResult (*gather_columns)(State&, BufferView, std::span<const std::size_t>, std::size_t, Buffer&);
+        ComputeResult (*prepare_embedding_groups)(State&, std::span<const std::byte>, std::shared_ptr<const EmbeddingGroups>&);
         ComputeResult (*embedding_f32)(State&, BufferView, BufferView, bool, Buffer&);
-        ComputeResult (*embedding_backward_f32)(State&, BufferView, BufferView, std::size_t, bool, Buffer&);
+        ComputeResult (*embedding_backward_f32)(State&, BufferView, BufferView, std::size_t, bool, const EmbeddingGroups*, Buffer&);
         ComputeResult (*matmul_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*pack_heads_f32)(State&, std::span<const BufferView>, Buffer&);
@@ -125,6 +129,13 @@ private:
     DeviceInfo device_;
     StateHandle state_;
     const Operations& operations_;
+};
+
+// 仅为采用分组归约的快照持有设备索引，不把分组信息附加到可循环复用的普通缓冲区。
+struct EmbeddingGroups {
+    GpuContext::BufferHandle packed;
+    std::size_t count;
+    std::size_t max_frequency;
 };
 
 inline GpuContext::GpuContext(DeviceInfo device, StateHandle state, const Operations& operations) noexcept

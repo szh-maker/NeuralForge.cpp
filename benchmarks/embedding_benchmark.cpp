@@ -13,6 +13,7 @@
 #include <random>
 #include <ratio>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -28,6 +29,7 @@ using namespace neuralforge;
 using benchmark::SequenceOptions;
 using benchmark::check;
 using benchmark::take;
+using detail::metal::EmbeddingKernel;
 
 struct Data {
     Shape tokens, output, table;
@@ -51,24 +53,43 @@ Data make_data(const SequenceOptions& options, const Shape& shape) {
     std::mt19937_64 rng{5489};
     std::uniform_int_distribution<std::size_t> pick(0, options.vocab_size - 1);
     const float scale = 1.f / std::sqrt(static_cast<float>(tokens.numel()));
-    // 参考只保存出现过的行。两种输入使用相同的 dy，重复模式让所有位置更新同一行。
+    // 先按相同顺序生成 ID 和上游梯度，改变热点比例时保持 dy 不变。
     for (std::size_t i = 0; i < tokens.numel(); ++i) {
-        const auto id = pick(rng);
-        data.ids[i] = options.input == "repeated" ? options.vocab_size - 1 : id;
+        data.ids[i] = pick(rng);
+        for (std::size_t c = 0; c < width; ++c) {
+            data.dy[i * width + c] = (static_cast<float>(rng() >> 40) * 0x1p-23f - 1.f) * scale;
+        }
+    }
+    if (options.input == "repeated") {
+        std::ranges::fill(data.ids, options.vocab_size - 1);
+    } else if (options.input == "hot") {
+        // 将热点数向上取整，避免直接计算 tokens * percent 溢出。其他位置不抽取热点行。
+        const auto n = tokens.numel();
+        const auto hot = n / 100 * options.hot_percent + (n % 100 * options.hot_percent + 99) / 100;
+        std::uniform_int_distribution<std::size_t> other(0, options.vocab_size - 2);
+        // 每次消耗相同数量的随机数，使热点比例递增时保留已有的热点位置。
+        std::ranges::generate(data.ids, [&] { return other(rng); });
+        std::fill_n(data.ids.begin(), hot, options.vocab_size - 1);
+        std::ranges::shuffle(data.ids, rng);
+    }
+    // 按原 token 顺序计算双精度参考，只保存出现过的行。
+    for (std::size_t i = 0; i < tokens.numel(); ++i) {
         auto& row = data.gradients.try_emplace(data.ids[i], width).first->second;
         for (std::size_t c = 0; c < width; ++c) {
-            const float value = (static_cast<float>(rng() >> 40) * 0x1p-23f - 1.f) * scale;
-            data.dy[i * width + c] = value;
-            row[c] += value;
+            row[c] += data.dy[i * width + c];
         }
     }
     return data;
 }
 
+const char* kernel_name(EmbeddingKernel kernel) {
+    return kernel == EmbeddingKernel::atomic ? "atomic" : kernel == EmbeddingKernel::grouped ? "grouped" : "auto";
+}
+
 template<typename Engine, typename Operation, typename Verify>
 void measure_embedding(
     const Engine& engine, const benchmark::Samples& samples, const char* mode, const char* name,
-    const Operation& compute, const Verify& verify
+    const Operation& compute, const Verify& verify, EmbeddingKernel requested = EmbeddingKernel::automatic
 ) {
     const auto backend = engine.device().backend;
     std::vector<double> gpu_samples, wait_samples;
@@ -79,13 +100,23 @@ void measure_embedding(
         probe.emplace(samples.warmup, samples.operations, gpu_samples, wait_samples);
     }
     const auto [stats, error] = benchmark::measure_tensor(engine, samples, compute, verify, "Embedding operation failed");
+    const char* selected = "-";
+    if (probe) {
+        check(probe->complete(), "Inconsistent Metal embedding samples");
+        const auto kernel = probe->selected();
+        check(kernel.has_value() == (std::string_view{name} == "backward"), "Missing or unexpected Metal embedding kernel");
+        if (kernel) {
+            check(*kernel != EmbeddingKernel::automatic, "Missing Metal embedding kernel selection");
+            check(requested == EmbeddingKernel::automatic || *kernel == requested, "Requested Metal embedding kernel unavailable");
+            selected = kernel_name(*kernel);
+        }
+    }
     benchmark::print_sequence(backend, name, stats, error);
-    std::printf(" %7s", mode);
+    std::printf(" %7s %7s", mode, selected);
     if (!probe) {
         std::printf(" %11s %11s %7s %5s\n", "-", "-", "-", "-");
         return;
     }
-    check(probe->complete(), "Inconsistent Metal embedding samples");
     // GPU 执行与宿主等待可能重叠。两列分别按每个样本的操作数摊销，提交和等待次数保留整组计数。
     const auto gpu = benchmark::summarize(gpu_samples, samples.operations);
     const auto wait = benchmark::summarize(wait_samples, samples.operations);
@@ -150,21 +181,50 @@ void Data::run(const Engine& engine, const SequenceOptions& options) const {
         const auto forward = [&] { return layer.forward(engine, input); };
         const auto backward = [&] { return engine.embedding_backward(weight, input, upstream); };
         measure_embedding(engine, options.samples, "checked", "forward", forward, verify_forward);
-        measure_embedding(engine, options.samples, "checked", "backward", backward, verify_backward);
+        measure_embedding(engine, options.samples, "checked", "backward", backward, verify_backward, EmbeddingKernel::atomic);
     }
-    if (options.ids != "checked") {
+    if (options.ids == "checked") {
+        return;
+    }
+    const bool metal = engine.device().backend == BackendKind::metal;
+    const auto run_cached = [&](EmbeddingKernel requested, bool time_forward) {
         using Clock = std::chrono::steady_clock;
+        std::optional<detail::metal::EmbeddingPreparationProbe> probe;
+        if (metal) {
+            probe.emplace(requested);
+        }
         const auto start = Clock::now();
         const auto prepared = take(engine.prepare_embedding_ids(weight, input), "Cannot prepare embedding IDs");
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start);
-        const auto forward = [&] { return layer.forward(engine, prepared); };
-        measure_embedding(engine, options.samples, "cached", "forward", forward, verify_forward);
+        const auto groups = probe ? probe->group_count() : 0;
+        const auto frequency = probe ? probe->max_frequency() : 0;
+        const auto group_ms = probe ? probe->group_ms() : 0.;
+        probe.reset();
+
+        if (time_forward) {
+            const auto forward = [&] { return layer.forward(engine, prepared); };
+            measure_embedding(engine, options.samples, "cached", "forward", forward, verify_forward);
+        }
         const auto pass = take(layer.forward_train(engine, prepared), "Cannot prepare embedding backward pass");
         verify_forward(pass.output);
         const auto backward = [&] { return layer.backward(engine, pass, upstream); };
-        measure_embedding(engine, options.samples, "cached", "backward", backward, verify_backward);
-        std::printf("  %s prepare_ids_ms=%.6f (once, excluded from cached timings)\n",
-                    engine.device().backend == BackendKind::cpu ? "cpu" : "metal", elapsed.count());
+        measure_embedding(engine, options.samples, "cached", "backward", backward, verify_backward, requested);
+        std::printf("  %s prepare_ids_ms=%.6f", metal ? "metal" : "cpu", elapsed.count());
+        if (metal) {
+            std::printf(" requested=%s group_ms=%.6f", kernel_name(requested), group_ms);
+            if (groups != 0) {
+                std::printf(" group_count=%zu max_frequency=%zu", groups, frequency);
+            }
+        }
+        std::puts(" (once, excluded from cached timings)");
+    };
+    if (metal && options.kernel == "all") {
+        run_cached(EmbeddingKernel::atomic, true);
+        run_cached(EmbeddingKernel::grouped, false);
+    } else {
+        const auto kernel = options.kernel == "atomic" ? EmbeddingKernel::atomic
+                          : options.kernel == "grouped" ? EmbeddingKernel::grouped : EmbeddingKernel::automatic;
+        run_cached(kernel, true);
     }
 }
 

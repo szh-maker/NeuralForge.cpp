@@ -97,9 +97,9 @@ private:
     template<detail::GpuStorageValue T>
     [[nodiscard]] EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const;
 
-    [[nodiscard]] static EngineResult<void> prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, std::size_t rows, Tensor<std::size_t>& snapshot);
+    [[nodiscard]] EngineResult<void> prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, detail::EmbeddingSnapshot& snapshot) const;
     [[nodiscard]] EngineResult<void> embedding_impl(const Tensor<float>& weight, const Tensor<std::size_t>& ids, bool validated, Tensor<float>& output) const;
-    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, bool validated, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, const detail::EmbeddingSnapshot* snapshot, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const;
 
@@ -339,20 +339,20 @@ EngineResult<void> GpuEngine::gather_columns_impl(const Tensor<T>& input, std::s
     return compute_result(context().run<&Operations::gather_columns>(buffer_view(input), indices, sizeof(T), dst));
 }
 
-inline EngineResult<void> GpuEngine::prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, std::size_t rows, Tensor<std::size_t>& snapshot) {
+inline EngineResult<void> GpuEngine::prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, detail::EmbeddingSnapshot& snapshot) const {
     // 共享存储只在准备快照时同步。检查实际复制的字节，避免保留可写输入的别名。
-    const auto bytes = writable_region(snapshot);
+    const auto bytes = writable_region(snapshot.ids);
     if (auto status = pack(ids, bytes); !status) {
         return status;
     }
     for (std::size_t offset = 0; offset < bytes.size(); offset += sizeof(std::size_t)) {
         std::size_t id;
         std::memcpy(&id, bytes.data() + offset, sizeof(id));
-        if (id >= rows) {
+        if (id >= snapshot.vocab_size) {
             return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
         }
     }
-    return {};
+    return compute_result(context().run<&Operations::prepare_embedding_groups>(bytes, snapshot.groups));
 }
 
 inline EngineResult<void> GpuEngine::embedding_impl(const Tensor<float>& weight, const Tensor<std::size_t>& ids, bool validated, Tensor<float>& output) const {
@@ -360,10 +360,11 @@ inline EngineResult<void> GpuEngine::embedding_impl(const Tensor<float>& weight,
     return compute_result(context().run<&Operations::embedding_f32>(buffer_view(weight), buffer_view(ids), validated, dst));
 }
 
-inline EngineResult<void> GpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, bool validated, Tensor<float>& output) const {
+inline EngineResult<void> GpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, const detail::EmbeddingSnapshot* snapshot, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     const auto vocab_size = output.layout().shape().dimensions()[0];
-    return compute_result(context().run<&Operations::embedding_backward_f32>(buffer_view(ids), buffer_view(dy), vocab_size, validated, dst));
+    const auto* groups = snapshot ? snapshot->groups.get() : nullptr;
+    return compute_result(context().run<&Operations::embedding_backward_f32>(buffer_view(ids), buffer_view(dy), vocab_size, snapshot != nullptr, groups, dst));
 }
 
 template<detail::GpuStorageValue T>

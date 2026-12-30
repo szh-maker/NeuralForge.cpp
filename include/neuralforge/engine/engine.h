@@ -17,6 +17,19 @@
 
 namespace neuralforge {
 
+namespace detail {
+
+struct EmbeddingGroups;
+
+// 分组索引与 ID 一起保留到最后一次反向结束。未选择分组归约时不分配索引。
+struct EmbeddingSnapshot {
+    Tensor<std::size_t> ids;
+    std::size_t vocab_size;
+    std::shared_ptr<const EmbeddingGroups> groups{};
+};
+
+} // namespace detail
+
 // 一次校验后的独立快照。副本共享只读存储，不公开可复制成可写别名的 Tensor。
 class EmbeddingIds final {
 public:
@@ -29,14 +42,13 @@ private:
     template<typename Derived, DeviceContext Context>
     friend class detail::EngineBase;
 
-    EmbeddingIds(std::shared_ptr<const Tensor<std::size_t>> ids, std::size_t vocab_size) noexcept;
+    explicit EmbeddingIds(std::shared_ptr<const detail::EmbeddingSnapshot> snapshot) noexcept;
 
-    std::shared_ptr<const Tensor<std::size_t>> ids_;
-    std::size_t vocab_size_;
+    std::shared_ptr<const detail::EmbeddingSnapshot> snapshot_;
 };
 
-inline EmbeddingIds::EmbeddingIds(std::shared_ptr<const Tensor<std::size_t>> ids, std::size_t vocab_size) noexcept
-    : ids_(std::move(ids)), vocab_size_(vocab_size) {}
+inline EmbeddingIds::EmbeddingIds(std::shared_ptr<const detail::EmbeddingSnapshot> snapshot) noexcept
+    : snapshot_(std::move(snapshot)) {}
 
 // 每行缓存 C 个标准化特征和一个标准差倒数，反向无需再次读取原始输入。
 template<TrainingValue T>

@@ -33,6 +33,7 @@ static_assert(std::is_copy_constructible_v<EmbeddingIds> && !std::is_aggregate_v
 static_assert(!std::is_constructible_v<EmbeddingIds, Tensor<std::size_t>>);
 static_assert(!std::is_constructible_v<EmbeddingIds, Tensor<std::size_t>, std::size_t>);
 static_assert(!std::is_constructible_v<EmbeddingIds, std::shared_ptr<const Tensor<std::size_t>>, std::size_t>);
+static_assert(!std::is_constructible_v<EmbeddingIds, std::shared_ptr<const neuralforge::detail::EmbeddingSnapshot>>);
 static_assert(!std::is_convertible_v<const EmbeddingIds&, const Tensor<std::size_t>&>);
 
 inline void reject(const auto& result, EngineErrorCode code, std::source_location where = std::source_location::current()) {
@@ -158,6 +159,31 @@ void test_collisions(const Engine& engine) {
               "independent cached reductions clear and accumulate all outputs");
         outputs.clear();
     }
+}
+
+template<typename Engine>
+void test_mixed_groups(const Engine& engine) {
+    // 255 个位置中有 128 个指向同一行。复用快照时更换特征宽度，并从带偏移的视图读取 dy。
+    constexpr std::size_t tokens = 255, rows = 9, width = 33;
+    std::vector<std::size_t> indices(tokens);
+    std::vector<float> values(1 + tokens * width, -999.f);
+    std::vector<float> expected(rows * width);
+    for (std::size_t i = 0; i < tokens; ++i) {
+        indices[i] = i % 2 == 0 ? rows - 1 : i % 7;
+        for (std::size_t c = 0; c < width; ++c) {
+            const auto v = static_cast<float>((i * 11 + c) % 23) - 11.f;
+            values[1 + i * width + c] = v;
+            expected[indices[i] * width + c] += v;
+        }
+    }
+    auto ids = take(engine.template from_host<std::size_t>(shape({3, 85}), indices));
+    const auto prepared = take(engine.prepare_embedding_ids(take(engine.template zeros<float>(shape({rows, 1}))), ids));
+    check(engine.zero_inplace(ids).has_value(), "reuse source IDs after grouping");
+    const auto weight = take(engine.template zeros<float>(shape({rows, width})));
+    const auto padded = take(engine.template from_host<float>(shape({values.size()}), values));
+    const auto dy = take(engine.reshape_view(take(engine.slice_view(padded, 0, 1, tokens * width)), shape({3, 85, width})));
+    check(read(engine, take(engine.embedding_backward(weight, prepared, dy))) == expected,
+          "mixed groups preserve positions, feature tails and unused rows across tables");
 }
 
 template<typename Engine>

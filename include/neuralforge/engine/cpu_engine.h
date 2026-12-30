@@ -32,6 +32,7 @@
 #include <neuralforge/engine/detail/matmul.h>
 #include <neuralforge/engine/detail/normalized_exp.h>
 #include <neuralforge/engine/detail/transfer.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_base.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/storage.h>
@@ -90,13 +91,13 @@ private:
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output);
 
-    [[nodiscard]] static EngineResult<void> prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, std::size_t rows, Tensor<std::size_t>& snapshot);
+    [[nodiscard]] static EngineResult<void> prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, detail::EmbeddingSnapshot& snapshot);
 
     template<TrainingValue T>
     [[nodiscard]] EngineResult<void> embedding_impl(const Tensor<T>& weight, const Tensor<std::size_t>& ids, bool validated, Tensor<T>& output) const;
 
     template<TrainingValue T>
-    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, bool validated, Tensor<T>& output) const;
+    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, const detail::EmbeddingSnapshot* snapshot, Tensor<T>& output) const;
 
     template<CpuValue T, bool Batched = false, CpuValue L, CpuValue R>
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output) const;
@@ -337,12 +338,12 @@ EngineResult<void> CpuEngine::gather_columns_impl(const Tensor<T>& input, std::s
     return {};
 }
 
-inline EngineResult<void> CpuEngine::prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, std::size_t rows, Tensor<std::size_t>& snapshot) {
+inline EngineResult<void> CpuEngine::prepare_embedding_ids_impl(const Tensor<std::size_t>& ids, detail::EmbeddingSnapshot& snapshot) {
     const auto input = contiguous_span(ids);
-    const auto output = contiguous_span(snapshot);
+    const auto output = contiguous_span(snapshot.ids);
     for (std::size_t i = 0; i < input.size(); ++i) {
         const auto id = input[i];
-        if (id >= rows) {
+        if (id >= snapshot.vocab_size) {
             return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
         }
         output[i] = id;
@@ -371,7 +372,7 @@ EngineResult<void> CpuEngine::embedding_impl(const Tensor<T>& weight, const Tens
 }
 
 template<TrainingValue T>
-EngineResult<void> CpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, bool validated, Tensor<T>& output) const {
+EngineResult<void> CpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, const detail::EmbeddingSnapshot* snapshot, Tensor<T>& output) const {
     const auto indices = contiguous_span(ids);
     const auto grad = contiguous_span(dy);
     const auto result = contiguous_span(output);
@@ -388,7 +389,7 @@ EngineResult<void> CpuEngine::embedding_backward_impl(const Tensor<std::size_t>&
         std::fill_n(first.get(), rows, indices.size());
         for (auto i = indices.size(); i-- > 0;) {
             const auto id = indices[i];
-            if (!validated && id >= rows) {
+            if (!snapshot && id >= rows) {
                 return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
             }
             next[i] = std::exchange(first[id], i);

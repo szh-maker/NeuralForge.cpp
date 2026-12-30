@@ -38,6 +38,7 @@ struct SequenceOptions {
     std::size_t width = 0;  // 多头输入的每头宽度 D，或未分头序列的特征数 C。
     std::size_t hidden_dim = 0;
     std::size_t vocab_size = 0;
+    std::size_t hot_percent = 0;
     Samples samples{2, 7, 1};
 
     [[nodiscard]] std::size_t embed_dim() const;
@@ -75,8 +76,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         usage += "\n       [--input standardized|uniform] (defaults to standardized)";
         options.input = "standardized";
     } else if (embedding) {
-        usage += "\n       [--vocab-size V] [--input uniform|repeated] (defaults to 4096, uniform)"
-                 "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)";
+        usage += "\n       [--vocab-size V] [--input uniform|repeated|hot] (defaults to 4096, uniform)"
+                 "\n       [--hot-percent N] (hot only, 1..100, default 50, rounded up to whole tokens)"
+                 "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)"
+                 "\n       [--kernel auto|atomic|grouped|all] (Metal cached backward only, default auto)";
         options.vocab_size = 4096;
         options.input = "uniform";
         options.ids = "both";
@@ -111,8 +114,17 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         } else if (embedding && arg == "--ids") {
             check(value == "checked" || value == "cached" || value == "both", usage.c_str());
             options.ids = value;
-        } else if ((block || embedding) && arg == "--input") {
-            check(value == "uniform" || value == (block ? "standardized" : "repeated"), usage.c_str());
+        } else if (embedding && arg == "--input") {
+            check(value == "uniform" || value == "repeated" || value == "hot", usage.c_str());
+            options.input = value;
+        } else if (embedding && arg == "--hot-percent") {
+            options.hot_percent = number(value);
+            check(options.hot_percent <= 100, usage.c_str());
+        } else if (embedding && arg == "--kernel") {
+            check(value == "auto" || value == "atomic" || value == "grouped" || value == "all", usage.c_str());
+            options.kernel = value;
+        } else if (block && arg == "--input") {
+            check(value == "uniform" || value == "standardized", usage.c_str());
             options.input = value;
         } else if (layer_norm && arg == "--kernel") {
             check(value == "auto" || value == "threadgroup" || value == "simdgroup" || value == "all", usage.c_str());
@@ -134,6 +146,16 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         const auto width = options.embed_dim();
         check(width <= std::numeric_limits<std::size_t>::max() / 4, "Hidden dimension overflow");
         options.hidden_dim = 4 * width;
+    }
+    if (embedding) {
+        check(options.ids != "checked" || options.kernel == "auto", "--kernel requires --ids cached or both");
+        check(options.input == "hot" || options.hot_percent == 0, "--hot-percent requires --input hot");
+        if (options.input == "hot") {
+            check(options.vocab_size >= 2, "--input hot requires a vocabulary of at least 2");
+            if (options.hot_percent == 0) {
+                options.hot_percent = 50;
+            }
+        }
     }
     check(options.backend != "metal" || options.threads == 1, "--threads requires --backend cpu or both");
     check(options.backend != "cpu" || options.kernel == "auto", "--kernel requires --backend metal or both");
@@ -214,8 +236,14 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     if (!options.input.empty()) {
         std::printf("  input=%.*s", static_cast<int>(options.input.size()), options.input.data());
     }
+    if (options.hot_percent != 0) {
+        std::printf("  hot_percent=%zu", options.hot_percent);
+    }
     if (!options.ids.empty()) {
         std::printf("  ids=%.*s", static_cast<int>(options.ids.size()), options.ids.data());
+        if (options.backend != "cpu" && options.ids != "checked") {
+            std::printf("  kernel=%.*s", static_cast<int>(options.kernel.size()), options.kernel.data());
+        }
     }
     if (show_kernel) {
         std::printf("  kernel=%.*s (forward/dX)  params_kernel=%.*s (dgamma/dbeta)",
@@ -225,7 +253,7 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     std::putchar('\n');
     std::printf("backend operation     mean_ms   median_ms      min_ms    max_abs%s%s%s\n",
                 options.layout.empty() ? "" : " layout", show_kernel ? "      kernel params_kernel      gpu_ms" : "",
-                options.ids.empty() ? "" : "     ids      gpu_ms     wait_ms commits waits");
+                options.ids.empty() ? "" : "     ids  kernel      gpu_ms     wait_ms commits waits");
     const auto run = [&](const auto& engine) {
         if (options.layout != "all") {
             data.run(engine, options);

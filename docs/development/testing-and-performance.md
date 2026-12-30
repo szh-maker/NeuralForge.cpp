@@ -206,18 +206,25 @@ ctest --test-dir build-metal-release -R '^(metal_)?(gelu|feed_forward)_test$' --
 [`embedding_benchmark`](../../benchmarks/embedding_benchmark.cpp) 用相同的 ID、单精度参数和上游梯度对比 CPU 与 Metal。[Embedding](../components/embedding.md) 前向逐元素核对查表结果。反向生成完整的 `[V,C]` 梯度，对照独立的双精度求和结果。未使用的行必须严格为零。
 
 ```sh
-cmake --build build-metal-release --target embedding_benchmark embedding_test metal_embedding_test metal_embedding_probe_test
+cmake --build build-metal-release --target embedding_benchmark embedding_test metal_embedding_test metal_embedding_plan_test metal_embedding_probe_test
 ctest --test-dir build-metal-release -R '^(metal_)?embedding_' --output-on-failure
 ./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input uniform --ids both --warmup 20 --iterations 31 --ops-per-sample 8
-./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input repeated --ids both --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input repeated --ids cached --kernel all --warmup 20 --iterations 31 --ops-per-sample 8
+for p in 25 50 75; do
+    ./build-metal-release/benchmarks/embedding_benchmark --backend metal --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input hot --hot-percent "$p" --ids cached --kernel all --warmup 20 --iterations 31 --ops-per-sample 8
+done
 ```
 
-`--input uniform` 从整个词表中有放回抽样，`--input repeated` 将所有位置映射到最后一行，便于观察原子累加竞争。两种模式均使用种子 5489。每个样本保留整组结果，反向至少需要 `4 × V × C × ops_per_sample` 字节存放输出。大词表可减小 `--ops-per-sample`。
+`--input uniform` 从整个词表中有放回抽样，`--input repeated` 将所有位置映射到最后一行。`--input hot` 让指定比例的位置引用最后一行，其他位置从其余行抽样，要求词表至少有两行。`--hot-percent` 取 1 到 100 的整数，默认 50，热点位置数向上取整。三种模式均使用种子 5489，改变热点比例时保持上游梯度相同。每个样本保留整组结果，反向至少需要 `4 × V × C × ops_per_sample` 字节存放输出。大词表可减小 `--ops-per-sample`。
 
 `--ids both` 默认依次测量以下两种路径，也可以单独指定其中一种。
 
 - `checked` 直接传入原始 ID，前向和反向都检查取值。Metal 每次操作都要提交命令并等待读回越界标志。
-- `cached` 在计时前准备一次只读快照。前向复用快照，反向复用快照生成的训练记录。Metal 同组操作可以合并为一次提交。每个后端单独报告一次准备快照的耗时 `prepare_ids_ms`。实际训练若每批更换 ID，每批都要计入这项成本。
+- `cached` 在计时前准备一次只读快照。前向复用快照，反向复用快照生成的训练记录。Metal 同组操作可以合并为一次提交。实际训练若每批更换 ID，每批都要计入准备快照的耗时 `prepare_ids_ms`。
+
+`--kernel` 只控制 Metal 的 `cached` 反向。默认 `auto` 暂定在某个 ID 至少出现 128 次且占比超过 50% 时分组。`atomic` 和 `grouped` 分别强制原子累加和分组归约。`all` 用相同数据依次测量这两个内核，分别准备快照，公共前向只测一次。比较 `checked` 与 `cached` 的同步开销时可指定 `--kernel atomic`，让两者使用相同的累加算法。
+
+`requested` 表示请求的内核，表中 `kernel` 表示实际执行的内核。`group_ms` 已包含在 `prepare_ids_ms` 中，计入选择、构建索引和上传的耗时。强制 `atomic` 时该项为零。成功建表后还会显示不同 ID 数 `group_count` 和单个 ID 最大出现次数 `max_frequency`。
 
 | 列 | 口径 |
 | --- | --- |
@@ -226,7 +233,7 @@ ctest --test-dir build-metal-release -R '^(metal_)?embedding_' --output-on-failu
 | `wait_ms` | 宿主线程调用 `waitUntilCompleted` 的累计耗时，按操作数摊销后取中位数 |
 | `commits`、`waits` | 每个样本实际提交和等待的次数，保留整组计数 |
 
-GPU 执行和宿主等待可能重叠，两列不能相加。用 `--ops-per-sample 8` 看合并效果，用 `--ops-per-sample 1` 测单次调用延迟。两条路径使用相同的原子累加算法。计时统计排除预热、结果读回和数值校验。
+GPU 执行和宿主等待可能重叠，两列不能相加。反向的 GPU 时间包含梯度表清零。用 `--ops-per-sample 8` 看合并效果，用 `--ops-per-sample 1` 测单次调用延迟。计时统计排除预热、结果读回和数值校验。
 
 ## TransformerBlock 基准
 

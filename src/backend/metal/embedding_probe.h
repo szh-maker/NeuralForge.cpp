@@ -2,10 +2,70 @@
 
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <utility>
 
+#include "embedding_plan.h"
+
 namespace neuralforge::detail::metal {
+
+// 只在基准准备快照时指定内核。记录分组决策、构造索引和上传的总耗时。
+class EmbeddingPreparationProbe {
+public:
+    explicit EmbeddingPreparationProbe(EmbeddingKernel requested) noexcept;
+    ~EmbeddingPreparationProbe();
+    EmbeddingPreparationProbe(const EmbeddingPreparationProbe&) = delete;
+    EmbeddingPreparationProbe& operator=(const EmbeddingPreparationProbe&) = delete;
+
+    [[nodiscard]] static EmbeddingPreparationProbe* active() noexcept;
+    [[nodiscard]] EmbeddingKernel requested() const noexcept;
+    void prepared(std::size_t groups, std::size_t max_frequency, double ms) noexcept;
+    [[nodiscard]] std::size_t group_count() const noexcept;
+    [[nodiscard]] std::size_t max_frequency() const noexcept;
+    [[nodiscard]] double group_ms() const noexcept;
+
+private:
+    inline static thread_local EmbeddingPreparationProbe* active_ = nullptr;
+    EmbeddingPreparationProbe* previous_;
+    EmbeddingKernel requested_;
+    std::size_t groups_ = 0;
+    std::size_t max_frequency_ = 0;
+    double group_ms_ = 0;
+};
+
+inline EmbeddingPreparationProbe::EmbeddingPreparationProbe(EmbeddingKernel requested) noexcept
+    : previous_(std::exchange(active_, this)), requested_(requested) {}
+
+inline EmbeddingPreparationProbe::~EmbeddingPreparationProbe() {
+    active_ = previous_;
+}
+
+inline EmbeddingPreparationProbe* EmbeddingPreparationProbe::active() noexcept {
+    return active_;
+}
+
+inline EmbeddingKernel EmbeddingPreparationProbe::requested() const noexcept {
+    return requested_;
+}
+
+inline void EmbeddingPreparationProbe::prepared(std::size_t groups, std::size_t max_frequency, double ms) noexcept {
+    groups_ = groups;
+    max_frequency_ = max_frequency;
+    group_ms_ = ms;
+}
+
+inline std::size_t EmbeddingPreparationProbe::group_count() const noexcept {
+    return groups_;
+}
+
+inline std::size_t EmbeddingPreparationProbe::max_frequency() const noexcept {
+    return max_frequency_;
+}
+
+inline double EmbeddingPreparationProbe::group_ms() const noexcept {
+    return group_ms_;
+}
 
 // 每组可能逐次提交，也可能合并为一条命令。按整组累计 GPU 执行和宿主等待，两段时间可能重叠。
 class EmbeddingProbe {
@@ -17,7 +77,8 @@ public:
 
     [[nodiscard]] static EmbeddingProbe* active() noexcept;
     [[nodiscard]] bool measuring() const noexcept;
-    void dispatched() noexcept;
+    void dispatched(std::optional<EmbeddingKernel> kernel = std::nullopt) noexcept;
+    [[nodiscard]] std::optional<EmbeddingKernel> selected() const noexcept;
     void submitted() noexcept;
     void completed(double start, double end, bool waited, double wait_ms) noexcept;
     [[nodiscard]] bool complete() const noexcept;
@@ -31,6 +92,8 @@ private:
     std::size_t operations_;
     std::span<double> gpu_samples_;
     std::span<double> wait_samples_;
+    std::optional<EmbeddingKernel> selected_;
+    bool seen_ = false;
     std::size_t dispatches_ = 0;
     std::size_t submitted_ops_ = 0;
     std::size_t pending_ = 0;
@@ -59,11 +122,17 @@ inline bool EmbeddingProbe::measuring() const noexcept {
     return valid_ && warmup_ == 0 && !gpu_samples_.empty();
 }
 
-inline void EmbeddingProbe::dispatched() noexcept {
-    if (dispatches_ == operations_ || gpu_samples_.empty()) {
+inline std::optional<EmbeddingKernel> EmbeddingProbe::selected() const noexcept {
+    return selected_;
+}
+
+inline void EmbeddingProbe::dispatched(std::optional<EmbeddingKernel> kernel) noexcept {
+    if (dispatches_ == operations_ || gpu_samples_.empty() || kernel == EmbeddingKernel::automatic || (seen_ && selected_ != kernel)) {
         valid_ = false;
         return;
     }
+    seen_ = true;
+    selected_ = kernel;
     ++dispatches_;
 }
 

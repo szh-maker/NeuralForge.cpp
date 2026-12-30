@@ -95,3 +95,39 @@ kernel void embedding_backward_cached_f32(
         embedding_add(dy, dw, params, position, uint(ids[params.ids_offset + position.y]));
     }
 }
+
+// One 32 x [1,8] threadgroup owns 32 adjacent features of one distinct ID.
+// The immutable packing stores G, G (ID, begin, end) triples, then token positions.
+kernel void embedding_backward_grouped_f32(
+    device const float* dy [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device float* dw [[buffer(2)]],
+    constant EmbeddingParams& params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 size [[threads_per_threadgroup]]
+) {
+    threadgroup float partial[8][32];
+    device const uint* group = packed + 1 + 3u * tile.y;
+    device const uint* positions = packed + 1 + 3u * packed[0];
+    const uint col = 32 * tile.x + tid.x;
+    float sum = 0.0f;
+    if (col < params.width) {
+        for (uint i = group[1] + tid.y; i < group[2]; i += size.y) {
+            sum += dy[params.values_offset + positions[i] * params.width + col];
+        }
+    }
+    // The branch is uniform across the entire tile, including padded columns.
+    if (size.y > 1) {
+        partial[tid.y][tid.x] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid.y == 0) {
+            for (uint lane = 1; lane < size.y; ++lane) {
+                sum += partial[lane][tid.x];
+            }
+        }
+    }
+    if (tid.y == 0 && col < params.width) {
+        dw[group[0] * params.width + col] = sum;
+    }
+}

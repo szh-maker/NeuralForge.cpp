@@ -100,6 +100,7 @@ int main() {
     test_transformer_input(cpu);
     test_collisions<float>(cpu);
     test_collisions<neuralforge::f16>(cpu);
+    test_mixed_groups(cpu);
     test_special_values(cpu);
     test_cached_validation(cpu, take(CpuEngine::create()));
     test_invalid_ids(cpu);

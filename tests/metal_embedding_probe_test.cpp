@@ -7,6 +7,8 @@
 
 namespace {
 
+using neuralforge::detail::metal::EmbeddingKernel;
+using neuralforge::detail::metal::EmbeddingPreparationProbe;
 using neuralforge::detail::metal::EmbeddingProbe;
 
 void check(bool condition, const char* message) {
@@ -14,6 +16,45 @@ void check(bool condition, const char* message) {
         std::fprintf(stderr, "FAIL: %s\n", message);
         std::exit(EXIT_FAILURE);
     }
+}
+
+void test_preparation() {
+    EmbeddingPreparationProbe outer{EmbeddingKernel::automatic};
+    check(outer.requested() == EmbeddingKernel::automatic && !outer.group_count() && outer.group_ms() == 0.,
+          "preparation starts without a group index");
+    {
+        EmbeddingPreparationProbe inner{EmbeddingKernel::grouped};
+        check(EmbeddingPreparationProbe::active() == &inner && inner.requested() == EmbeddingKernel::grouped,
+              "override only the nested preparation");
+        inner.prepared(5, 192, 0.125);
+        check(inner.group_count() == 5 && inner.max_frequency() == 192 && inner.group_ms() == 0.125,
+              "record construction and upload time once");
+    }
+    check(EmbeddingPreparationProbe::active() == &outer && !outer.max_frequency(), "restore outer preparation");
+}
+
+void test_kernel() {
+    std::array<double, 1> gpu{}, wait{};
+    for (const auto kernel : {EmbeddingKernel::atomic, EmbeddingKernel::grouped}) {
+        EmbeddingProbe probe{1, 1, gpu, wait};
+        for (int i = 0; i < 2; ++i) {
+            probe.dispatched(kernel);
+            probe.submitted();
+            probe.completed(1., 1.125, true, 1.);
+        }
+        check(probe.complete() && probe.selected() == kernel, "report the actual backward kernel");
+    }
+    EmbeddingProbe mixed{0, 2, gpu, wait};
+    mixed.dispatched(EmbeddingKernel::atomic);
+    mixed.dispatched(EmbeddingKernel::grouped);
+    check(!mixed.measuring(), "reject mixed backward kernels");
+    EmbeddingProbe forward{0, 2, gpu, wait};
+    forward.dispatched();
+    forward.dispatched(EmbeddingKernel::atomic);
+    check(!forward.measuring() && !forward.selected(), "forward has no backward kernel");
+    EmbeddingProbe unresolved{0, 1, gpu, wait};
+    unresolved.dispatched(EmbeddingKernel::automatic);
+    check(!unresolved.measuring(), "auto must resolve before dispatch");
 }
 
 void test_grouping() {
@@ -106,6 +147,9 @@ void test_invalid() {
 } // namespace
 
 int main() {
+    test_preparation();
+    check(!EmbeddingPreparationProbe::active(), "restore inactive preparation");
+    test_kernel();
     test_grouping();
     test_merged();
     test_invalid();

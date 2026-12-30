@@ -21,6 +21,7 @@
 #include <optional>
 #include <ratio>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "buffer_cache.h"
 #include "buffer_pool.h"
 #include "command_schedule.h"
+#include "embedding_plan.h"
 #include "matmul_plan.h"
 #ifdef NEURALFORGE_METAL_BENCHMARK
 #include "embedding_probe.h"
@@ -102,11 +104,13 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult gather_columns(
         State& state, BufferView input, std::span<const std::size_t> indices, std::size_t element_bytes, Buffer& output
     );
+    [[nodiscard]] static ComputeResult prepare_embedding_groups(State& state, std::span<const std::byte> ids, std::shared_ptr<const EmbeddingGroups>& groups);
     [[nodiscard]] static ComputeResult embedding_f32(
         State& state, BufferView weight, BufferView ids, bool validated, Buffer& output
     );
     [[nodiscard]] static ComputeResult embedding_backward_f32(
-        State& state, BufferView ids, BufferView dy, std::size_t vocab_size, bool validated, Buffer& output
+        State& state, BufferView ids, BufferView dy, std::size_t vocab_size,
+        bool validated, const EmbeddingGroups* groups, Buffer& output
     );
     [[nodiscard]] static ComputeResult matmul_f32(State& state, BufferView left, BufferView right, Buffer& output);
     [[nodiscard]] static ComputeResult batched_matmul_f32(
@@ -505,6 +509,7 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .map = State::map,
         .with_command_batch = State::with_command_batch,
         .gather_columns = State::gather_columns,
+        .prepare_embedding_groups = State::prepare_embedding_groups,
         .embedding_f32 = State::embedding_f32,
         .embedding_backward_f32 = State::embedding_backward_f32,
         .matmul_f32 = State::matmul_f32,
@@ -705,7 +710,7 @@ GpuContext::ComputeResult GpuContext::State::encode(
         commands.command = [queue commandBuffer];
     }
     if constexpr (Mode == Dispatch::clear_output || Mode == Dispatch::checked_clear_output) {
-        // 在同一命令中清零独立输出后再做原子累加。缓存回收的缓冲区可能仍有旧值。
+        // 未被引用的词表行也必须为零，缓存回收的缓冲区可能仍有旧值。
         id<MTLBlitCommandEncoder> clear = [commands.command blitCommandEncoder];
         if (!clear) {
             return std::unexpected(ComputeError::execution_failure);
@@ -785,6 +790,45 @@ GpuContext::ComputeResult GpuContext::State::gather_columns(
     }
 }
 
+GpuContext::ComputeResult GpuContext::State::prepare_embedding_groups(State& state, std::span<const std::byte> ids, std::shared_ptr<const EmbeddingGroups>& groups) {
+    auto requested = metal::EmbeddingKernel::automatic;
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    auto* probe = metal::EmbeddingPreparationProbe::active();
+    const auto start = probe ? ProfileClock::now() : ProfileClock::time_point{};
+    if (probe) {
+        requested = probe->requested();
+    }
+#endif
+    ComputeResult status{};
+    try {
+        const auto plan = metal::make_embedding_plan(ids, requested);
+        if (!plan.packed.empty()) {
+            auto packed = state.upload(std::as_bytes(std::span{plan.packed}));
+            if (packed) {
+                groups = std::make_shared<const EmbeddingGroups>(std::move(*packed), plan.packed.front(), plan.max_frequency);
+            } else {
+                status = std::unexpected(packed.error());
+            }
+        }
+    } catch (const std::length_error&) {
+        status = std::unexpected(ComputeError::size_overflow);
+    } catch (const std::bad_alloc&) {
+        status = std::unexpected(ComputeError::allocation_failure);
+    }
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (probe && requested != metal::EmbeddingKernel::atomic) {
+        const auto elapsed = std::chrono::duration<double, std::milli>(ProfileClock::now() - start);
+        probe->prepared(groups ? groups->count : 0, groups ? groups->max_frequency : 0, elapsed.count());
+    }
+#endif
+    // 分组索引是可选加速项。空间不足时自动回退，同时保留尝试分组的计时。
+    if (!status && requested == metal::EmbeddingKernel::automatic &&
+        (status.error() == ComputeError::allocation_failure || status.error() == ComputeError::size_overflow)) {
+        return {};
+    }
+    return status;
+}
+
 GpuContext::ComputeResult GpuContext::State::embedding_f32(
     State& state, BufferView weight, BufferView ids, bool validated, Buffer& output
 ) {
@@ -805,15 +849,33 @@ GpuContext::ComputeResult GpuContext::State::embedding_f32(
 }
 
 GpuContext::ComputeResult GpuContext::State::embedding_backward_f32(
-    State& state, BufferView ids, BufferView dy, std::size_t vocab_size, bool validated, Buffer& output
+    State& state, BufferView ids, BufferView dy, std::size_t vocab_size,
+    bool validated, const EmbeddingGroups* groups, Buffer& output
 ) {
     const auto params = metal::embedding_params(dy.layout, ids.layout, vocab_size);
     if (!params) {
         return std::unexpected(ComputeError::size_overflow);
     }
+    if (groups) {
+        // 一组线程负责一个 ID 的 32 个相邻特征。尾块线程也参与同步。
+        @autoreleasepool {
+            auto pipeline = state.pipeline_for(@"embedding_backward_grouped_f32");
+            if (pipeline && pipeline.maxTotalThreadsPerThreadgroup >= 32) {
+                const auto lanes = std::min<NSUInteger>({8, groups->max_frequency, pipeline.maxTotalThreadsPerThreadgroup / 32});
+                const auto tiles = MTLSizeMake((params->width + 31) / 32, groups->count, 1);
+#ifdef NEURALFORGE_METAL_BENCHMARK
+                if (auto* probe = metal::EmbeddingProbe::active()) {
+                    probe->dispatched(metal::EmbeddingKernel::grouped);
+                }
+#endif
+                return state.encode<Dispatch::clear_output>(pipeline, dy.buffer, groups->packed.get(), output,
+                                                            *params, tiles, MTLSizeMake(32, lanes, 1), nullptr);
+            }
+        }
+    }
 #ifdef NEURALFORGE_METAL_BENCHMARK
     if (auto* probe = metal::EmbeddingProbe::active()) {
-        probe->dispatched();
+        probe->dispatched(metal::EmbeddingKernel::atomic);
     }
 #endif
     const auto grid = MTLSizeMake(params->width, params->tokens, 1);

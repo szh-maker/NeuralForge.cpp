@@ -76,16 +76,16 @@ class EngineBase {
 
     template<TrainingValue T>
     static constexpr bool supports_prepare_embedding = supports_embedding<T> && requires(
-        const Derived& engine, const Tensor<std::size_t>& ids, Tensor<std::size_t>& snapshot
+        const Derived& engine, const Tensor<std::size_t>& ids, EmbeddingSnapshot& snapshot
     ) {
-        { engine.prepare_embedding_ids_impl(ids, std::size_t{}, snapshot) } -> std::same_as<EngineResult<void>>;
+        { engine.prepare_embedding_ids_impl(ids, snapshot) } -> std::same_as<EngineResult<void>>;
     };
 
     template<TrainingValue T>
     static constexpr bool supports_embedding_backward = supports_storage<T> && supports_storage<std::size_t> && requires(
         const Derived& engine, const Tensor<std::size_t>& ids, const Tensor<T>& dy, Tensor<T>& output
     ) {
-        { engine.embedding_backward_impl(ids, dy, false, output) } -> std::same_as<EngineResult<void>>;
+        { engine.embedding_backward_impl(ids, dy, nullptr, output) } -> std::same_as<EngineResult<void>>;
     };
 
     template<typename T>
@@ -1078,11 +1078,11 @@ EngineResult<const Tensor<std::size_t>*> EngineBase<Derived, Context>::check_emb
     }
     const Tensor<std::size_t>* input;
     if constexpr (std::same_as<Ids, EmbeddingIds>) {
-        input = ids.ids_.get();
-        if (!input) {
+        if (!ids.snapshot_) {
             return std::unexpected(EngineError{EngineErrorCode::invalid_tensor});
         }
-        if (ids.vocab_size_ != weight.layout_.shape().dimensions()[0]) {
+        input = &ids.snapshot_->ids;
+        if (ids.snapshot_->vocab_size != weight.layout_.shape().dimensions()[0]) {
             return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
         }
     } else {
@@ -1107,14 +1107,18 @@ EngineResult<EmbeddingIds> EngineBase<Derived, Context>::prepare_embedding_ids(c
         return std::unexpected(status.error());
     }
     const auto rows = weight.layout_.shape().dimensions()[0];
-    auto snapshot = compute_matrix<std::size_t>(ids.layout_.shape(), [&](Tensor<std::size_t>& output) {
-        return derived().prepare_embedding_ids_impl(ids, rows, output);
-    });
-    if (!snapshot) {
-        return std::unexpected(snapshot.error());
+    auto output = allocate<std::size_t>(ids.layout_.shape());
+    if (!output) {
+        return std::unexpected(output.error());
+    }
+    EmbeddingSnapshot snapshot{std::move(*output), rows};
+    if (!ids.layout_.shape().empty()) {
+        if (auto status = derived().prepare_embedding_ids_impl(ids, snapshot); !status) {
+            return std::unexpected(status.error());
+        }
     }
     try {
-        return EmbeddingIds(std::make_shared<const Tensor<std::size_t>>(std::move(*snapshot)), rows);
+        return EmbeddingIds(std::make_shared<const EmbeddingSnapshot>(std::move(snapshot)));
     } catch (const std::bad_alloc&) {
         return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
     }
@@ -1160,7 +1164,11 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::embedding_backward(const T
         if ((*input)->layout_.shape().empty()) {
             return derived().zero_impl(output);
         }
-        return derived().embedding_backward_impl(**input, dy, std::same_as<Ids, EmbeddingIds>, output);
+        const EmbeddingSnapshot* snapshot = nullptr;
+        if constexpr (std::same_as<Ids, EmbeddingIds>) {
+            snapshot = ids.snapshot_.get();
+        }
+        return derived().embedding_backward_impl(**input, dy, snapshot, output);
     });
 }
 

@@ -32,6 +32,7 @@ int main() {
     test_lookup<float>(*gpu);
     test_transformer_input(*gpu);
     test_collisions<float>(*gpu);
+    test_mixed_groups(*gpu);
     test_special_values(*gpu);
     test_cached_validation(*gpu, take(neuralforge::GpuEngine::create(gpu->device())));
     test_invalid_ids(*gpu);

@@ -110,7 +110,7 @@ if(neuralforge_build_tests)
     neuralforge_add_test(gpu_adapter_link_test)
     target_link_libraries(gpu_adapter_link_test PRIVATE gpu_core_consumer neuralforge::gpu)
     # Dispatch, submission plans and buffer lifetimes can be checked without a Metal device.
-    foreach(test IN ITEMS metal_matmul_params_test metal_matmul_plan_test metal_command_schedule_test metal_buffer_cache_test)
+    foreach(test IN ITEMS metal_matmul_params_test metal_matmul_plan_test metal_embedding_plan_test metal_command_schedule_test metal_buffer_cache_test)
         neuralforge_add_test(${test})
         target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     endforeach()
