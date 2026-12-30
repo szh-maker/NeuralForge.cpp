@@ -203,16 +203,30 @@ ctest --test-dir build-metal-release -R '^(metal_)?(gelu|feed_forward)_test$' --
 
 ## Embedding 基准
 
-[`embedding_benchmark`](../../benchmarks/embedding_benchmark.cpp) 用相同的 ID、单精度参数和上游梯度对比 CPU 与 Metal。[Embedding](../components/embedding.md) 前向逐元素核对查表结果。反向复用计时前的训练记录，生成完整的 `[V,C]` 梯度，对照独立的双精度求和结果。未使用的行必须严格为零。
+[`embedding_benchmark`](../../benchmarks/embedding_benchmark.cpp) 用相同的 ID、单精度参数和上游梯度对比 CPU 与 Metal。[Embedding](../components/embedding.md) 前向逐元素核对查表结果。反向生成完整的 `[V,C]` 梯度，对照独立的双精度求和结果。未使用的行必须严格为零。
 
 ```sh
-cmake --build build-metal-release --target embedding_benchmark embedding_test metal_embedding_test
-ctest --test-dir build-metal-release -R '^(metal_)?embedding_test$' --output-on-failure
-./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input uniform --warmup 20 --iterations 31 --ops-per-sample 8
-./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input repeated --warmup 20 --iterations 31 --ops-per-sample 8
+cmake --build build-metal-release --target embedding_benchmark embedding_test metal_embedding_test metal_embedding_probe_test
+ctest --test-dir build-metal-release -R '^(metal_)?embedding_' --output-on-failure
+./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input uniform --ids both --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input repeated --ids both --warmup 20 --iterations 31 --ops-per-sample 8
 ```
 
-`uniform` 从整个词表中有放回抽样，`repeated` 将所有位置映射到最后一行，便于观察原子累加竞争。两种模式均使用种子 5489。每次非空 Metal 查表或反向都要同步检查 ID 越界标志，计时包含这部分等待。每个样本保留整组结果，反向至少需要 `4 × V × C × ops_per_sample` 字节存放输出。大词表可减小 `--ops-per-sample`。
+`--input uniform` 从整个词表中有放回抽样，`--input repeated` 将所有位置映射到最后一行，便于观察原子累加竞争。两种模式均使用种子 5489。每个样本保留整组结果，反向至少需要 `4 × V × C × ops_per_sample` 字节存放输出。大词表可减小 `--ops-per-sample`。
+
+`--ids both` 默认依次测量以下两种路径，也可以单独指定其中一种。
+
+- `checked` 直接传入原始 ID，前向和反向都检查取值。Metal 每次操作都要提交命令并等待读回越界标志。
+- `cached` 在计时前准备一次只读快照。前向复用快照，反向复用快照生成的训练记录。Metal 同组操作可以合并为一次提交。每个后端单独报告一次准备快照的耗时 `prepare_ids_ms`。实际训练若每批更换 ID，每批都要计入这项成本。
+
+| 列 | 口径 |
+| --- | --- |
+| `median_ms` | 每组墙钟耗时除以组内操作数，再取中位数 |
+| `gpu_ms` | 逐条累计命令缓冲区的 GPU 执行时间，按操作数摊销后取中位数。时间戳不可用时显示 `-` |
+| `wait_ms` | 宿主线程调用 `waitUntilCompleted` 的累计耗时，按操作数摊销后取中位数 |
+| `commits`、`waits` | 每个样本实际提交和等待的次数，保留整组计数 |
+
+GPU 执行和宿主等待可能重叠，两列不能相加。用 `--ops-per-sample 8` 看合并效果，用 `--ops-per-sample 1` 测单次调用延迟。两条路径使用相同的原子累加算法。计时统计排除预热、结果读回和数值校验。
 
 ## TransformerBlock 基准
 

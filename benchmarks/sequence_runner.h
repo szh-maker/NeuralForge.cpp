@@ -31,6 +31,7 @@ struct SequenceOptions {
     std::string_view kernel = "auto";
     std::string_view params_kernel = "auto";
     std::string_view input{};
+    std::string_view ids{};
     std::size_t threads = 1;
     Batch batch;
     std::size_t length = 128;
@@ -74,9 +75,11 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         usage += "\n       [--input standardized|uniform] (defaults to standardized)";
         options.input = "standardized";
     } else if (embedding) {
-        usage += "\n       [--vocab-size V] [--input uniform|repeated] (defaults to 4096, uniform)";
+        usage += "\n       [--vocab-size V] [--input uniform|repeated] (defaults to 4096, uniform)"
+                 "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)";
         options.vocab_size = 4096;
         options.input = "uniform";
+        options.ids = "both";
     }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -105,6 +108,9 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
             options.hidden_dim = number(value);
         } else if (embedding && arg == "--vocab-size") {
             options.vocab_size = number(value);
+        } else if (embedding && arg == "--ids") {
+            check(value == "checked" || value == "cached" || value == "both", usage.c_str());
+            options.ids = value;
         } else if ((block || embedding) && arg == "--input") {
             check(value == "uniform" || value == (block ? "standardized" : "repeated"), usage.c_str());
             options.input = value;
@@ -208,14 +214,18 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     if (!options.input.empty()) {
         std::printf("  input=%.*s", static_cast<int>(options.input.size()), options.input.data());
     }
+    if (!options.ids.empty()) {
+        std::printf("  ids=%.*s", static_cast<int>(options.ids.size()), options.ids.data());
+    }
     if (show_kernel) {
         std::printf("  kernel=%.*s (forward/dX)  params_kernel=%.*s (dgamma/dbeta)",
                     static_cast<int>(options.kernel.size()), options.kernel.data(),
                     static_cast<int>(options.params_kernel.size()), options.params_kernel.data());
     }
     std::putchar('\n');
-    std::printf("backend operation     mean_ms   median_ms      min_ms    max_abs%s%s\n",
-                options.layout.empty() ? "" : " layout", show_kernel ? "      kernel params_kernel      gpu_ms" : "");
+    std::printf("backend operation     mean_ms   median_ms      min_ms    max_abs%s%s%s\n",
+                options.layout.empty() ? "" : " layout", show_kernel ? "      kernel params_kernel      gpu_ms" : "",
+                options.ids.empty() ? "" : "     ids      gpu_ms     wait_ms commits waits");
     const auto run = [&](const auto& engine) {
         if (options.layout != "all") {
             data.run(engine, options);

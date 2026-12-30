@@ -3,9 +3,12 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <memory>
 #include <span>
 #include <type_traits>
+#include <utility>
 
+#include <neuralforge/core/context.h>
 #include <neuralforge/core/device.h>
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
@@ -13,6 +16,27 @@
 #include <neuralforge/engine/tensor.h>
 
 namespace neuralforge {
+
+// 一次校验后的独立快照。副本共享只读存储，不公开可复制成可写别名的 Tensor。
+class EmbeddingIds final {
+public:
+    EmbeddingIds(const EmbeddingIds&) noexcept = default;
+    EmbeddingIds(EmbeddingIds&&) noexcept = default;
+    EmbeddingIds& operator=(const EmbeddingIds&) noexcept = default;
+    EmbeddingIds& operator=(EmbeddingIds&&) noexcept = default;
+
+private:
+    template<typename Derived, DeviceContext Context>
+    friend class detail::EngineBase;
+
+    EmbeddingIds(std::shared_ptr<const Tensor<std::size_t>> ids, std::size_t vocab_size) noexcept;
+
+    std::shared_ptr<const Tensor<std::size_t>> ids_;
+    std::size_t vocab_size_;
+};
+
+inline EmbeddingIds::EmbeddingIds(std::shared_ptr<const Tensor<std::size_t>> ids, std::size_t vocab_size) noexcept
+    : ids_(std::move(ids)), vocab_size_(vocab_size) {}
 
 // 每行缓存 C 个标准化特征和一个标准差倒数，反向无需再次读取原始输入。
 template<TrainingValue T>
@@ -48,6 +72,9 @@ concept Engine = std::is_object_v<E> && std::is_object_v<T> && std::same_as<T, s
     };
 
 namespace detail {
+
+template<typename Ids>
+concept EmbeddingInput = std::same_as<Ids, Tensor<std::size_t>> || std::same_as<Ids, EmbeddingIds>;
 
 // 跨组件复用的单项能力。只依赖计算原语的算法可以接受不提供完整读写接口的实现。
 template<typename E, typename T>

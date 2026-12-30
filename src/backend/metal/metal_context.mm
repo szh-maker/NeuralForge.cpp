@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <ratio>
 #include <span>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "command_schedule.h"
 #include "matmul_plan.h"
 #ifdef NEURALFORGE_METAL_BENCHMARK
+#include "embedding_probe.h"
 #include "layer_norm_probe.h"
 #include "matmul_probe.h"
 #endif
@@ -100,9 +102,11 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult gather_columns(
         State& state, BufferView input, std::span<const std::size_t> indices, std::size_t element_bytes, Buffer& output
     );
-    [[nodiscard]] static ComputeResult embedding_f32(State& state, BufferView weight, BufferView ids, Buffer& output);
+    [[nodiscard]] static ComputeResult embedding_f32(
+        State& state, BufferView weight, BufferView ids, bool validated, Buffer& output
+    );
     [[nodiscard]] static ComputeResult embedding_backward_f32(
-        State& state, BufferView ids, BufferView dy, std::size_t vocab_size, Buffer& output
+        State& state, BufferView ids, BufferView dy, std::size_t vocab_size, bool validated, Buffer& output
     );
     [[nodiscard]] static ComputeResult matmul_f32(State& state, BufferView left, BufferView right, Buffer& output);
     [[nodiscard]] static ComputeResult batched_matmul_f32(
@@ -154,7 +158,7 @@ struct GpuContext::State {
 
     [[nodiscard]] id<MTLComputePipelineState> pipeline_for(NSString* name, bool simdgroup = false);
 
-    enum class Dispatch { standard, checked, checked_clear_output };
+    enum class Dispatch { standard, checked, clear_output, checked_clear_output };
     template<Dispatch Mode = Dispatch::standard, typename Params>
     [[nodiscard]] ComputeResult encode(
         id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
@@ -257,21 +261,33 @@ void GpuContext::State::Commands::submit() noexcept {
     if (auto* probe = metal::MatmulProbe::active(); probe && !deferred) {
         probe->submitted();
     }
+    if (auto* probe = metal::EmbeddingProbe::active(); probe && !deferred) {
+        probe->submitted();
+    }
 #endif
     command = nil;
     units = 0;
 }
 
 void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexcept {
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    auto* embedding = deferred ? nullptr : metal::EmbeddingProbe::active();
+    double wait_ms = 0.;
+#endif
     if (wait) {
 #ifdef NEURALFORGE_METAL_BENCHMARK
         auto* profile = deferred ? nullptr : metal::MatmulProbe::profile();
-        const auto start = profile_start(profile);
+        const bool measure = profile || (embedding && embedding->measuring());
+        const auto start = measure ? ProfileClock::now() : ProfileClock::time_point{};
 #endif
         [buffer waitUntilCompleted];
 #ifdef NEURALFORGE_METAL_BENCHMARK
-        if (profile) {
-            profile->wait += ProfileClock::now() - start;
+        if (measure) {
+            const auto elapsed = ProfileClock::now() - start;
+            if (profile) {
+                profile->wait += elapsed;
+            }
+            wait_ms = std::chrono::duration<double, std::milli>(elapsed).count();
         }
 #endif
     }
@@ -284,7 +300,7 @@ void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexce
 #ifdef NEURALFORGE_METAL_BENCHMARK
     auto* matmul = metal::MatmulProbe::active();
     auto* layer_norm = metal::LayerNormProbe::active();
-    if (!deferred && (matmul || layer_norm)) {
+    if (!deferred && (matmul || layer_norm || embedding)) {
         double start = 0, end = 0;
         if (@available(macOS 10.15, *)) {
             start = buffer.GPUStartTime;
@@ -295,6 +311,9 @@ void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexce
         }
         if (layer_norm) {
             layer_norm->completed(start, end);
+        }
+        if (embedding) {
+            embedding->completed(start, end, wait, wait_ms);
         }
     }
 #endif
@@ -659,7 +678,7 @@ GpuContext::ComputeResult GpuContext::State::encode(
     id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
     const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra, Buffer* saved
 ) {
-    constexpr bool check_values = Mode != Dispatch::standard;
+    constexpr bool check_values = Mode == Dispatch::checked || Mode == Dispatch::checked_clear_output;
     // 每次提交独占校验标记，避免同一上下文并发调用时互相覆盖。
     std::uint32_t invalid{};
     BufferHandle error_flag;
@@ -685,7 +704,7 @@ GpuContext::ComputeResult GpuContext::State::encode(
     if (!commands.command) {
         commands.command = [queue commandBuffer];
     }
-    if constexpr (Mode == Dispatch::checked_clear_output) {
+    if constexpr (Mode == Dispatch::clear_output || Mode == Dispatch::checked_clear_output) {
         // 在同一命令中清零独立输出后再做原子累加。缓存回收的缓冲区可能仍有旧值。
         id<MTLBlitCommandEncoder> clear = [commands.command blitCommandEncoder];
         if (!clear) {
@@ -766,24 +785,42 @@ GpuContext::ComputeResult GpuContext::State::gather_columns(
     }
 }
 
-GpuContext::ComputeResult GpuContext::State::embedding_f32(State& state, BufferView weight, BufferView ids, Buffer& output) {
+GpuContext::ComputeResult GpuContext::State::embedding_f32(
+    State& state, BufferView weight, BufferView ids, bool validated, Buffer& output
+) {
     const auto params = metal::embedding_params(weight.layout, ids.layout, weight.layout.shape().dimensions()[0]);
     if (!params) {
         return std::unexpected(ComputeError::size_overflow);
     }
-    return state.dispatch<Dispatch::checked>(@"embedding_f32", weight.buffer, &ids.buffer, output, *params,
-                                             MTLSizeMake(params->width, params->tokens, 1));
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (auto* probe = metal::EmbeddingProbe::active()) {
+        probe->dispatched();
+    }
+#endif
+    const auto grid = MTLSizeMake(params->width, params->tokens, 1);
+    if (validated) {
+        return state.dispatch(@"embedding_cached_f32", weight.buffer, &ids.buffer, output, *params, grid);
+    }
+    return state.dispatch<Dispatch::checked>(@"embedding_f32", weight.buffer, &ids.buffer, output, *params, grid);
 }
 
 GpuContext::ComputeResult GpuContext::State::embedding_backward_f32(
-    State& state, BufferView ids, BufferView dy, std::size_t vocab_size, Buffer& output
+    State& state, BufferView ids, BufferView dy, std::size_t vocab_size, bool validated, Buffer& output
 ) {
     const auto params = metal::embedding_params(dy.layout, ids.layout, vocab_size);
     if (!params) {
         return std::unexpected(ComputeError::size_overflow);
     }
-    return state.dispatch<Dispatch::checked_clear_output>(@"embedding_backward_f32", dy.buffer, &ids.buffer, output, *params,
-                                                          MTLSizeMake(params->width, params->tokens, 1));
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (auto* probe = metal::EmbeddingProbe::active()) {
+        probe->dispatched();
+    }
+#endif
+    const auto grid = MTLSizeMake(params->width, params->tokens, 1);
+    if (validated) {
+        return state.dispatch<Dispatch::clear_output>(@"embedding_backward_cached_f32", dy.buffer, &ids.buffer, output, *params, grid);
+    }
+    return state.dispatch<Dispatch::checked_clear_output>(@"embedding_backward_f32", dy.buffer, &ids.buffer, output, *params, grid);
 }
 
 // bias 与 bias_relu 共用相同入口，激活标记由 MatmulBiasParams 传入。

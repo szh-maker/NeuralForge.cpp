@@ -2,17 +2,22 @@
 #include "sequence_runner.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <random>
+#include <ratio>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
+#include <backend/metal/embedding_probe.h>
+#include <neuralforge/core/device.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/embedding.h>
@@ -60,6 +65,39 @@ Data make_data(const SequenceOptions& options, const Shape& shape) {
     return data;
 }
 
+template<typename Engine, typename Operation, typename Verify>
+void measure_embedding(
+    const Engine& engine, const benchmark::Samples& samples, const char* mode, const char* name,
+    const Operation& compute, const Verify& verify
+) {
+    const auto backend = engine.device().backend;
+    std::vector<double> gpu_samples, wait_samples;
+    std::optional<detail::metal::EmbeddingProbe> probe;
+    if (backend == BackendKind::metal) {
+        gpu_samples.resize(samples.iterations);
+        wait_samples.resize(samples.iterations);
+        probe.emplace(samples.warmup, samples.operations, gpu_samples, wait_samples);
+    }
+    const auto [stats, error] = benchmark::measure_tensor(engine, samples, compute, verify, "Embedding operation failed");
+    benchmark::print_sequence(backend, name, stats, error);
+    std::printf(" %7s", mode);
+    if (!probe) {
+        std::printf(" %11s %11s %7s %5s\n", "-", "-", "-", "-");
+        return;
+    }
+    check(probe->complete(), "Inconsistent Metal embedding samples");
+    // GPU 执行与宿主等待可能重叠。两列分别按每个样本的操作数摊销，提交和等待次数保留整组计数。
+    const auto gpu = benchmark::summarize(gpu_samples, samples.operations);
+    const auto wait = benchmark::summarize(wait_samples, samples.operations);
+    check(wait.has_value(), "Invalid Metal wait samples");
+    if (gpu) {
+        std::printf(" %11.6f", gpu->median_ms);
+    } else {
+        std::printf(" %11s", "-");
+    }
+    std::printf(" %11.6f %7zu %5zu\n", wait->median_ms, probe->commits_per_sample(), probe->waits_per_sample());
+}
+
 template<typename Engine>
 void Data::run(const Engine& engine, const SequenceOptions& options) const {
     const auto width = options.width;
@@ -82,18 +120,12 @@ void Data::run(const Engine& engine, const SequenceOptions& options) const {
         check(result.layout().shape() == shape, "Wrong embedding result shape");
         check(engine.read(result, std::span{host}.first(shape.numel())).has_value(), "Cannot read embedding result");
     };
-    const auto verify = [&](const Tensor<float>& result) {
+    const auto verify_forward = [&](const Tensor<float>& result) {
         read(result, output);
         check(std::equal(expected.begin(), expected.end(), host.begin()), "Embedding lookup mismatch");
         return 0.;
     };
-    const auto forward = [&] { return layer.forward(engine, input); };
-    benchmark::measure_sequence(engine, options, "forward", forward, verify);
-
-    const auto pass = take(layer.forward_train(engine, input), "Cannot prepare embedding backward pass");
-    verify(pass.output);
-    const auto backward = [&] { return layer.backward(engine, pass, upstream); };
-    benchmark::measure_sequence(engine, options, "backward", backward, [&](const auto& result) {
+    const auto verify_backward = [&](const Tensor<float>& result) {
         read(result, table);
         double maximum = 0.;
         for (std::size_t id = 0; id < options.vocab_size; ++id) {
@@ -111,7 +143,29 @@ void Data::run(const Engine& engine, const SequenceOptions& options) const {
             }
         }
         return maximum;
-    });
+    };
+
+    if (options.ids != "cached") {
+        // 直接使用原始 ID，前向和反向均重新检查其取值。
+        const auto forward = [&] { return layer.forward(engine, input); };
+        const auto backward = [&] { return engine.embedding_backward(weight, input, upstream); };
+        measure_embedding(engine, options.samples, "checked", "forward", forward, verify_forward);
+        measure_embedding(engine, options.samples, "checked", "backward", backward, verify_backward);
+    }
+    if (options.ids != "checked") {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto prepared = take(engine.prepare_embedding_ids(weight, input), "Cannot prepare embedding IDs");
+        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start);
+        const auto forward = [&] { return layer.forward(engine, prepared); };
+        measure_embedding(engine, options.samples, "cached", "forward", forward, verify_forward);
+        const auto pass = take(layer.forward_train(engine, prepared), "Cannot prepare embedding backward pass");
+        verify_forward(pass.output);
+        const auto backward = [&] { return layer.backward(engine, pass, upstream); };
+        measure_embedding(engine, options.samples, "cached", "backward", backward, verify_backward);
+        std::printf("  %s prepare_ids_ms=%.6f (once, excluded from cached timings)\n",
+                    engine.device().backend == BackendKind::cpu ? "cpu" : "metal", elapsed.count());
+    }
 }
 
 } // namespace

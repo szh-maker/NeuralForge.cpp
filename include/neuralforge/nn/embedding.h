@@ -22,18 +22,18 @@ namespace neuralforge {
 
 namespace detail {
 
-template<typename E, typename T>
-concept EmbeddingForward = requires(const E& engine, const Tensor<T>& weight, const Tensor<std::size_t>& ids) {
+template<typename E, typename T, typename Ids = Tensor<std::size_t>>
+concept EmbeddingForward = requires(const E& engine, const Tensor<T>& weight, const Ids& ids) {
     { engine.embedding(weight, ids) } -> std::same_as<EngineResult<Tensor<T>>>;
 };
 
 template<typename E, typename T>
-concept EmbeddingTrain = EmbeddingForward<E, T> && requires(const E& engine, const Tensor<std::size_t>& ids) {
-    { engine.clone(ids) } -> std::same_as<EngineResult<Tensor<std::size_t>>>;
+concept EmbeddingTrain = EmbeddingForward<E, T, EmbeddingIds> && requires(const E& engine, const Tensor<T>& weight, const Tensor<std::size_t>& ids) {
+    { engine.prepare_embedding_ids(weight, ids) } -> std::same_as<EngineResult<EmbeddingIds>>;
 };
 
 template<typename E, typename T>
-concept EmbeddingBackward = requires(const E& engine, const Tensor<T>& weight, const Tensor<std::size_t>& ids, const Tensor<T>& dy) {
+concept EmbeddingBackward = requires(const E& engine, const Tensor<T>& weight, const EmbeddingIds& ids, const Tensor<T>& dy) {
     { engine.embedding_backward(weight, ids, dy) } -> std::same_as<EngineResult<Tensor<T>>>;
 };
 
@@ -56,9 +56,9 @@ public:
 
     private:
         friend class Embedding;
-        TrainingPass(Tensor<T> result, Tensor<std::size_t> ids, std::shared_ptr<const Tensor<T>> owner) noexcept;
+        TrainingPass(Tensor<T> result, EmbeddingIds ids, std::shared_ptr<const Tensor<T>> owner) noexcept;
 
-        Tensor<std::size_t> ids_;
+        EmbeddingIds ids_;
         std::shared_ptr<const Tensor<T>> owner_;
     };
 
@@ -81,12 +81,17 @@ public:
     requires detail::CreatesZeros<Engine, T> && detail::ChecksMatrix<Engine, T>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
-    template<detail::EmbeddingForward<T> Engine>
-    [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<std::size_t>& ids) const;
+    template<typename Engine, detail::EmbeddingInput Ids>
+    requires detail::EmbeddingForward<Engine, T, Ids>
+    [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Ids& ids) const;
 
     // 记录保存 ID 快照。调用方可以复用输入缓冲区，也可以移走 output。
     template<detail::EmbeddingTrain<T> Engine>
     [[nodiscard]] EngineResult<TrainingPass> forward_train(const Engine& engine, const Tensor<std::size_t>& ids) const;
+
+    // 直接复用已校验的 ID，无需再次复制或读取原始张量。
+    template<detail::EmbeddingForward<T, EmbeddingIds> Engine>
+    [[nodiscard]] EngineResult<TrainingPass> forward_train(const Engine& engine, const EmbeddingIds& ids) const;
 
     // ID 为离散输入，仅返回 [V,C] 的权重梯度。重复 ID 对应的梯度相加，未使用的行为零。
     template<detail::EmbeddingBackward<T> Engine>
@@ -99,7 +104,7 @@ private:
 };
 
 template<TrainingValue T>
-Embedding<T>::TrainingPass::TrainingPass(Tensor<T> result, Tensor<std::size_t> ids, std::shared_ptr<const Tensor<T>> owner) noexcept
+Embedding<T>::TrainingPass::TrainingPass(Tensor<T> result, EmbeddingIds ids, std::shared_ptr<const Tensor<T>> owner) noexcept
     : output(std::move(result)), ids_(std::move(ids)), owner_(std::move(owner)) {}
 
 template<TrainingValue T>
@@ -179,8 +184,9 @@ auto Embedding<T>::make_parameters(const Engine& engine) const -> EngineResult<P
 }
 
 template<TrainingValue T>
-template<detail::EmbeddingForward<T> Engine>
-EngineResult<Tensor<T>> Embedding<T>::forward(const Engine& engine, const Tensor<std::size_t>& ids) const {
+template<typename Engine, detail::EmbeddingInput Ids>
+requires detail::EmbeddingForward<Engine, T, Ids>
+EngineResult<Tensor<T>> Embedding<T>::forward(const Engine& engine, const Ids& ids) const {
     if (!weight_) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
     }
@@ -190,15 +196,24 @@ EngineResult<Tensor<T>> Embedding<T>::forward(const Engine& engine, const Tensor
 template<TrainingValue T>
 template<detail::EmbeddingTrain<T> Engine>
 auto Embedding<T>::forward_train(const Engine& engine, const Tensor<std::size_t>& ids) const -> EngineResult<TrainingPass> {
+    if (!weight_) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    auto snapshot = engine.prepare_embedding_ids(*weight_, ids);
+    if (!snapshot) {
+        return std::unexpected(snapshot.error());
+    }
+    return forward_train(engine, *snapshot);
+}
+
+template<TrainingValue T>
+template<detail::EmbeddingForward<T, EmbeddingIds> Engine>
+auto Embedding<T>::forward_train(const Engine& engine, const EmbeddingIds& ids) const -> EngineResult<TrainingPass> {
     auto result = forward(engine, ids);
     if (!result) {
         return std::unexpected(result.error());
     }
-    auto snapshot = engine.clone(ids);
-    if (!snapshot) {
-        return std::unexpected(snapshot.error());
-    }
-    return TrainingPass(std::move(*result), std::move(*snapshot), weight_);
+    return TrainingPass(std::move(*result), ids, weight_);
 }
 
 template<TrainingValue T>

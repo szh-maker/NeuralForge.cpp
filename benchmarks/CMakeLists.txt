@@ -7,6 +7,7 @@ foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_bench
 endforeach()
 target_include_directories(matmul_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_include_directories(layer_norm_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_include_directories(embedding_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 if(NEURALFORGE_ENABLE_METAL)
     target_compile_definitions(neuralforge_metal PRIVATE NEURALFORGE_METAL_BENCHMARK=1)
 endif()
@@ -122,23 +123,48 @@ if(neuralforge_build_tests)
 
     set(embedding_args --batch 2 --seq-len 65 --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
     add_test(NAME embedding_benchmark_cpu COMMAND embedding_benchmark --threads 2 ${embedding_args})
-    set_tests_properties(embedding_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
-        "batch=2 +seq_len=65 +features=17 +vocab_size=37 +input=uniform[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    set(embedding_row " +[^\r\n]*")
+    set(cpu_counts " +- +- +- +-[\r\n]+")
+    string(CONCAT embedding_cpu_output
+        "batch=2 +seq_len=65 +features=17 +vocab_size=37 +input=uniform +ids=both[\r\n]+"
+        "[^\r\n]*ids +gpu_ms +wait_ms +commits +waits[\r\n]+"
+        "cpu +forward${embedding_row}checked${cpu_counts}cpu +backward${embedding_row}checked${cpu_counts}"
+        "cpu +forward${embedding_row}cached${cpu_counts}cpu +backward${embedding_row}cached${cpu_counts} +cpu prepare_ids_ms=")
+    set_tests_properties(embedding_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION "${embedding_cpu_output}")
     add_test(NAME embedding_benchmark_repeated COMMAND embedding_benchmark --input repeated ${embedding_args})
+    add_test(NAME embedding_benchmark_checked COMMAND embedding_benchmark --ids checked ${embedding_args})
+    set_tests_properties(embedding_benchmark_checked PROPERTIES PASS_REGULAR_EXPRESSION "cpu +backward${embedding_row}checked"
+        FAIL_REGULAR_EXPRESSION "cached|prepare_ids_ms")
+    add_test(NAME embedding_benchmark_cached COMMAND embedding_benchmark --ids cached --input repeated ${embedding_args})
+    set_tests_properties(embedding_benchmark_cached PROPERTIES PASS_REGULAR_EXPRESSION "cpu +backward${embedding_row}cached"
+        FAIL_REGULAR_EXPRESSION "checked")
     add_test(NAME embedding_benchmark_single COMMAND embedding_benchmark --batch 1 --seq-len 1 --features 1 --vocab-size 1 --iterations 1 --warmup 0)
     add_test(NAME embedding_benchmark_invalid_vocab COMMAND embedding_benchmark --vocab-size 0)
     add_test(NAME embedding_benchmark_invalid_batch COMMAND embedding_benchmark --batch 2x3)
     add_test(NAME embedding_benchmark_invalid_input COMMAND embedding_benchmark --input standardized)
+    add_test(NAME embedding_benchmark_invalid_ids COMMAND embedding_benchmark --ids unchecked)
+    add_test(NAME transformer_block_benchmark_invalid_ids COMMAND transformer_block_benchmark --ids cached)
     add_test(NAME embedding_benchmark_table_overflow COMMAND embedding_benchmark --vocab-size 4294967296 --features 4294967296)
     add_test(NAME embedding_benchmark_group_overflow COMMAND embedding_benchmark
         --batch 1 --seq-len 1 --features 1024 --vocab-size 4096 --ops-per-sample 1099511627776)
     add_test(NAME transformer_block_benchmark_invalid_vocab COMMAND transformer_block_benchmark --vocab-size 1024)
     set_tests_properties(embedding_benchmark_invalid_vocab embedding_benchmark_invalid_batch embedding_benchmark_invalid_input
+        embedding_benchmark_invalid_ids transformer_block_benchmark_invalid_ids
         embedding_benchmark_table_overflow embedding_benchmark_group_overflow transformer_block_benchmark_invalid_vocab PROPERTIES WILL_FAIL TRUE)
     if(NEURALFORGE_ENABLE_METAL)
         add_test(NAME embedding_benchmark_metal COMMAND embedding_benchmark --backend both ${embedding_args})
         add_test(NAME embedding_benchmark_metal_repeated COMMAND embedding_benchmark --backend metal --input repeated ${embedding_args})
-        set_tests_properties(embedding_benchmark_metal embedding_benchmark_metal_repeated PROPERTIES SKIP_RETURN_CODE 77)
+        set(embedding_times " +(-|[0-9.]+) +[0-9.]+")
+        string(CONCAT embedding_metal_output
+            "metal +forward${embedding_row}checked${embedding_times} +3 +3[\r\n]+"
+            "metal +backward${embedding_row}checked${embedding_times} +3 +3[\r\n]+"
+            "metal +forward${embedding_row}cached${embedding_times} +1 +1[\r\n]+"
+            "metal +backward${embedding_row}cached${embedding_times} +1 +1[\r\n]+ +metal prepare_ids_ms=")
+        set_tests_properties(embedding_benchmark_metal embedding_benchmark_metal_repeated PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${embedding_metal_output}")
+        add_test(NAME embedding_benchmark_metal_single COMMAND embedding_benchmark --backend metal --ids both
+            --batch 1 --seq-len 3 --features 5 --vocab-size 2 --iterations 2 --warmup 0)
+        set_tests_properties(embedding_benchmark_metal_single PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     set(layer_norm_args --batch 2 --seq-len 65 --features 257 --warmup 1 --iterations 2 --ops-per-sample 3)
@@ -173,7 +199,7 @@ if(neuralforge_build_tests)
             layer_norm_benchmark_metal_combinations PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    foreach(target IN ITEMS metal_matmul_probe_test metal_layer_norm_probe_test)
+    foreach(target IN ITEMS metal_matmul_probe_test metal_layer_norm_probe_test metal_embedding_probe_test)
         add_executable(${target} ../tests/${target}.cpp)
         target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
         target_link_libraries(${target} PRIVATE neuralforge::neuralforge)

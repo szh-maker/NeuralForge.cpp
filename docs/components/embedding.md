@@ -1,6 +1,6 @@
 # Embedding
 
-[Embedding<T>](../../include/neuralforge/nn/embedding.h) 将连续的整数 ID 张量映射为向量序列。词嵌入和可学习的绝对位置嵌入各建一张表。两张表的特征宽度相同，行数分别由词表大小和最大位置数决定。
+[`Embedding<T>`](../../include/neuralforge/nn/embedding.h) 将连续的整数 ID 张量映射为向量序列。词嵌入和可学习的绝对位置嵌入各建一张表。两张表的特征宽度相同，行数分别由词表大小和最大位置数决定。
 
 | 数据 | 形状 | 含义 |
 | --- | --- | --- |
@@ -45,7 +45,21 @@ EngineResult<Tensor<float>> embed_input(
 
 - `Embedding<float>::create(engine, V, C, rng)` 按 `Normal{0., 0.02}` 初始化。可以传入同一个随机数生成器依次创建两张表。也可以用 `create(engine, weight)` 共享已有连续矩阵。
 - `make_parameters(engine)` 返回单元素数组，参数值与层共享，梯度缓冲独立。复制层共享同一张表。创建词表和位置表时分别调用 `create`。
-- 训练时两张表分别调用 `forward_train`。每条记录保存独立的 ID 快照，因此可复用输入缓冲、移走输出并原地相加。两张表的 `backward` 接收各自的记录和同一个块输入梯度 `dx`，返回各自的权重梯度。完整用例见[联合测试](../../tests/embedding_checks.h)。
+- 训练时两张表分别调用 `forward_train`。训练记录持有 ID 快照，因此可复用输入缓冲、移走输出并原地相加。两张表的 `backward` 接收各自的记录和同一个块输入梯度 `dx`，返回各自的权重梯度。完整用例见[联合测试](../../tests/embedding_checks.h)。
+
+## 复用已校验的 ID
+
+`forward(engine, ids)` 和 `engine.embedding_backward(weight, ids, dy)` 每次检查原始 ID。训练时，`forward_train(engine, ids)` 自动准备一次独立的 [EmbeddingIds](../../include/neuralforge/engine/engine.h) 快照，前向和反向共用它。原始张量后续被改写也不会影响训练记录。
+
+位置 ID 等固定输入可以在循环外准备一次，再将快照传给 `forward` 或 `forward_train`。使用新 ID 时需要重新准备。快照的副本共享只读数据，同一引擎上下文内行数相同的表可以复用它，列数可以不同。跨上下文返回 `device_mismatch`，词表行数不匹配返回 `invalid_argument`。
+
+```cpp
+auto prepared = engine.prepare_embedding_ids(positions.weight(), position_ids);
+if (!prepared) {
+    return std::unexpected(prepared.error());
+}
+auto p = positions.forward(engine, *prepared);
+```
 
 ## 边界与后端
 
@@ -53,4 +67,6 @@ V 和 C 必须为正。B 或 T 为零时保留输出的空形状，权重梯度�
 
 [CPU 引擎](../../include/neuralforge/engine/cpu_engine.h) 按 ID 将位置分组，不同任务负责不同的权重行。同一行按输入顺序累加。`f16` 使用 `float` 累加，写回时转换一次。
 
-[Metal 内核](../../src/backend/metal/embedding.metal) 支持 `float`。查表前按 64 位无符号整数检查 ID。反向在同一命令缓冲区内先清零输出，再按位比较并交换来原子累加。相同 ID 的加法顺序可能变化，浮点结果末位也可能变化。非空调用结束时同步读取越界标志。可用 [Embedding 基准](../development/testing-and-performance.md#embedding-基准) 对比均匀抽样与所有位置共享同一 ID 的情况。
+[Metal 内核](../../src/backend/metal/embedding.metal) 支持 `float`。原始 ID 路径在设备端检查 64 位 ID 并同步读取越界标志。准备快照会在宿主端访问共享存储并检查复制后的值，可能等待当前批次此前的命令。把准备步骤放在 `with_command_batch` 外，批次中的快照调用即可合并提交。单独调用仍遵守引擎的同步语义。
+
+两条路径的反向都在同一命令缓冲区内先清零输出，再通过比较并交换实现原子累加。相同 ID 的加法顺序可能变化，浮点结果末位也可能变化。可用 [Embedding 基准](../development/testing-and-performance.md#embedding-基准) 对比两条路径的 GPU 时间和宿主等待。
