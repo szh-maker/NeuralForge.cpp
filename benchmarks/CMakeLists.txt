@@ -1,4 +1,4 @@
-set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark)
+set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark)
 foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
@@ -19,9 +19,13 @@ if(neuralforge_build_tests)
 
     set(causal_args --batch 2x3 --seq-len 65 --head-dim 7 --warmup 1 --iterations 2 --ops-per-sample 3)
     foreach(target IN LISTS attention_benchmarks)
+        set(dimensions "batch=2 +heads=3 +seq_len=65 +head_dim=7")
+        if(target STREQUAL "transformer_block_benchmark")
+            string(APPEND dimensions " +hidden_dim=84 +input=standardized")
+        endif()
         add_test(NAME ${target}_cpu COMMAND ${target} --threads 2 ${causal_args})
         set_tests_properties(${target}_cpu PROPERTIES PASS_REGULAR_EXPRESSION
-            "batch=2 +heads=3 +seq_len=65 +head_dim=7[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+            "${dimensions}[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
         add_test(NAME ${target}_single COMMAND ${target} --batch 1x1 --seq-len 1 --iterations 1 --warmup 0)
         add_test(NAME ${target}_invalid_batch COMMAND ${target} --batch 2)
         add_test(NAME ${target}_invalid_length COMMAND ${target} --seq-len 0)
@@ -54,8 +58,38 @@ if(neuralforge_build_tests)
     add_test(NAME multi_head_attention_benchmark_weight_overflow COMMAND multi_head_attention_benchmark
         --batch 1x1 --seq-len 1 --head-dim 4294967296)
     add_test(NAME multi_head_attention_benchmark_invalid_layout COMMAND multi_head_attention_benchmark --layout packed)
+    add_test(NAME multi_head_attention_benchmark_invalid_hidden COMMAND multi_head_attention_benchmark --hidden-dim 7)
     set_tests_properties(multi_head_attention_benchmark_weight_overflow multi_head_attention_benchmark_invalid_layout
-        PROPERTIES WILL_FAIL TRUE)
+        multi_head_attention_benchmark_invalid_hidden PROPERTIES WILL_FAIL TRUE)
+
+    add_test(NAME transformer_block_benchmark_hidden COMMAND transformer_block_benchmark --hidden-dim 67 --input uniform ${causal_args})
+    set_tests_properties(transformer_block_benchmark_hidden PROPERTIES PASS_REGULAR_EXPRESSION
+        "head_dim=7 +hidden_dim=67 +input=uniform[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME transformer_block_benchmark_invalid_input COMMAND transformer_block_benchmark --input unknown)
+    add_test(NAME feed_forward_benchmark_invalid_input COMMAND feed_forward_benchmark --input uniform)
+    set_tests_properties(transformer_block_benchmark_invalid_input feed_forward_benchmark_invalid_input PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME transformer_block_benchmark_narrow COMMAND transformer_block_benchmark
+        --batch 2x1 --seq-len 128 --head-dim 3 --iterations 1 --warmup 0)
+    add_test(NAME transformer_block_benchmark_invalid_hidden COMMAND transformer_block_benchmark --hidden-dim 0)
+    add_test(NAME transformer_block_benchmark_invalid_features COMMAND transformer_block_benchmark --features 7)
+    add_test(NAME transformer_block_benchmark_invalid_layout COMMAND transformer_block_benchmark --layout packed)
+    add_test(NAME transformer_block_benchmark_invalid_kernel COMMAND transformer_block_benchmark --kernel auto)
+    add_test(NAME transformer_block_benchmark_invalid_params_kernel COMMAND transformer_block_benchmark --params-kernel auto)
+    add_test(NAME transformer_block_benchmark_embed_overflow COMMAND transformer_block_benchmark
+        --batch 1x2 --head-dim 9223372036854775808)
+    add_test(NAME transformer_block_benchmark_default_overflow COMMAND transformer_block_benchmark
+        --batch 1x2 --head-dim 2305843009213693952)
+    add_test(NAME transformer_block_benchmark_weight_overflow COMMAND transformer_block_benchmark
+        --batch 1x2 --seq-len 1 --head-dim 2147483648 --hidden-dim 1)
+    add_test(NAME transformer_block_benchmark_hidden_overflow COMMAND transformer_block_benchmark
+        --batch 1x1 --seq-len 2 --head-dim 1 --hidden-dim 9223372036854775808)
+    add_test(NAME transformer_block_benchmark_gradient_overflow COMMAND transformer_block_benchmark
+        --batch 1x1 --seq-len 1 --head-dim 1024 --ops-per-sample 549755813888)
+    set_tests_properties(transformer_block_benchmark_invalid_hidden transformer_block_benchmark_invalid_features
+        transformer_block_benchmark_invalid_layout transformer_block_benchmark_invalid_kernel
+        transformer_block_benchmark_invalid_params_kernel transformer_block_benchmark_embed_overflow transformer_block_benchmark_default_overflow
+        transformer_block_benchmark_weight_overflow transformer_block_benchmark_hidden_overflow
+        transformer_block_benchmark_gradient_overflow PROPERTIES WILL_FAIL TRUE)
 
     set(feed_forward_args --batch 2 --seq-len 65 --features 17 --hidden-dim 67 --warmup 1 --iterations 2 --ops-per-sample 3)
     add_test(NAME feed_forward_benchmark_cpu COMMAND feed_forward_benchmark --threads 2 ${feed_forward_args})

@@ -4,14 +4,14 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、[GELU 与 FeedForward](../components/feed-forward.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、[GELU 与 FeedForward](../components/feed-forward.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [TransformerBlock](../components/transformer-block.md) 组合两个归一化层、因果多头注意力和前馈层，负责残差连接和训练记录。[Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
 | L0 基础支持 | 数值 traits、错误类型、断言、[CPU 任务调度](../../include/neuralforge/backend/cpu/cpu_executor.h) | 提供通用支持，不依赖 Matrix、Tensor 或 Layer |
 | L1 数据与代数 | Matrix、Shape、TensorLayout、设备资源、矩阵算法、CPU/GPU 内核 | 存储与通用数学计算，不包含神经网络前后向公式 |
 | L2 计算与算法 | Storage、Tensor、引擎接口与实现、Parameter、Layer、Loss、Optimizer | 引擎执行原语，算法组件组合原语表达公式 |
-| L3 模型组织 | Sequential、LinearSpec | 组合网络层、管理训练缓存、收集参数和梯度 |
+| L3 模型组织 | Sequential、LinearSpec、TransformerBlock | 组合网络层、管理训练缓存、收集参数和梯度 |
 | L4 领域构建 | 模型工厂、数据集适配与批次准备 | 组装具体任务所需的模型和数据 |
 | L5 用户入口 | 示例、训练和推理程序 | 选择配置，驱动训练循环，输出日志与评估结果 |
 
@@ -99,4 +99,4 @@ ReLU、Softmax、MSELoss 和 CrossEntropyLoss 共用[引擎算子接口](../comp
 
 各层手写 `backward`。`Sequential` 按前向顺序收集每个 Linear 的权重和偏置，`g.dparams[i]` 与 `params[i]` 对应。一次前向的缓存只供原模型或共享副本使用。所有依赖同一组参数的反向都完成后，优化器才能更新参数。
 
-[MNIST 示例](../components/mnist.md) 支持 CPU 和 Metal 训练、评估及模型读写。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输、[按索引采样](../components/tensor.md#按索引复制列)和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可配合 MSELoss 或 CrossEntropyLoss 和 SGD 训练。最后一层 Linear 的原始得分可直接用于计算交叉熵、[准确率和混淆矩阵](../components/classification-metrics.md)。通用自动微分、Transformer、混合精度留待后续扩展。
+[MNIST 示例](../components/mnist.md) 支持 CPU 和 Metal 训练、评估及模型读写。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输、[按索引采样](../components/tensor.md#按索引复制列)和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可配合 MSELoss 或 CrossEntropyLoss 和 SGD 训练。最后一层 Linear 的原始得分可直接用于计算交叉熵、[准确率和混淆矩阵](../components/classification-metrics.md)。当前已支持独立的因果 Transformer 块。完整语言模型、通用自动微分和混合精度留待后续扩展。

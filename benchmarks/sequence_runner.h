@@ -30,32 +30,48 @@ struct SequenceOptions {
     std::string_view layout{};
     std::string_view kernel = "auto";
     std::string_view params_kernel = "auto";
+    std::string_view input{};
     std::size_t threads = 1;
     Batch batch;
     std::size_t length = 128;
     std::size_t width = 0;  // 多头输入的每头宽度 D，或未分头序列的特征数 C。
     std::size_t hidden_dim = 0;
     Samples samples{2, 7, 1};
+
+    [[nodiscard]] std::size_t embed_dim() const;
 };
+
+inline std::size_t SequenceOptions::embed_dim() const {
+    const auto heads = batch.heads == 0 ? 1 : batch.heads;
+    check(width <= std::numeric_limits<std::size_t>::max() / heads, "Embedding dimension overflow");
+    return heads * width;
+}
 
 inline SequenceOptions parse_sequence_options(int argc, char** argv, const char* name) {
     const bool has_qkv = std::string_view{name} == "attention";
     const bool layer_norm = std::string_view{name} == "layer_norm";
     const bool feed_forward = std::string_view{name} == "feed_forward";
     const bool split_heads = !layer_norm && !feed_forward;
+    const bool block = std::string_view{name} == "transformer_block";
+    const bool has_hidden = feed_forward || block;
     auto usage = std::string("Usage: ") + name + "_benchmark [--backend cpu|metal|both] [--threads N]\n";
     usage += split_heads ? "       [--batch BxH] [--seq-len T] [--head-dim D]\n"
                          : "       [--batch B] [--seq-len T] [--features C]\n";
     usage += "       [--warmup N] [--iterations N] [--ops-per-sample N]";
     if (has_qkv) {
         usage += "\n       [--layout separate|packed|all]";
-    } else if (feed_forward) {
-        usage += "\n       [--hidden-dim H] (defaults to 4 * features)";
+    } else if (has_hidden) {
+        usage += split_heads ? "\n       [--hidden-dim N] (defaults to 4 * heads * head-dim)"
+                             : "\n       [--hidden-dim H] (defaults to 4 * features)";
     } else if (layer_norm) {
         usage += "\n       [--kernel auto|threadgroup|simdgroup|all] (Metal forward/dX reduction)"
                  "\n       [--params-kernel auto|column|tiled|all] (Metal dgamma/dbeta, all also measures params separately)";
     }
     SequenceOptions options{.batch = parse_batch(split_heads ? "2x4" : "2"), .width = split_heads ? 64u : 256u};
+    if (block) {
+        usage += "\n       [--input standardized|uniform] (defaults to standardized)";
+        options.input = "standardized";
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--help") {
@@ -79,8 +95,11 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         } else if (has_qkv && arg == "--layout") {
             check(value == "separate" || value == "packed" || value == "all", usage.c_str());
             options.layout = value;
-        } else if (feed_forward && arg == "--hidden-dim") {
+        } else if (has_hidden && arg == "--hidden-dim") {
             options.hidden_dim = number(value);
+        } else if (block && arg == "--input") {
+            check(value == "uniform" || value == "standardized", usage.c_str());
+            options.input = value;
         } else if (layer_norm && arg == "--kernel") {
             check(value == "auto" || value == "threadgroup" || value == "simdgroup" || value == "all", usage.c_str());
             options.kernel = value;
@@ -97,9 +116,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
             check(false, usage.c_str());
         }
     }
-    if (feed_forward && options.hidden_dim == 0) {
-        check(options.width <= std::numeric_limits<std::size_t>::max() / 4, "Hidden dimension overflow");
-        options.hidden_dim = 4 * options.width;
+    if (has_hidden && options.hidden_dim == 0) {
+        const auto width = options.embed_dim();
+        check(width <= std::numeric_limits<std::size_t>::max() / 4, "Hidden dimension overflow");
+        options.hidden_dim = 4 * width;
     }
     check(options.backend != "metal" || options.threads == 1, "--threads requires --backend cpu or both");
     check(options.backend != "cpu" || options.kernel == "auto", "--kernel requires --backend metal or both");
@@ -168,18 +188,21 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     const bool show_kernel = std::string_view{name} == "layer_norm" && options.backend != "cpu";
     if (batch.heads == 0) {
         std::printf("  seq_len=%zu  features=%zu", options.length, options.width);
-        if (options.hidden_dim != 0) {
-            std::printf("  hidden_dim=%zu", options.hidden_dim);
-        }
-        if (show_kernel) {
-            std::printf("  kernel=%.*s (forward/dX)  params_kernel=%.*s (dgamma/dbeta)",
-                        static_cast<int>(options.kernel.size()), options.kernel.data(),
-                        static_cast<int>(options.params_kernel.size()), options.params_kernel.data());
-        }
-        std::putchar('\n');
     } else {
-        std::printf("  heads=%zu  seq_len=%zu  head_dim=%zu\n", batch.heads, options.length, options.width);
+        std::printf("  heads=%zu  seq_len=%zu  head_dim=%zu", batch.heads, options.length, options.width);
     }
+    if (options.hidden_dim != 0) {
+        std::printf("  hidden_dim=%zu", options.hidden_dim);
+    }
+    if (!options.input.empty()) {
+        std::printf("  input=%.*s", static_cast<int>(options.input.size()), options.input.data());
+    }
+    if (show_kernel) {
+        std::printf("  kernel=%.*s (forward/dX)  params_kernel=%.*s (dgamma/dbeta)",
+                    static_cast<int>(options.kernel.size()), options.kernel.data(),
+                    static_cast<int>(options.params_kernel.size()), options.params_kernel.data());
+    }
+    std::putchar('\n');
     std::printf("backend operation     mean_ms   median_ms      min_ms    max_abs%s%s\n",
                 options.layout.empty() ? "" : " layout", show_kernel ? "      kernel params_kernel      gpu_ms" : "");
     const auto run = [&](const auto& engine) {

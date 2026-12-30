@@ -7,9 +7,11 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -20,6 +22,38 @@
 #include <neuralforge/nn/linear.h>
 
 namespace neuralforge::benchmark {
+
+// 在分配双精度参考数据之前检查中间张量，并返回每次反向的参数梯度元素数。
+[[nodiscard]] inline std::size_t attention_parameters(const SequenceOptions& options, std::size_t input_count) {
+    const auto width = options.embed_dim();
+    const auto weights = take(Shape::create({width, width}), "Projection weight shape overflow").numel();
+    const auto largest = std::max(input_count, weights);
+    check(largest <= std::vector<double>{}.max_size() / 3, "QKV projection size overflow");
+    check(options.backend == "cpu" || largest <= std::numeric_limits<std::int32_t>::max() / 3, "QKV Metal index range exceeded");
+    return 4 * (weights + width);
+}
+
+[[nodiscard]] inline std::size_t feed_forward_parameters(const SequenceOptions& options, std::size_t input_count) {
+    const auto width = options.embed_dim();
+    const auto tokens = input_count / width;
+    const auto hidden = take(Shape::create({tokens, options.hidden_dim}), "Hidden shape overflow").numel();
+    const auto weights = take(Shape::create({width, options.hidden_dim}), "Projection weight shape overflow").numel();
+    const auto largest = std::max(hidden, weights);
+    check(largest <= std::vector<double>{}.max_size(), "Feed-forward tensor size overflow");
+    check(options.backend == "cpu" || largest <= std::numeric_limits<std::int32_t>::max(), "Feed-forward Metal index range exceeded");
+    return 2 * weights + width + options.hidden_dim;
+}
+
+template<typename Gradients>
+void check_gradient_group(const SequenceOptions& options, std::initializer_list<std::size_t> counts) {
+    const auto operations = options.samples.operations;
+    check(operations <= std::vector<Gradients>{}.max_size(), "Too many gradients per sample");
+    auto remaining = std::numeric_limits<std::size_t>::max() / sizeof(float) / operations;
+    for (const auto count : counts) {
+        check(count <= remaining, "Gradient group byte count overflow");
+        remaining -= count;
+    }
+}
 
 template<typename Layer>
 struct ProjectionInputs {
@@ -39,22 +73,27 @@ public:
     [[nodiscard]] ProjectionInputs<Layer> inputs(Layer layer, const SequenceOptions& options);
 
 private:
+    [[nodiscard]] float sample();
     [[nodiscard]] Tensor<T> generate(std::initializer_list<std::size_t> dimensions, float scale);
+    [[nodiscard]] Tensor<T> standardized_input(std::initializer_list<std::size_t> dimensions);
 
     const Engine& engine_;
     std::mt19937 rng_{5489};
 };
 
+template<std::size_t ParameterCount>
 struct ProjectionReference {
+    using Names = std::array<const char*, ParameterCount>;
+
     CpuEngine reference;
     Tensor<double> output, dx;
-    std::array<Tensor<double>, 4> dparams;
+    std::array<Tensor<double>, ParameterCount> dparams;
 
     template<typename Layer>
     [[nodiscard]] static ProjectionReference create(const CpuEngine& cpu, const ProjectionInputs<Layer>& inputs);
 
     template<typename Engine, typename Layer>
-    void measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const std::array<const char*, 4>& names) const;
+    void measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const Names& names) const;
 };
 
 template<typename T, typename Engine>
@@ -73,28 +112,65 @@ template<typename Layer>
 ProjectionInputs<Layer> ProjectionGenerator<T, Engine>::inputs(Layer layer, const SequenceOptions& options) {
     const auto dimensions = {options.batch.batches, options.length, layer.embed_dim()};
     const auto tokens = options.batch.batches * options.length;
+    auto x = options.input == "standardized" ? standardized_input(dimensions) : generate(dimensions, 1.f);
     // 按 token 数归一化上游梯度，避免参数梯度的量级随序列长度增长。
-    return {std::move(layer), generate(dimensions, 1.f), generate(dimensions, 1.f / std::sqrt(static_cast<float>(tokens)))};
+    return {std::move(layer), std::move(x), generate(dimensions, 1.f / std::sqrt(static_cast<float>(tokens)))};
+}
+
+template<typename T, typename Engine>
+float ProjectionGenerator<T, Engine>::sample() {
+    return static_cast<float>(rng_() >> 8) * 0x1p-23f - 1.f;
 }
 
 template<typename T, typename Engine>
 Tensor<T> ProjectionGenerator<T, Engine>::generate(std::initializer_list<std::size_t> dimensions, float scale) {
     const auto shape = take(Shape::create(dimensions), "Tensor shape overflow");
+    return take(engine_.template generate<T>(shape, [&] { return sample() * scale; }), "Cannot generate projection benchmark data");
+}
+
+template<typename T, typename Engine>
+Tensor<T> ProjectionGenerator<T, Engine>::standardized_input(std::initializer_list<std::size_t> dimensions) {
+    const auto shape = take(Shape::create(dimensions), "Tensor shape overflow");
+    // 特征数很少时，随机行容易接近常数，导致 LayerNorm 放大舍入误差。按 token 标准化后再舍入到 float。
+    const auto width = shape.dimensions().back();
+    std::vector<double> row(width);
+    std::size_t column = width;
     return take(engine_.template generate<T>(shape, [&] {
-        return (static_cast<float>(rng_() >> 8) * 0x1p-23f - 1.f) * scale;
+        if (column == width) {
+            double mean = 0;
+            for (auto& x : row) {
+                x = sample();
+                mean += x;
+            }
+            mean /= static_cast<double>(width);
+            double sum = 0;
+            for (const auto x : row) {
+                sum += (x - mean) * (x - mean);
+            }
+            if (sum > 0) {
+                const auto scale = std::sqrt(static_cast<double>(width) / sum);
+                for (auto& x : row) {
+                    x = (x - mean) * scale;
+                }
+            }
+            column = 0;
+        }
+        return static_cast<float>(row[column++]);
     }), "Cannot generate projection benchmark data");
 }
 
+template<std::size_t ParameterCount>
 template<typename Layer>
-ProjectionReference ProjectionReference::create(const CpuEngine& cpu, const ProjectionInputs<Layer>& inputs) {
+auto ProjectionReference<ParameterCount>::create(const CpuEngine& cpu, const ProjectionInputs<Layer>& inputs) -> ProjectionReference {
     const auto& [layer, x, dy] = inputs;
     auto pass = take(layer.forward_train(cpu, x), "Reference forward failed");
     auto gradients = take(layer.backward(cpu, pass, dy), "Reference backward failed");
     return {cpu, std::move(pass.output), std::move(gradients.dx), std::move(gradients.dparams)};
 }
 
+template<std::size_t ParameterCount>
 template<typename Engine, typename Layer>
-void ProjectionReference::measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const std::array<const char*, 4>& names) const {
+void ProjectionReference<ParameterCount>::measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const Names& names) const {
     const auto& [layer, x, dy] = inputs;
     std::vector<float> host;
     std::vector<double> expected;
@@ -121,7 +197,7 @@ void ProjectionReference::measure(const Engine& engine, SequenceOptions options,
         return verify("output", result, output);
     });
 
-    // 将训练前向及其缓存准备移出反向计时区间，反向包含 dX 和两次投影的全部参数梯度。
+    // 将训练前向及其缓存准备移出反向计时区间，反向包含 dX 和全部参数梯度。
     const auto pass = take(layer.forward_train(engine, x), "Cannot prepare training pass");
     verify("training output", pass.output, output);
     const auto backward = [&] { return layer.backward(engine, pass, dy); };

@@ -2,12 +2,7 @@
 #include "projection_runner.h"
 #include "sequence_runner.h"
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
 #include <utility>
-#include <vector>
 
 #include <neuralforge/core/shape.h>
 #include <neuralforge/engine/cpu_engine.h>
@@ -17,8 +12,8 @@ namespace {
 
 using namespace neuralforge;
 using benchmark::SequenceOptions;
-using benchmark::check;
 using benchmark::take;
+using Reference = benchmark::ProjectionReference<4>;
 
 template<typename T, typename Engine>
 auto make_inputs(const Engine& engine, const SequenceOptions& options) {
@@ -30,7 +25,7 @@ auto make_inputs(const Engine& engine, const SequenceOptions& options) {
 }
 
 struct Data {
-    benchmark::ProjectionReference reference;
+    Reference reference;
 
     template<typename Engine>
     void run(const Engine& engine, SequenceOptions options) const;
@@ -42,21 +37,10 @@ void Data::run(const Engine& engine, SequenceOptions options) const {
 }
 
 Data make_data(const SequenceOptions& options, const Shape& input) {
-    // 隐藏层缓存为 [B*T,H]，两次投影各持有 C*H 个权重。
-    const auto tokens = input.numel() / options.width;
-    const auto hidden = take(Shape::create({tokens, options.hidden_dim}), "Hidden shape overflow").numel();
-    const auto weights = take(Shape::create({options.width, options.hidden_dim}), "Projection weight shape overflow").numel();
-    const auto largest = std::max(hidden, weights);
-    check(largest <= std::vector<double>{}.max_size(), "Feed-forward tensor size overflow");
-    check(options.backend == "cpu" || largest <= std::numeric_limits<std::int32_t>::max(), "Feed-forward Metal index range exceeded");
-    const auto operations = options.samples.operations;
-    const auto gradients = input.numel() + 2 * weights + options.width + options.hidden_dim;
-    check(operations <= std::vector<FeedForward<float>::Gradients>{}.max_size() &&
-          gradients <= std::numeric_limits<std::size_t>::max() / sizeof(float) / operations,
-          "Gradient group byte count overflow");
-
+    const auto count = input.numel();
+    benchmark::check_gradient_group<FeedForward<float>::Gradients>(options, {count, benchmark::feed_forward_parameters(options, count)});
     const auto cpu = take(CpuEngine::create(), "Cannot initialize reference CPU");
-    return {benchmark::ProjectionReference::create(cpu, make_inputs<double>(cpu, options))};
+    return {Reference::create(cpu, make_inputs<double>(cpu, options))};
 }
 
 } // namespace

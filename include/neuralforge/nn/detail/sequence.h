@@ -32,9 +32,9 @@ template<typename Engine, typename T>
     return engine.reshape_view(input, *shape);
 }
 
-// [B,T,C] 展平为 [B*T,C]，保留存储和偏移。只有注意力需要沿非空序列归约。
+// 先校验序列形状，再分配中间张量。涉及注意力时，归约轴 T 必须非空。
 template<typename Engine, typename T>
-[[nodiscard]] EngineResult<Tensor<T>> token_rows(const Engine& engine, const Tensor<T>& input, std::size_t width, bool require_sequence) {
+[[nodiscard]] EngineResult<void> check_sequence_input(const Engine& engine, const Tensor<T>& input, std::size_t width, bool require_sequence) {
     if (width == 0) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
     }
@@ -51,6 +51,16 @@ template<typename Engine, typename T>
     if (!input.layout().is_contiguous()) {
         return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
     }
+    return {};
+}
+
+// [B,T,C] 展平为 [B*T,C]，保留存储和偏移。
+template<typename Engine, typename T>
+[[nodiscard]] EngineResult<Tensor<T>> token_rows(const Engine& engine, const Tensor<T>& input, std::size_t width, bool require_sequence) {
+    if (auto status = check_sequence_input(engine, input, width, require_sequence); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto dims = input.layout().shape().dimensions();
     return sequence_view(engine, input, {dims[0] * dims[1], dims[2]});
 }
 

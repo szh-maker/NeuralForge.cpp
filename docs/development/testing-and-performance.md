@@ -47,7 +47,8 @@ cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEU
 cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
-    metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_cross_entropy_test metal_classification_test metal_gather_test
+    metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test \
+    metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -199,6 +200,23 @@ ctest --test-dir build-metal-release -R '^(metal_)?(gelu|feed_forward)_test$' --
 ```
 
 `forward` 测推理前向。`backward` 复用计时前准备的训练记录，计算输入梯度及四组参数梯度。两个后端使用相同的单精度输入、权重和上游梯度，参考结果由 CPU 双精度计算。表中 `max_abs` 分别取前向输出或全部五个反向结果的最大绝对误差。归一化、残差连接和优化器更新不计入该基准。
+
+## TransformerBlock 基准
+
+[`transformer_block_benchmark`](../../benchmarks/transformer_block_benchmark.cpp) 计时整个 [Pre-LN 因果块](../components/transformer-block.md)，包含两个 LayerNorm、一次多头自注意力、一次前馈网络及两条残差连接。`--batch BxH` 指定批次和头数，`--head-dim D` 指定每头宽度。特征数为 `C = H × D`，隐藏宽度 `--hidden-dim` 默认为 `4C`。
+
+```sh
+cmake --build build-metal-release --target transformer_block_benchmark transformer_block_test metal_transformer_block_test
+ctest --test-dir build-metal-release -R '^(metal_)?transformer_block_test$' --output-on-failure
+./build-metal-release/benchmarks/transformer_block_benchmark --backend both --threads 8 --batch 2x4 --seq-len 128 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/transformer_block_benchmark --backend both --threads 8 --batch 2x4 --seq-len 512 --head-dim 64 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+`forward` 测量推理前向。`backward` 复用计时前创建的训练记录，包含输入梯度、两条残差的梯度累加和 12 组参数梯度。优化器更新及结果读回在计时范围外。每组保留所有输出，内存紧张时可减小 `--ops-per-sample`。
+
+输入与参数使用固定种子 5489。上游梯度按 `1 / sqrt(B × T)` 缩放。默认 `--input standardized` 在计时前对每个非常量 token 的输入特征做标准化，`--input uniform` 保留原始的均匀随机值。实际模型不会额外执行输入标准化。比较耗时和误差时应固定输入模式。
+
+当 C 只有 2 或 3 时，均匀随机输入中可能出现接近常数的行。LayerNorm 的标准差倒数会放大舍入误差，此时基准的逐元素校验可能失败。CPU 双精度参考使用与单精度后端相同的输入和初始参数。两种模式的误差上限均为 `1e-5 + 1e-5 × abs(reference)`。`max_abs` 取前向输出或全部 13 个反向结果的最大绝对误差。
 
 ## 矩阵乘法基准
 

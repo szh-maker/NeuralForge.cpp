@@ -15,6 +15,7 @@
 | [因果 Softmax](components/softmax.md#因果-softmax) | 注意力得分的缩放、因果掩码、按键归一化和[前反向基准](development/testing-and-performance.md#因果-softmax-基准) |
 | [因果缩放点积注意力](components/attention.md) | Q、K、V 的布局、训练记录、三个输入的梯度和[注意力基准](development/testing-and-performance.md#注意力基准) |
 | [因果多头自注意力](components/multi-head-attention.md) | QKV 投影、分头与合头、参数顺序和[完整层基准](development/testing-and-performance.md#多头注意力基准) |
+| [TransformerBlock](components/transformer-block.md) | Pre-LN 残差路径、训练记录、参数顺序和[整块基准](development/testing-and-performance.md#transformerblock-基准) |
 | [GELU 与 FeedForward](components/feed-forward.md) | 逐元素激活、逐 token 投影、参数梯度和[性能基准](development/testing-and-performance.md#feedforward-基准) |
 | [LayerNorm](components/layer-norm.md) | 末轴归一化、训练缓存、仿射参数和[性能基准](development/testing-and-performance.md#layernorm-基准) |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
@@ -49,6 +50,7 @@
 - CPU 和 Metal 都支持按列预测类别、统计正确数和生成[混淆矩阵](components/classification-metrics.md#读取混淆矩阵)。[Accuracy](../include/neuralforge/metrics/accuracy.h) 可计算单批和跨批准确率。
 - [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
 - [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
+- [TransformerBlock](components/transformer-block.md) 在两个 Pre-LN 残差分支中组合因果注意力和前馈网络。
 - [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear、ReLU 和 Softmax，支持按尺寸初始化或复用已有层。
 - [Safetensors](../include/neuralforge/io/safetensors.h) 按名称保存和恢复已有模型的参数。[ONNX](../include/neuralforge/io/onnx.h) 可以从支持的推理图重建 Sequential。
 - [TensorDataset](../include/neuralforge/data/tensor_dataset.h) 按列配对输入和标签，支持连续子集视图、按索引复制样本、顺序分批和[随机分批](../include/neuralforge/data/shuffle.h)。[XOR 示例](../examples/xor_training.cpp) 使用同一训练循环执行全批量和小批量训练。
