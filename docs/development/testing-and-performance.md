@@ -48,7 +48,7 @@ cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
     metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test \
-    metal_cross_entropy_test metal_classification_test metal_gather_test
+    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -200,6 +200,19 @@ ctest --test-dir build-metal-release -R '^(metal_)?(gelu|feed_forward)_test$' --
 ```
 
 `forward` 测推理前向。`backward` 复用计时前准备的训练记录，计算输入梯度及四组参数梯度。两个后端使用相同的单精度输入、权重和上游梯度，参考结果由 CPU 双精度计算。表中 `max_abs` 分别取前向输出或全部五个反向结果的最大绝对误差。归一化、残差连接和优化器更新不计入该基准。
+
+## Embedding 基准
+
+[`embedding_benchmark`](../../benchmarks/embedding_benchmark.cpp) 用相同的 ID、单精度参数和上游梯度对比 CPU 与 Metal。[Embedding](../components/embedding.md) 前向逐元素核对查表结果。反向复用计时前的训练记录，生成完整的 `[V,C]` 梯度，对照独立的双精度求和结果。未使用的行必须严格为零。
+
+```sh
+cmake --build build-metal-release --target embedding_benchmark embedding_test metal_embedding_test
+ctest --test-dir build-metal-release -R '^(metal_)?embedding_test$' --output-on-failure
+./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input uniform --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/embedding_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --input repeated --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+`uniform` 从整个词表中有放回抽样，`repeated` 将所有位置映射到最后一行，便于观察原子累加竞争。两种模式均使用种子 5489。每次非空 Metal 查表或反向都要同步检查 ID 越界标志，计时包含这部分等待。每个样本保留整组结果，反向至少需要 `4 × V × C × ops_per_sample` 字节存放输出。大词表可减小 `--ops-per-sample`。
 
 ## TransformerBlock 基准
 

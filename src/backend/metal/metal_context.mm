@@ -41,7 +41,7 @@
 
 namespace neuralforge::detail {
 
-// Metal ulong 与宿主的列索引、类别编号和正确数共用相同的字宽。
+// Metal ulong 与宿主的列索引、token ID、类别编号和正确数共用相同的字宽。
 static_assert(sizeof(std::size_t) == sizeof(std::uint64_t));
 static_assert(std::endian::native == std::endian::little);
 
@@ -100,6 +100,10 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult gather_columns(
         State& state, BufferView input, std::span<const std::size_t> indices, std::size_t element_bytes, Buffer& output
     );
+    [[nodiscard]] static ComputeResult embedding_f32(State& state, BufferView weight, BufferView ids, Buffer& output);
+    [[nodiscard]] static ComputeResult embedding_backward_f32(
+        State& state, BufferView ids, BufferView dy, std::size_t vocab_size, Buffer& output
+    );
     [[nodiscard]] static ComputeResult matmul_f32(State& state, BufferView left, BufferView right, Buffer& output);
     [[nodiscard]] static ComputeResult batched_matmul_f32(
         State& state, BufferView left, BufferView right, bool weighted, Buffer& output
@@ -150,7 +154,7 @@ struct GpuContext::State {
 
     [[nodiscard]] id<MTLComputePipelineState> pipeline_for(NSString* name, bool simdgroup = false);
 
-    enum class Dispatch { standard, checked };
+    enum class Dispatch { standard, checked, checked_clear_output };
     template<Dispatch Mode = Dispatch::standard, typename Params>
     [[nodiscard]] ComputeResult encode(
         id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
@@ -482,6 +486,8 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .map = State::map,
         .with_command_batch = State::with_command_batch,
         .gather_columns = State::gather_columns,
+        .embedding_f32 = State::embedding_f32,
+        .embedding_backward_f32 = State::embedding_backward_f32,
         .matmul_f32 = State::matmul_f32,
         .batched_matmul_f32 = State::batched_matmul_f32,
         .pack_heads_f32 = State::pack_heads_f32,
@@ -653,7 +659,7 @@ GpuContext::ComputeResult GpuContext::State::encode(
     id<MTLComputePipelineState> pipeline, const Buffer& first, const Buffer* second, Buffer& output,
     const Params& params, MTLSize groups, MTLSize threads, const Buffer* extra, Buffer* saved
 ) {
-    constexpr bool check_values = Mode == Dispatch::checked;
+    constexpr bool check_values = Mode != Dispatch::standard;
     // 每次提交独占校验标记，避免同一上下文并发调用时互相覆盖。
     std::uint32_t invalid{};
     BufferHandle error_flag;
@@ -678,6 +684,15 @@ GpuContext::ComputeResult GpuContext::State::encode(
     // 普通 commandBuffer 持有已绑定的缓冲区，即使中间张量在提交前析构也安全。
     if (!commands.command) {
         commands.command = [queue commandBuffer];
+    }
+    if constexpr (Mode == Dispatch::checked_clear_output) {
+        // 在同一命令中清零独立输出后再做原子累加。缓存回收的缓冲区可能仍有旧值。
+        id<MTLBlitCommandEncoder> clear = [commands.command blitCommandEncoder];
+        if (!clear) {
+            return std::unexpected(ComputeError::execution_failure);
+        }
+        [clear fillBuffer:output.resource range:NSMakeRange(0, output.resource.length) value:0];
+        [clear endEncoding];
     }
     id<MTLComputeCommandEncoder> encoder = [commands.command computeCommandEncoder];
     if (!encoder) {
@@ -749,6 +764,26 @@ GpuContext::ComputeResult GpuContext::State::gather_columns(
         const auto grid = MTLSizeMake(indices.size(), input.layout.shape().dimensions()[0], 1);
         return state.dispatch(@"gather_columns", input.buffer, order->get(), output, *params, grid);
     }
+}
+
+GpuContext::ComputeResult GpuContext::State::embedding_f32(State& state, BufferView weight, BufferView ids, Buffer& output) {
+    const auto params = metal::embedding_params(weight.layout, ids.layout, weight.layout.shape().dimensions()[0]);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    return state.dispatch<Dispatch::checked>(@"embedding_f32", weight.buffer, &ids.buffer, output, *params,
+                                             MTLSizeMake(params->width, params->tokens, 1));
+}
+
+GpuContext::ComputeResult GpuContext::State::embedding_backward_f32(
+    State& state, BufferView ids, BufferView dy, std::size_t vocab_size, Buffer& output
+) {
+    const auto params = metal::embedding_params(dy.layout, ids.layout, vocab_size);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    return state.dispatch<Dispatch::checked_clear_output>(@"embedding_backward_f32", dy.buffer, &ids.buffer, output, *params,
+                                                          MTLSizeMake(params->width, params->tokens, 1));
 }
 
 // bias 与 bias_relu 共用相同入口，激活标记由 MatmulBiasParams 传入。

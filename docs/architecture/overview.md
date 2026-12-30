@@ -37,6 +37,8 @@
 
 [`ScaledDotProductAttention<T>`](../components/attention.md) 是独立的三输入组件。它在算法层组合批量矩阵乘法、轴置换和因果 Softmax，训练记录随每次前向返回。CPU 和 Metal 共用前向与反向公式，设备调度留在引擎中。
 
+[`Embedding<T>`](../components/embedding.md) 用同一个层类型描述可训练的词表和位置表。层管理权重和训练时的 ID 快照，引擎负责查表、检查 ID 范围和累加重复行的梯度。
+
 [`MultiHeadAttention<T>`](../components/multi-head-attention.md) 组合两个 `Linear<T>` 和 `ScaledDotProductAttention<T>`，接收三维序列张量。分头使用共享视图，合头和反向打包由引擎负责。参数与梯度按两个投影的前向顺序排列。
 
 [`FeedForward<T>`](../components/feed-forward.md) 组合两个 Linear 和 GELU。它与多头注意力共用序列视图和投影参数校验，保持输入输出布局一致。GELU 由引擎负责逐元素计算。

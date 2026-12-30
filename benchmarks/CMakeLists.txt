@@ -1,5 +1,5 @@
 set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark)
-foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark ${attention_benchmarks})
+foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
@@ -118,6 +118,27 @@ if(neuralforge_build_tests)
     if(NEURALFORGE_ENABLE_METAL)
         add_test(NAME feed_forward_benchmark_metal COMMAND feed_forward_benchmark --backend both ${feed_forward_args})
         set_tests_properties(feed_forward_benchmark_metal PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    set(embedding_args --batch 2 --seq-len 65 --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
+    add_test(NAME embedding_benchmark_cpu COMMAND embedding_benchmark --threads 2 ${embedding_args})
+    set_tests_properties(embedding_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+        "batch=2 +seq_len=65 +features=17 +vocab_size=37 +input=uniform[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME embedding_benchmark_repeated COMMAND embedding_benchmark --input repeated ${embedding_args})
+    add_test(NAME embedding_benchmark_single COMMAND embedding_benchmark --batch 1 --seq-len 1 --features 1 --vocab-size 1 --iterations 1 --warmup 0)
+    add_test(NAME embedding_benchmark_invalid_vocab COMMAND embedding_benchmark --vocab-size 0)
+    add_test(NAME embedding_benchmark_invalid_batch COMMAND embedding_benchmark --batch 2x3)
+    add_test(NAME embedding_benchmark_invalid_input COMMAND embedding_benchmark --input standardized)
+    add_test(NAME embedding_benchmark_table_overflow COMMAND embedding_benchmark --vocab-size 4294967296 --features 4294967296)
+    add_test(NAME embedding_benchmark_group_overflow COMMAND embedding_benchmark
+        --batch 1 --seq-len 1 --features 1024 --vocab-size 4096 --ops-per-sample 1099511627776)
+    add_test(NAME transformer_block_benchmark_invalid_vocab COMMAND transformer_block_benchmark --vocab-size 1024)
+    set_tests_properties(embedding_benchmark_invalid_vocab embedding_benchmark_invalid_batch embedding_benchmark_invalid_input
+        embedding_benchmark_table_overflow embedding_benchmark_group_overflow transformer_block_benchmark_invalid_vocab PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME embedding_benchmark_metal COMMAND embedding_benchmark --backend both ${embedding_args})
+        add_test(NAME embedding_benchmark_metal_repeated COMMAND embedding_benchmark --backend metal --input repeated ${embedding_args})
+        set_tests_properties(embedding_benchmark_metal embedding_benchmark_metal_repeated PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     set(layer_norm_args --batch 2 --seq-len 65 --features 257 --warmup 1 --iterations 2 --ops-per-sample 3)

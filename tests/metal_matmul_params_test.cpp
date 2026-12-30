@@ -15,6 +15,7 @@ using neuralforge::Shape;
 using neuralforge::TensorLayout;
 using neuralforge::detail::metal::batched_matmul_params;
 using neuralforge::detail::metal::causal_softmax_params;
+using neuralforge::detail::metal::embedding_params;
 using neuralforge::detail::metal::gather_params;
 using neuralforge::detail::metal::inplace_params;
 using neuralforge::detail::metal::layer_norm_params;
@@ -56,6 +57,32 @@ void test_layouts() {
     check(fused && fused->inputs.left.row_stride == -2 && fused->inputs.right.col_stride == -2 &&
           fused->bias.offset == 7 && fused->bias.row_stride == 0 && fused->bias.col_stride == 0 && fused->positive == 1,
           "encode a transposed product with broadcast bias and positive selection");
+}
+
+void test_embedding_params() {
+    const auto table = Shape::create({5, 7});
+    const auto batch = Shape::create({2, 3});
+    const auto sequence = Shape::create({2, 3, 7});
+    check(table && batch && sequence, "create embedding shapes");
+    const auto weight = TensorLayout::strided(*table, {7, 1}, 4);
+    const auto ids = TensorLayout::strided(*batch, {3, 1}, 9);
+    const auto dy = TensorLayout::strided(*sequence, {21, 7, 1}, 11);
+    check(weight && ids && dy, "create contiguous views with offsets");
+    const auto lookup = embedding_params(*weight, *ids, 5);
+    const auto gradient = embedding_params(*dy, *ids, 5);
+    check(lookup && lookup->tokens == 6 && lookup->width == 7 && lookup->vocab_size == 5 &&
+          lookup->ids_offset == 9 && lookup->values_offset == 4, "encode lookup with element offsets");
+    check(gradient && gradient->values_offset == 11 && gradient->width == 7 && gradient->vocab_size == 5,
+          "encode upstream gradient with independent vocabulary size");
+    constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+    check(!embedding_params(*dy, *ids, limit / 7 + 1), "reject oversized embedding gradient");
+    if constexpr (std::numeric_limits<std::ptrdiff_t>::max() > limit) {
+        const auto beyond = TensorLayout::strided(*batch, {3, 1}, limit - 4);
+        const auto end = TensorLayout::strided(*table, {7, 1}, limit - 34);
+        const auto past = TensorLayout::strided(*table, {7, 1}, limit - 33);
+        check(beyond && end && past && embedding_params(*end, *ids, 5) && !embedding_params(*past, *ids, 5) &&
+              !embedding_params(*weight, *beyond, 5), "check both last addresses before narrowing");
+    }
 }
 
 void test_batched_params() {
@@ -226,6 +253,7 @@ void test_index_limits() {
 
 int main() {
     test_layouts();
+    test_embedding_params();
     test_batched_params();
     test_causal_softmax_params();
     test_layer_norm_params();

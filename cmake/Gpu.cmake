@@ -25,6 +25,7 @@ set(metal_kernels
     "${metal_dir}/matmul.metal"
     "${metal_dir}/matrix_ops.metal"
     "${metal_dir}/gather.metal"
+    "${metal_dir}/embedding.metal"
     "${metal_dir}/activation.metal"
     "${metal_dir}/softmax.metal"
     "${metal_dir}/causal_softmax.metal"

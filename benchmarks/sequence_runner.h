@@ -36,6 +36,7 @@ struct SequenceOptions {
     std::size_t length = 128;
     std::size_t width = 0;  // 多头输入的每头宽度 D，或未分头序列的特征数 C。
     std::size_t hidden_dim = 0;
+    std::size_t vocab_size = 0;
     Samples samples{2, 7, 1};
 
     [[nodiscard]] std::size_t embed_dim() const;
@@ -51,7 +52,8 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     const bool has_qkv = std::string_view{name} == "attention";
     const bool layer_norm = std::string_view{name} == "layer_norm";
     const bool feed_forward = std::string_view{name} == "feed_forward";
-    const bool split_heads = !layer_norm && !feed_forward;
+    const bool embedding = std::string_view{name} == "embedding";
+    const bool split_heads = !layer_norm && !feed_forward && !embedding;
     const bool block = std::string_view{name} == "transformer_block";
     const bool has_hidden = feed_forward || block;
     auto usage = std::string("Usage: ") + name + "_benchmark [--backend cpu|metal|both] [--threads N]\n";
@@ -71,6 +73,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     if (block) {
         usage += "\n       [--input standardized|uniform] (defaults to standardized)";
         options.input = "standardized";
+    } else if (embedding) {
+        usage += "\n       [--vocab-size V] [--input uniform|repeated] (defaults to 4096, uniform)";
+        options.vocab_size = 4096;
+        options.input = "uniform";
     }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -97,8 +103,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
             options.layout = value;
         } else if (has_hidden && arg == "--hidden-dim") {
             options.hidden_dim = number(value);
-        } else if (block && arg == "--input") {
-            check(value == "uniform" || value == "standardized", usage.c_str());
+        } else if (embedding && arg == "--vocab-size") {
+            options.vocab_size = number(value);
+        } else if ((block || embedding) && arg == "--input") {
+            check(value == "uniform" || value == (block ? "standardized" : "repeated"), usage.c_str());
             options.input = value;
         } else if (layer_norm && arg == "--kernel") {
             check(value == "auto" || value == "threadgroup" || value == "simdgroup" || value == "all", usage.c_str());
@@ -193,6 +201,9 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     }
     if (options.hidden_dim != 0) {
         std::printf("  hidden_dim=%zu", options.hidden_dim);
+    }
+    if (options.vocab_size != 0) {
+        std::printf("  vocab_size=%zu", options.vocab_size);
     }
     if (!options.input.empty()) {
         std::printf("  input=%.*s", static_cast<int>(options.input.size()), options.input.data());

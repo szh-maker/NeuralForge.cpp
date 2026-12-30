@@ -83,6 +83,8 @@ private:
         std::span<std::byte> (*map)(State&, Buffer*, std::size_t) noexcept;
         ComputeResult (*with_command_batch)(State&, void*, void (*)(void*), BatchTotals*);
         ComputeResult (*gather_columns)(State&, BufferView, std::span<const std::size_t>, std::size_t, Buffer&);
+        ComputeResult (*embedding_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*embedding_backward_f32)(State&, BufferView, BufferView, std::size_t, Buffer&);
         ComputeResult (*matmul_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*batched_matmul_f32)(State&, BufferView, BufferView, bool, Buffer&);
         ComputeResult (*pack_heads_f32)(State&, std::span<const BufferView>, Buffer&);

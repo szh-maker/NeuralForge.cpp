@@ -52,7 +52,7 @@ correct 4/4
 
 ```sh
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark
+cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark embedding_benchmark
 ./build-bench/benchmarks/matmul_benchmark --shape 128x784x64 --layout all
 ./build-bench/benchmarks/matmul_benchmark --batch 2x4 --shape 128x64x128 --layout transpose-right --threads 4
 ./build-bench/benchmarks/matmul_benchmark --linear --shape 128x784x64 --threads 4 --ops-per-sample 8
@@ -83,9 +83,10 @@ cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark att
 ./build-bench/benchmarks/feed_forward_benchmark --batch 2 --seq-len 128 --features 256 --threads 4 --ops-per-sample 8
 ```
 
-[TransformerBlock 基准](docs/development/testing-and-performance.md#transformerblock-基准) 在相同尺寸下测量两次归一化、因果注意力、前馈网络和两条残差连接的完整前向与反向。
+[Embedding 基准](docs/development/testing-and-performance.md#embedding-基准) 测量按 ID 查表和重复 ID 的梯度累加。[TransformerBlock 基准](docs/development/testing-and-performance.md#transformerblock-基准) 在相同序列尺寸下测量两次归一化、因果注意力、前馈网络和两条残差连接的完整前向与反向。
 
 ```sh
+./build-bench/benchmarks/embedding_benchmark --batch 2 --seq-len 128 --features 256 --vocab-size 4096 --threads 4 --ops-per-sample 8
 ./build-bench/benchmarks/transformer_block_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --threads 4 --ops-per-sample 8
 ```
 
@@ -164,6 +165,7 @@ make_xor(const neuralforge::CpuEngine& cpu) {
 | 将多分类得分转换为每个样本的类别概率 | [Softmax 前向与反向](docs/components/softmax.md) |
 | 将多头注意力得分转换为只依赖当前位置及过去位置的概率 | [因果 Softmax](docs/components/softmax.md#因果-softmax) |
 | 从已分头的 Q、K、V 计算注意力输出及三个输入的梯度 | [因果缩放点积注意力](docs/components/attention.md) |
+| 将词 ID 或位置 ID 转成可训练的 `[B,T,C]` 向量 | [Embedding](docs/components/embedding.md) |
 | 从 `[B,T,C]` 序列计算多头自注意力并训练投影参数 | [MultiHeadAttention](docs/components/multi-head-attention.md) |
 | 沿特征轴归一化每个 token，训练缩放和平移参数 | [LayerNorm](docs/components/layer-norm.md) |
 | 对每个 token 做两次线性投影和 GELU 激活 | [FeedForward](docs/components/feed-forward.md) |

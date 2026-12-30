@@ -24,6 +24,7 @@
 #include <neuralforge/engine/detail/causal_softmax.h>
 #include <neuralforge/engine/detail/classification.h>
 #include <neuralforge/engine/detail/cross_entropy.h>
+#include <neuralforge/engine/detail/embedding.h>
 #include <neuralforge/engine/detail/gelu.h>
 #include <neuralforge/engine/detail/inplace.h>
 #include <neuralforge/engine/detail/integer.h>
@@ -88,6 +89,12 @@ private:
 
     template<CpuValue T>
     [[nodiscard]] static EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output);
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> embedding_impl(const Tensor<T>& weight, const Tensor<std::size_t>& ids, Tensor<T>& output) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, Tensor<T>& output) const;
 
     template<CpuValue T, bool Batched = false, CpuValue L, CpuValue R>
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<L>& left, const Tensor<R>& right, Tensor<T>& output) const;
@@ -326,6 +333,63 @@ EngineResult<void> CpuEngine::gather_columns_impl(const Tensor<T>& input, std::s
         }
     }
     return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::embedding_impl(const Tensor<T>& weight, const Tensor<std::size_t>& ids, Tensor<T>& output) const {
+    const auto indices = contiguous_span(ids);
+    const auto table = contiguous_span(weight);
+    const auto result = contiguous_span(output);
+    const auto dims = weight.layout().shape().dimensions();
+    if (std::ranges::any_of(indices, [&](auto id) { return id >= dims[0]; })) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    constexpr std::size_t block_rows = 16;
+    run_blocks(result.size(), 1 + (indices.size() - 1) / block_rows, [&](std::size_t block) noexcept {
+        const auto first = block * block_rows;
+        const auto end = std::min(first + block_rows, indices.size());
+        for (auto i = first; i < end; ++i) {
+            std::copy_n(table.data() + indices[i] * dims[1], dims[1], result.data() + i * dims[1]);
+        }
+    });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<T>& dy, Tensor<T>& output) const {
+    const auto indices = contiguous_span(ids);
+    const auto grad = contiguous_span(dy);
+    const auto result = contiguous_span(output);
+    const auto dims = output.layout().shape().dimensions();
+    const auto rows = dims[0];
+    const auto width = dims[1];
+    if (rows > std::numeric_limits<std::size_t>::max() / sizeof(std::size_t)) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    try {
+        // 逆序插入使同一 ID 的梯度按原 token 顺序相加，线程数不改变求和顺序。
+        auto first = std::make_unique_for_overwrite<std::size_t[]>(rows);
+        auto next = std::make_unique_for_overwrite<std::size_t[]>(indices.size());
+        std::fill_n(first.get(), rows, indices.size());
+        for (auto i = indices.size(); i-- > 0;) {
+            const auto id = indices[i];
+            if (id >= rows) {
+                return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+            }
+            next[i] = std::exchange(first[id], i);
+        }
+        constexpr std::size_t block_rows = 16;
+        run_blocks(result.size(), 1 + (rows - 1) / block_rows, [&](std::size_t block) noexcept {
+            const auto begin = block * block_rows;
+            const auto end = std::min(begin + block_rows, rows);
+            for (auto row = begin; row < end; ++row) {
+                detail::embedding_gradient_row(result.subspan(row * width, width), grad, first[row], {next.get(), indices.size()});
+            }
+        });
+        return {};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
 }
 
 template<CpuValue T, CpuValue L, CpuValue R>

@@ -67,6 +67,20 @@ class EngineBase {
         { engine.gather_columns_impl(input, indices, output) } -> std::same_as<EngineResult<void>>;
     };
 
+    template<TrainingValue T>
+    static constexpr bool supports_embedding = supports_storage<T> && supports_storage<std::size_t> && requires(
+        const Derived& engine, const Tensor<T>& weight, const Tensor<std::size_t>& ids, Tensor<T>& output
+    ) {
+        { engine.embedding_impl(weight, ids, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_embedding_backward = supports_storage<T> && supports_storage<std::size_t> && requires(
+        const Derived& engine, const Tensor<std::size_t>& ids, const Tensor<T>& dy, Tensor<T>& output
+    ) {
+        { engine.embedding_backward_impl(ids, dy, output) } -> std::same_as<EngineResult<void>>;
+    };
+
     template<typename T>
     static constexpr bool supports_matmul = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.matmul_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
@@ -302,6 +316,14 @@ public:
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> gather_columns(const Tensor<T>& input, std::span<const std::size_t> indices) const requires supports_gather_columns<T>;
 
+    // 连续的 [V,C] 权重按 [B,T] 中的 ID 取行，返回独立的 [B,T,C]。ID 必须小于 V。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> embedding(const Tensor<T>& weight, const Tensor<std::size_t>& ids) const requires supports_embedding<T>;
+
+    // 只借用权重的布局。将连续 dy 的每个 token 累加到对应行，未出现的行返回零。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> embedding_backward(const Tensor<T>& weight, const Tensor<std::size_t>& ids, const Tensor<T>& dy) const requires supports_embedding_backward<T>;
+
     // 同一上下文的 (M,K) × (K,N) 视图相乘，返回独立连续的 (M,N) 张量。K 为零时结果全零。
     template<typename T>
     [[nodiscard]] EngineResult<Tensor<T>> matmul(const Tensor<T>& left, const Tensor<T>& right) const requires supports_matmul<T>;
@@ -510,6 +532,9 @@ private:
     [[nodiscard]] EngineResult<Tensor<T>> allocate(const Shape& shape) const;
 
     [[nodiscard]] EngineResult<void> check_kernel_size(const Shape& shape) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> check_embedding(const Tensor<T>& weight, const Tensor<std::size_t>& ids) const;
 
     template<typename Out, typename L, typename R>
     [[nodiscard]] EngineResult<Tensor<Out>> batched_product(const Tensor<L>& left, const Tensor<R>& right, bool weighted) const;
@@ -1031,6 +1056,66 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::gather_columns(const Tenso
     }
     return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
         return derived().gather_columns_impl(input, indices, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<void> EngineBase<Derived, Context>::check_embedding(const Tensor<T>& weight, const Tensor<std::size_t>& ids) const {
+    if (auto status = check_compute_input(weight, 2); !status) {
+        return status;
+    }
+    if (auto status = check_compute_input(ids, 2); !status) {
+        return status;
+    }
+    if (weight.layout_.shape().empty()) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    if (!weight.layout_.is_contiguous() || !ids.layout_.is_contiguous()) {
+        return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
+    }
+    return {};
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::embedding(const Tensor<T>& weight, const Tensor<std::size_t>& ids) const requires supports_embedding<T> {
+    if (auto status = check_embedding(weight, ids); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto dims = ids.layout_.shape().dimensions();
+    const auto shape = Shape::create({dims[0], dims[1], weight.layout_.shape().dimensions()[1]});
+    if (!shape) {
+        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
+        return std::unexpected(EngineError{code});
+    }
+    return compute_matrix<T>(*shape, [&](Tensor<T>& output) {
+        return derived().embedding_impl(weight, ids, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::embedding_backward(const Tensor<T>& weight, const Tensor<std::size_t>& ids, const Tensor<T>& dy) const requires supports_embedding_backward<T> {
+    if (auto status = check_embedding(weight, ids); !status) {
+        return std::unexpected(status.error());
+    }
+    if (auto status = check_compute_input(dy, 3); !status) {
+        return std::unexpected(status.error());
+    }
+    const auto dims = ids.layout_.shape().dimensions();
+    const auto grad = dy.layout_.shape().dimensions();
+    if (grad[0] != dims[0] || grad[1] != dims[1] || grad[2] != weight.layout_.shape().dimensions()[1]) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (!dy.layout_.is_contiguous()) {
+        return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
+    }
+    return compute_matrix<T>(weight.layout_.shape(), [&](Tensor<T>& output) {
+        if (ids.layout_.shape().empty()) {
+            return derived().zero_impl(output);
+        }
+        return derived().embedding_backward_impl(ids, dy, output);
     });
 }
 

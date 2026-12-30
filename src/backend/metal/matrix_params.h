@@ -80,6 +80,14 @@ struct GatherParams {
     std::uint32_t element_bytes;
 };
 
+struct EmbeddingParams {
+    std::uint32_t vocab_size;
+    std::uint32_t tokens;
+    std::uint32_t width;
+    std::uint32_t values_offset;
+    std::uint32_t ids_offset;
+};
+
 struct ScaledPair {
     MatrixPair inputs;
     float factor;
@@ -127,6 +135,7 @@ static_assert(sizeof(HeadLayoutParams) == 7 * sizeof(std::uint32_t));
 static_assert(sizeof(CausalSoftmaxParams) == sizeof(MatrixPair) + 2 * sizeof(MatrixBatch) + sizeof(std::uint32_t) + sizeof(float));
 static_assert(sizeof(LayerNormParams) == 5 * sizeof(std::uint32_t) + sizeof(float));
 static_assert(sizeof(GatherParams) == sizeof(MatrixLayout) + 2 * sizeof(std::uint32_t));
+static_assert(sizeof(EmbeddingParams) == 5 * sizeof(std::uint32_t));
 static_assert(sizeof(ScaledPair) == sizeof(MatrixPair) + sizeof(float));
 static_assert(sizeof(ClassificationParams) == sizeof(MatrixPair) + 2 * sizeof(std::uint32_t));
 static_assert(sizeof(CrossEntropyParams) == sizeof(ClassificationParams) + sizeof(float));
@@ -178,6 +187,21 @@ static_assert(sizeof(InplaceParams) == 5 * sizeof(std::int32_t));
         return std::nullopt;
     }
     return GatherParams{*layout, static_cast<std::int32_t>(columns), static_cast<std::uint32_t>(element_bytes)};
+}
+
+// 前向的 values 为权重 [V,C]，反向为 dy [B,T,C]。两端统一按 token 和特征平铺寻址。
+[[nodiscard]] inline std::optional<EmbeddingParams> embedding_params(const TensorLayout& values, const TensorLayout& ids, std::size_t vocab_size) noexcept {
+    assert(values.is_contiguous() && ids.is_contiguous());
+    assert(!values.shape().empty() && !ids.shape().empty() && vocab_size != 0);
+    const auto tokens = ids.shape().numel();
+    const auto width = values.shape().dimensions().back();
+    if (tokens > matrix_index_limit / width || vocab_size > matrix_index_limit / width ||
+        values.address_bounds()->last > matrix_index_limit || ids.address_bounds()->last > matrix_index_limit) {
+        return std::nullopt;
+    }
+    return EmbeddingParams{static_cast<std::uint32_t>(vocab_size), static_cast<std::uint32_t>(tokens),
+                           static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(values.offset()),
+                           static_cast<std::uint32_t>(ids.offset())};
 }
 
 [[nodiscard]] inline std::optional<MatrixPair> matmul_params(const TensorLayout& left, const TensorLayout& right) noexcept {

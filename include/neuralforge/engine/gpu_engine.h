@@ -97,6 +97,8 @@ private:
     template<detail::GpuStorageValue T>
     [[nodiscard]] EngineResult<void> gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const;
 
+    [[nodiscard]] EngineResult<void> embedding_impl(const Tensor<float>& weight, const Tensor<std::size_t>& ids, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> batched_matmul_impl(const Tensor<float>& left, const Tensor<float>& right, Tensor<float>& output, bool weighted) const;
 
@@ -334,6 +336,17 @@ template<detail::GpuStorageValue T>
 EngineResult<void> GpuEngine::gather_columns_impl(const Tensor<T>& input, std::span<const std::size_t> indices, Tensor<T>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::gather_columns>(buffer_view(input), indices, sizeof(T), dst));
+}
+
+inline EngineResult<void> GpuEngine::embedding_impl(const Tensor<float>& weight, const Tensor<std::size_t>& ids, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::embedding_f32>(buffer_view(weight), buffer_view(ids), dst));
+}
+
+inline EngineResult<void> GpuEngine::embedding_backward_impl(const Tensor<std::size_t>& ids, const Tensor<float>& dy, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    const auto vocab_size = output.layout().shape().dimensions()[0];
+    return compute_result(context().run<&Operations::embedding_backward_f32>(buffer_view(ids), buffer_view(dy), vocab_size, dst));
 }
 
 template<detail::GpuStorageValue T>

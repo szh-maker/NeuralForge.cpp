@@ -1,0 +1,146 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <random>
+#include <source_location>
+#include <utility>
+#include <vector>
+
+#include <neuralforge/engine/engine_result.h>
+#include <neuralforge/model/transformer_block.h>
+#include <neuralforge/nn/embedding.h>
+
+#include "attention_test_support.h"
+
+namespace embedding_test {
+
+using namespace attention_test_support;
+using neuralforge::Embedding;
+using neuralforge::EngineResult;
+
+inline void reject(const auto& result, EngineErrorCode code, std::source_location where = std::source_location::current()) {
+    check(!result && result.error().code == code, "embedding validation error", where);
+}
+
+template<typename T, typename Engine>
+void test_lookup(const Engine& engine) {
+    // 权重、索引和上游梯度均有非零偏移，索引的前缀故意越界。
+    const auto offset = [&]<typename U>(const Shape& dims, std::vector<U> data) {
+        data.insert(data.begin(), U{17});
+        const auto padded = take(engine.template from_host<U>(shape({data.size()}), data));
+        return take(engine.reshape_view(take(engine.slice_view(padded, 0, 1, dims.numel())), dims));
+    };
+    const std::vector<T> table{-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const auto weight = offset(shape({4, 3}), table);
+    const auto layer = take(Embedding<T>::create(engine, weight));
+    auto ids = offset(shape({2, 3}), std::vector<std::size_t>{3, 1, 3, 0, 3, 1});
+    const auto dims = shape({2, 3, 3});
+    const std::vector<T> upstream{1, 2, 3, 4, 5, 6, -1, 1, -4, 0, 2, 1, -7, 0, 1, 1, -1, -1};
+    const auto dy = offset(dims, upstream);
+    const std::vector<T> output{7, 8, 9, 1, 2, 3, 7, 8, 9, -2, -1, 0, 7, 8, 9, 1, 2, 3};
+    const std::vector<T> gradient{0, 2, 1, 5, 4, 5, 0, 0, 0, -7, 3, 0};
+    const auto inference = take(layer.forward(engine, ids));
+    check(inference.layout().shape() == dims && inference.layout().is_contiguous() && engine.check_disjoint(inference, weight)
+          && read(engine, inference) == output, "gather rows in token order");
+    const auto direct = take(engine.embedding_backward(weight, ids, dy));
+    check(read(engine, direct) == gradient, "sum repeated indices across batches");
+    auto pass = take(layer.forward_train(engine, ids));
+    const auto moved = std::move(pass.output);
+    check(read(engine, moved) == output && engine.zero_inplace(ids), "reuse ID storage after forward");
+    const auto copy = layer;
+    const auto dw = take(copy.backward(engine, pass, dy));
+    check(dw.layout().shape() == weight.layout().shape() && dw.layout().is_contiguous() && engine.check_disjoint(dw, weight)
+          && read(engine, dw) == gradient, "backward uses the original ID snapshot");
+    check(read(engine, dy) == upstream && read(engine, weight) == table, "preserve weight and upstream gradient");
+    check(read(engine, take(layer.backward(engine, pass, dy))) == gradient, "reuse a training record");
+
+    for (const auto& empty : {shape({0, 3}), shape({2, 0})}) {
+        const auto saved = take(layer.forward_train(engine, take(engine.template zeros<std::size_t>(empty))));
+        check(saved.output.layout().shape() == shape({empty.dimensions()[0], empty.dimensions()[1], 3}), "empty sequence layout");
+        const auto zero = take(layer.backward(engine, saved, saved.output));
+        check(read(engine, zero) == std::vector<T>(table.size()), "all rows unused for empty input");
+    }
+}
+
+// 两个表独立训练。相同词在不同位置出现，同一位置在不同样本上共享参数。
+template<typename Engine>
+void test_transformer_input(const Engine& engine) {
+    std::mt19937_64 rng{37};
+    const auto tokens = take(Embedding<float>::create(engine, 3, 4, rng));
+    const auto positions = take(Embedding<float>::create(engine, 2, 4, rng));
+    const auto block = take(neuralforge::TransformerBlock<float>::create(engine, 4, 2, rng));
+    const auto ids = take(engine.template from_host<std::size_t>(shape({2, 2}), std::array<std::size_t, 4>{2, 0, 0, 1}));
+    const auto offsets = take(engine.template from_host<std::size_t>(shape({2, 2}), std::array<std::size_t, 4>{0, 1, 0, 1}));
+    auto word = take(tokens.forward_train(engine, ids));
+    const auto pos = take(positions.forward_train(engine, offsets));
+    auto input = std::move(word.output);
+    check(engine.add_inplace(input, pos.output).has_value(), "combine token and position embeddings");
+    const auto pass = take(block.forward_train(engine, input));
+    const auto grad = take(block.backward(engine, pass, pass.output));
+    const auto dx = read(engine, grad.dx);
+    const auto dw = read(engine, take(tokens.backward(engine, word, grad.dx)));
+    const auto dp = read(engine, take(positions.backward(engine, pos, grad.dx)));
+    for (std::size_t c = 0; c < 4; ++c) {
+        check(dw[c] == dx[4 + c] + dx[8 + c] && dw[4 + c] == dx[12 + c] && dw[8 + c] == dx[c],
+              "accumulate Transformer gradients by token ID");
+        check(dp[c] == dx[c] + dx[8 + c] && dp[4 + c] == dx[4 + c] + dx[12 + c],
+              "accumulate Transformer gradients by sequence position");
+    }
+}
+
+template<typename T, typename Engine>
+void test_collisions(const Engine& engine) {
+    // 整数和能精确表示，任意执行顺序都必须保留全部 4096 次更新。逐次 f16 舍入会停在 2048。
+    const auto weight = take(engine.template zeros<T>(shape({257, 65})));
+    const auto ids = take(engine.template generate<std::size_t>(shape({4, 1024}), [] { return std::size_t{256}; }));
+    std::size_t i = 0;
+    const auto dy = take(engine.template generate<T>(shape({4, 1024, 65}), [&] { return ++i % 65 ? T{1} : T{-1}; }));
+    std::vector<T> expected(257 * 65);
+    std::fill_n(expected.begin() + 256 * 65, 64, T{4096});
+    expected.back() = T{-4096};
+    const auto run = [&]() -> EngineResult<void> {
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            check(read(engine, take(engine.embedding_backward(weight, ids, dy))) == expected, "colliding tokens lose no updates");
+        }
+        return {};
+    };
+    if constexpr (requires { engine.with_command_batch(run); }) {
+        check(engine.with_command_batch(run).has_value(), "embedding backward in command batch");
+    } else {
+        check(run().has_value(), "embedding backward");
+    }
+}
+
+template<typename Engine>
+void test_special_values(const Engine& engine) {
+    constexpr std::uint32_t payload = 0x7fc00017u;
+    const auto weight = take(engine.template from_host<float>(shape({2, 2}), std::array{1.f, 2.f, -0.f, std::bit_cast<float>(payload)}));
+    const auto ids = take(engine.template from_host<std::size_t>(shape({1, 2}), std::array<std::size_t, 2>{1, 1}));
+    const auto y = take(engine.embedding(weight, ids));
+    const auto values = read(engine, y);
+    check(std::signbit(values[0]) && values[0] == 0.f && std::bit_cast<std::uint32_t>(values[1]) == payload,
+          "gather preserves negative zero and NaN payloads");
+    const auto dw = read(engine, take(engine.embedding_backward(weight, ids, y)));
+    check(dw[0] == 0.f && dw[1] == 0.f && dw[2] == 0.f && std::isnan(dw[3]), "NaN propagation stays within one element");
+}
+
+template<typename Engine>
+void test_invalid_ids(const Engine& engine) {
+    const auto weight = take(engine.template zeros<float>(shape({3, 2})));
+    const auto dy = take(engine.template zeros<float>(shape({1, 2, 2})));
+    constexpr auto max_id = std::numeric_limits<std::size_t>::max();
+    for (const auto invalid : {std::size_t{3}, max_id / 2 + 1, max_id}) {
+        const auto ids = take(engine.template from_host<std::size_t>(shape({1, 2}), std::array<std::size_t, 2>{1, invalid}));
+        reject(engine.embedding(weight, ids), EngineErrorCode::invalid_argument);
+        reject(engine.embedding_backward(weight, ids, dy), EngineErrorCode::invalid_argument);
+    }
+}
+
+} // namespace embedding_test

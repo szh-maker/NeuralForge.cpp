@@ -31,6 +31,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 序列层使用 `[B,T,C]`。`Linear::forward_rows` 将展平后的 `[B*T,C]` 作为输入，每行一个 token，`row = batch_index * T + time_index`。它按 `Y = X × Wᵀ + bᵀ` 投影，权重和偏置的存储约定与列样本相同。`backward_rows` 计算 `dX = G × W`、`dW = Gᵀ × X`，并沿 token 轴求和得到列向量 `db`。
 
+[Embedding](../components/embedding.md) 从 `[V,C]` 权重表中按 `[B,T]` 的整数 ID 取行，生成连续的 `[B,T,C]`。反向沿批次和时间轴累加同一 ID 的梯度，返回与表同形的稠密梯度。词表与位置表共享特征宽度，各自的行数可以不同。
+
 [TransformerBlock](../components/transformer-block.md) 两个残差分支的输入、输出和梯度均为连续的 `[B,T,C]`。两条直连路径逐元素相加，反向时各自保留上游梯度。
 
 [FeedForward](../components/feed-forward.md) 以视图将连续的 `[B,T,C]` 展平为 `[B*T,C]`，在 `[B*T,H]` 上执行 GELU，再投影并恢复原形状。两个权重分别为 `[H,C]` 和 `[C,H]`。
