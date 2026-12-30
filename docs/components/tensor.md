@@ -215,6 +215,8 @@ allocation 持有上下文。Tensor 可以比创建它的引擎外观活得更�
 | `argmax_columns(scores)` | 按列取最大值的首个行号，返回形状为 `[1, batch]` 的连续 `Tensor<std::size_t>` |
 | `count_correct(scores, target)` | 比较每列的预测类别和真实类别，返回 `std::size_t` 正确数。无需分配混淆矩阵 |
 | `confusion_matrix(scores, target)` | 返回独立连续的 `[classes, classes]` 计数矩阵，行是真实类别，列是预测类别。标签与边界规则见[分类评估](classification-metrics.md) |
+| `gelu(input)` | 对二维输入逐元素计算 [GELU](feed-forward.md#gelu) 的 tanh 近似，保留形状 |
+| `gelu_backward(input, dy)` | 根据激活前的输入重算导数，逐元素乘以上游梯度。允许同形矩阵共享存储 |
 | `where_positive(condition, values)` | 条件为正时保留对应值，非正时输出正零，条件为 NaN 时传播该 NaN。返回独立的同形连续张量 |
 | `normalized_exp_columns(input)` | 逐列减去最大值后计算归一化指数。输入须为二维矩阵，零行返回 `empty_reduction`，零列保留形状 |
 | `normalized_exp_columns_backward(input, dy)` | 使用原始输入和同形上游梯度计算 [Softmax 输入梯度](softmax.md)。两个算子均支持非连续视图，结果为独立的同形连续张量 |

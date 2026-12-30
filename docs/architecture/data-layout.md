@@ -31,6 +31,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 序列层使用 `[B,T,C]`。`Linear::forward_rows` 将展平后的 `[B*T,C]` 作为输入，每行一个 token，`row = batch_index * T + time_index`。它按 `Y = X × Wᵀ + bᵀ` 投影，权重和偏置的存储约定与列样本相同。`backward_rows` 计算 `dX = G × W`、`dW = Gᵀ × X`，并沿 token 轴求和得到列向量 `db`。
 
+[FeedForward](../components/feed-forward.md) 以视图将连续的 `[B,T,C]` 展平为 `[B*T,C]`，在 `[B*T,H]` 上执行 GELU，再投影并恢复原形状。两个权重分别为 `[H,C]` 和 `[C,H]`。
+
 [LayerNorm](../components/layer-norm.md) 将每个前导索引对应的 `C` 个特征视为一行，参数形状为 `[1,C]`。训练缓存形状为 `[...,C+1]`，末列是各行的标准差倒数。输出和输入梯度保持 `[...,C]` 的原始形状。
 
 ## 多头矩阵布局

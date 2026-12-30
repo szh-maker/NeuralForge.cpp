@@ -90,6 +90,8 @@ private:
         ComputeResult (*add_column_bias_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*sum_columns_f32)(State&, BufferView, Buffer&);
         ComputeResult (*where_positive_f32)(State&, BufferView, BufferView, Buffer&);
+        ComputeResult (*gelu_f32)(State&, BufferView, Buffer&);
+        ComputeResult (*gelu_backward_f32)(State&, BufferView, BufferView, Buffer&);
         ComputeResult (*scaled_difference_f32)(State&, BufferView, BufferView, float, Buffer&);
         ComputeResult (*squared_distance_f32)(State&, BufferView, BufferView, std::size_t, Buffer&);
         ComputeResult (*softmax_f32)(State&, BufferView, Buffer&);

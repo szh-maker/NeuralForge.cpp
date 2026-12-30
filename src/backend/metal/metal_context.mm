@@ -111,6 +111,8 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult add_column_bias_f32(State& state, BufferView input, BufferView bias, Buffer& output);
     [[nodiscard]] static ComputeResult sum_columns_f32(State& state, BufferView input, Buffer& output);
     [[nodiscard]] static ComputeResult where_positive_f32(State& state, BufferView condition, BufferView values, Buffer& output);
+    [[nodiscard]] static ComputeResult gelu_f32(State& state, BufferView input, Buffer& output);
+    [[nodiscard]] static ComputeResult gelu_backward_f32(State& state, BufferView input, BufferView dy, Buffer& output);
     [[nodiscard]] static ComputeResult scaled_difference_f32(
         State& state, BufferView a, BufferView b, float scale, Buffer& output
     );
@@ -487,6 +489,8 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .add_column_bias_f32 = State::add_column_bias_f32,
         .sum_columns_f32 = State::sum_columns_f32,
         .where_positive_f32 = State::where_positive_f32,
+        .gelu_f32 = State::gelu_f32,
+        .gelu_backward_f32 = State::gelu_backward_f32,
         .scaled_difference_f32 = State::scaled_difference_f32,
         .squared_distance_f32 = State::squared_distance_f32,
         .softmax_f32 = State::softmax_f32,
@@ -907,6 +911,25 @@ GpuContext::ComputeResult GpuContext::State::where_positive_f32(State& state, Bu
     const auto dims = condition.layout.shape().dimensions();
     return state.dispatch(@"where_positive_f32", condition.buffer, &values.buffer, output, *params,
                             MTLSizeMake(dims[1], dims[0], 1), @"where_positive_shared_f32");
+}
+
+GpuContext::ComputeResult GpuContext::State::gelu_f32(State& state, BufferView input, Buffer& output) {
+    const auto params = metal::matrix_layout(input.layout);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    const auto dims = input.layout.shape().dimensions();
+    return state.dispatch(@"gelu_f32", input.buffer, nullptr, output, *params, MTLSizeMake(dims[1], dims[0], 1));
+}
+
+GpuContext::ComputeResult GpuContext::State::gelu_backward_f32(State& state, BufferView input, BufferView dy, Buffer& output) {
+    const auto params = metal::matrix_pair(input.layout, dy.layout);
+    if (!params) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    const auto dims = input.layout.shape().dimensions();
+    return state.dispatch(@"gelu_backward_f32", input.buffer, &dy.buffer, output, *params,
+                            MTLSizeMake(dims[1], dims[0], 1), @"gelu_backward_shared_f32");
 }
 
 GpuContext::ComputeResult GpuContext::State::scaled_difference_f32(

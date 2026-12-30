@@ -128,6 +128,16 @@ class EngineBase {
         };
 
     template<TrainingValue T>
+    static constexpr bool supports_gelu = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
+        { engine.gelu_impl(input, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_gelu_backward = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
+        { engine.gelu_backward_impl(input, input, output) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
     static constexpr bool supports_normalized_exp_columns = supports_storage<T> && requires(const Derived& engine, const Tensor<T>& input, Tensor<T>& output) {
         { engine.normalized_exp_columns_impl(input, output) } -> std::same_as<EngineResult<void>>;
     };
@@ -354,6 +364,14 @@ public:
     // 输入允许共享存储或使用非连续视图，结果为独立的连续张量。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<Tensor<T>> where_positive(const Tensor<T>& condition, const Tensor<T>& values) const requires supports_where_positive<T>;
+
+    // 逐元素计算 GELU 的 tanh 近似。二维输入可为空或非连续，结果独立连续且与输入同形。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> gelu(const Tensor<T>& input) const requires supports_gelu<T>;
+
+    // 根据前向输入重算导数并乘以 dy。两者须为同一上下文的同形矩阵，允许非连续视图。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<Tensor<T>> gelu_backward(const Tensor<T>& input, const Tensor<T>& dy) const requires supports_gelu_backward<T>;
 
     // 对二维输入的每一列独立计算归一化指数。行数为零时返回 empty_reduction。
     template<TrainingValue T>
@@ -1315,6 +1333,28 @@ EngineResult<Tensor<T>> EngineBase<Derived, Context>::where_positive(const Tenso
     }
     return compute_matrix<T>(condition.layout_.shape(), [&](Tensor<T>& output) {
         return derived().where_positive_impl(condition, values, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::gelu(const Tensor<T>& input) const requires supports_gelu<T> {
+    if (auto status = check_matrix(input); !status) {
+        return std::unexpected(status.error());
+    }
+    return compute_matrix<T>(input.layout_.shape(), [&](Tensor<T>& output) {
+        return derived().gelu_impl(input, output);
+    });
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<Tensor<T>> EngineBase<Derived, Context>::gelu_backward(const Tensor<T>& input, const Tensor<T>& dy) const requires supports_gelu_backward<T> {
+    if (auto status = check_matrix_pair(input, dy); !status) {
+        return std::unexpected(status.error());
+    }
+    return compute_matrix<T>(input.layout_.shape(), [&](Tensor<T>& output) {
+        return derived().gelu_backward_impl(input, dy, output);
     });
 }
 

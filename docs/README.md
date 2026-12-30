@@ -15,6 +15,7 @@
 | [因果 Softmax](components/softmax.md#因果-softmax) | 注意力得分的缩放、因果掩码、按键归一化和[前反向基准](development/testing-and-performance.md#因果-softmax-基准) |
 | [因果缩放点积注意力](components/attention.md) | Q、K、V 的布局、训练记录、三个输入的梯度和[注意力基准](development/testing-and-performance.md#注意力基准) |
 | [因果多头自注意力](components/multi-head-attention.md) | QKV 投影、分头与合头、参数顺序和[完整层基准](development/testing-and-performance.md#多头注意力基准) |
+| [GELU 与 FeedForward](components/feed-forward.md) | 逐元素激活、逐 token 投影、参数梯度和[性能基准](development/testing-and-performance.md#feedforward-基准) |
 | [LayerNorm](components/layer-norm.md) | 末轴归一化、训练缓存、仿射参数和[性能基准](development/testing-and-performance.md#layernorm-基准) |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
 | [矩阵算子](components/matrix-ops.md) | 表达式、矩阵乘法、偏置广播与归约的形状和数值契约 |
@@ -42,6 +43,7 @@
 - [Linear 全连接层](../include/neuralforge/nn/linear.h) 可按输入和输出宽度初始化，通过 CpuEngine 执行前向与反向计算，返回输入、权重和偏置的梯度。
 - [ReLU](../include/neuralforge/nn/relu.h) 执行逐元素激活。[Softmax](components/softmax.md) 逐列计算类别概率和输入梯度。
 - [MultiHeadAttention](components/multi-head-attention.md) 在 CPU 和 Metal 上执行序列的因果自注意力，支持训练和推理。
+- [FeedForward](components/feed-forward.md) 对每个 token 独立执行两次线性投影和 GELU 激活。
 - [LayerNorm](components/layer-norm.md) 在 CPU 和 Metal 上沿最后一维归一化，支持缩放和平移参数的训练。
 - [MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。[CrossEntropyLoss](../include/neuralforge/nn/cross_entropy_loss.h) 接收原始分类得分和类别索引或概率标签，按样本数取平均。
 - CPU 和 Metal 都支持按列预测类别、统计正确数和生成[混淆矩阵](components/classification-metrics.md#读取混淆矩阵)。[Accuracy](../include/neuralforge/metrics/accuracy.h) 可计算单批和跨批准确率。

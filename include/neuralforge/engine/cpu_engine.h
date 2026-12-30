@@ -24,6 +24,7 @@
 #include <neuralforge/engine/detail/causal_softmax.h>
 #include <neuralforge/engine/detail/classification.h>
 #include <neuralforge/engine/detail/cross_entropy.h>
+#include <neuralforge/engine/detail/gelu.h>
 #include <neuralforge/engine/detail/inplace.h>
 #include <neuralforge/engine/detail/integer.h>
 #include <neuralforge/engine/detail/layer_norm.h>
@@ -117,6 +118,12 @@ private:
     [[nodiscard]] static EngineResult<void> where_positive_impl(const Tensor<T>& condition, const Tensor<T>& values, Tensor<T>& output);
 
     template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> gelu_impl(const Tensor<T>& input, Tensor<T>& output) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> gelu_backward_impl(const Tensor<T>& input, const Tensor<T>& dy, Tensor<T>& output) const;
+
+    template<TrainingValue T>
     [[nodiscard]] static EngineResult<void> normalized_exp_columns_impl(const Tensor<T>& input, Tensor<T>& output);
 
     template<TrainingValue T>
@@ -181,6 +188,9 @@ private:
     template<TrainingValue T, TrainingTarget<T> Target>
     [[nodiscard]] static EngineResult<void> check_exp_difference_input(const Tensor<T>& input, const Tensor<Target>& target);
 
+    template<TrainingValue T, typename Transform>
+    void transform_matrix(Tensor<T>& output, Transform transform) const;
+
     template<bool RootProbability = false, TrainingValue T, typename Transform>
     [[nodiscard]] static EngineResult<void> transform_exp_columns(const Tensor<T>& input, Tensor<T>& output, Transform transform);
 
@@ -188,7 +198,7 @@ private:
     void transform_causal_rows(Tensor<T>& output, Transform transform) const;
 
     template<typename Task>
-    void run_layer_norm_blocks(std::size_t elements, std::size_t blocks, const Task& task) const;
+    void run_blocks(std::size_t elements, std::size_t blocks, const Task& task) const;
 
     template<CpuValue T, typename Op>
     [[nodiscard]] EngineResult<void> binary_inplace(Tensor<T>& dst, const Tensor<T>& src, Op op) const;
@@ -533,6 +543,46 @@ EngineResult<void> CpuEngine::where_positive_impl(const Tensor<T>& condition, co
     return {};
 }
 
+template<TrainingValue T, typename Transform>
+void CpuEngine::transform_matrix(Tensor<T>& output, Transform transform) const {
+    const auto result = contiguous_span(output);
+    const auto cols = output.layout().shape().dimensions()[1];
+    // 按输出元素分块，单行宽矩阵也能并行。只在块首从线性下标恢复行列坐标。
+    constexpr std::size_t block_size = 1024;
+    run_blocks(result.size(), 1 + (result.size() - 1) / block_size, [&](std::size_t block) noexcept {
+        const auto begin = block * block_size;
+        const auto end = std::min(result.size(), begin + block_size);
+        auto row = begin / cols;
+        auto col = begin % cols;
+        for (auto i = begin; i < end; ++i) {
+            result[i] = transform(row, col);
+            if (++col == cols) {
+                ++row;
+                col = 0;
+            }
+        }
+    });
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::gelu_impl(const Tensor<T>& input, Tensor<T>& output) const {
+    const auto input_at = matrix_reader(input);
+    transform_matrix(output, [&](std::size_t row, std::size_t col) {
+        return detail::gelu_element<false>(input_at(row, col));
+    });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::gelu_backward_impl(const Tensor<T>& input, const Tensor<T>& dy, Tensor<T>& output) const {
+    const auto input_at = matrix_reader(input);
+    const auto dy_at = matrix_reader(dy);
+    transform_matrix(output, [&](std::size_t row, std::size_t col) {
+        return detail::gelu_element<true>(input_at(row, col), dy_at(row, col));
+    });
+    return {};
+}
+
 template<TrainingValue T>
 EngineResult<void> CpuEngine::check_exp_capacity(const Tensor<T>& input) noexcept {
     using Wide = std::common_type_t<double, accumulator_t<T>>;
@@ -601,7 +651,7 @@ EngineResult<void> CpuEngine::causal_softmax_backward_impl(const Tensor<T>& prob
 }
 
 template<typename Task>
-void CpuEngine::run_layer_norm_blocks(std::size_t elements, std::size_t blocks, const Task& task) const {
+void CpuEngine::run_blocks(std::size_t elements, std::size_t blocks, const Task& task) const {
     if (executor_ && elements >= 16384 && executor_->parallel_for(blocks, task)) {
         return;
     }
@@ -623,7 +673,7 @@ EngineResult<void> CpuEngine::layer_norm_impl(
     const auto width = scale.size();
     const auto rows = x.size() / width;
     constexpr std::size_t block_rows = 8;
-    run_layer_norm_blocks(x.size(), 1 + (rows - 1) / block_rows, [&](std::size_t block) noexcept {
+    run_blocks(x.size(), 1 + (rows - 1) / block_rows, [&](std::size_t block) noexcept {
         const auto first = block * block_rows;
         const auto end = std::min(rows, first + block_rows);
         for (auto row = first; row < end; ++row) {
@@ -648,7 +698,7 @@ EngineResult<void> CpuEngine::layer_norm_backward_impl(const Tensor<accumulator_
     const auto row_blocks = 1 + (rows - 1) / block_rows;
     const auto col_blocks = 1 + (width - 1) / detail::layer_norm_block;
     // 行块写入 dX，列块写入 dgamma 和 dbeta，两者只读同一份缓存，可一起派发。
-    run_layer_norm_blocks(dx.size(), row_blocks + col_blocks, [&](std::size_t block) noexcept {
+    run_blocks(dx.size(), row_blocks + col_blocks, [&](std::size_t block) noexcept {
         if (block < col_blocks) {
             detail::layer_norm_parameter_gradients<T>(saved, upstream, dg, db, block * detail::layer_norm_block);
             return;
@@ -670,7 +720,7 @@ EngineResult<void> CpuEngine::layer_norm_parameter_gradients_impl(const Tensor<a
     const auto dg = contiguous_span(gradients[0]);
     const auto db = contiguous_span(gradients[1]);
     const auto blocks = 1 + (dg.size() - 1) / detail::layer_norm_block;
-    run_layer_norm_blocks(upstream.size(), blocks, [&](std::size_t block) noexcept {
+    run_blocks(upstream.size(), blocks, [&](std::size_t block) noexcept {
         detail::layer_norm_parameter_gradients<T>(saved, upstream, dg, db, block * detail::layer_norm_block);
     });
     return {};

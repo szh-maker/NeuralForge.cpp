@@ -334,6 +334,7 @@ M、N、K 任一维小于 16 时，独立输入使用 `naive`，共享输入使�
 
 | 组件 | 引擎算子 | Metal 实现 |
 | --- | --- | --- |
+| [GELU](feed-forward.md#gelu) | `gelu`、`gelu_backward` | tanh 近似，反向读取激活前的输入和上游梯度，支持共享缓冲区 |
 | ReLU | `where_positive` | 前向选择输入，反向选择上游梯度。条件非正时写入零，条件为 NaN 时传播 NaN |
 | Softmax | `normalized_exp_columns`、`normalized_exp_columns_backward` | 一个线程处理一个样本列，按列减最大值并补偿求和，反向从原始得分重算 |
 | [因果 Softmax](softmax.md#因果-softmax) | `causal_softmax`、`causal_softmax_backward` | 一个线程组处理一个查询位置，只归约可见键，反向复用前向概率 |

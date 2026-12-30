@@ -34,19 +34,24 @@ struct SequenceOptions {
     Batch batch;
     std::size_t length = 128;
     std::size_t width = 0;  // 多头输入的每头宽度 D，或未分头序列的特征数 C。
+    std::size_t hidden_dim = 0;
     Samples samples{2, 7, 1};
 };
 
 inline SequenceOptions parse_sequence_options(int argc, char** argv, const char* name) {
     const bool has_qkv = std::string_view{name} == "attention";
-    const bool split_heads = std::string_view{name} != "layer_norm";
+    const bool layer_norm = std::string_view{name} == "layer_norm";
+    const bool feed_forward = std::string_view{name} == "feed_forward";
+    const bool split_heads = !layer_norm && !feed_forward;
     auto usage = std::string("Usage: ") + name + "_benchmark [--backend cpu|metal|both] [--threads N]\n";
     usage += split_heads ? "       [--batch BxH] [--seq-len T] [--head-dim D]\n"
                          : "       [--batch B] [--seq-len T] [--features C]\n";
     usage += "       [--warmup N] [--iterations N] [--ops-per-sample N]";
     if (has_qkv) {
         usage += "\n       [--layout separate|packed|all]";
-    } else if (!split_heads) {
+    } else if (feed_forward) {
+        usage += "\n       [--hidden-dim H] (defaults to 4 * features)";
+    } else if (layer_norm) {
         usage += "\n       [--kernel auto|threadgroup|simdgroup|all] (Metal forward/dX reduction)"
                  "\n       [--params-kernel auto|column|tiled|all] (Metal dgamma/dbeta, all also measures params separately)";
     }
@@ -74,10 +79,12 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         } else if (has_qkv && arg == "--layout") {
             check(value == "separate" || value == "packed" || value == "all", usage.c_str());
             options.layout = value;
-        } else if (!split_heads && arg == "--kernel") {
+        } else if (feed_forward && arg == "--hidden-dim") {
+            options.hidden_dim = number(value);
+        } else if (layer_norm && arg == "--kernel") {
             check(value == "auto" || value == "threadgroup" || value == "simdgroup" || value == "all", usage.c_str());
             options.kernel = value;
-        } else if (!split_heads && arg == "--params-kernel") {
+        } else if (layer_norm && arg == "--params-kernel") {
             check(value == "auto" || value == "column" || value == "tiled" || value == "all", usage.c_str());
             options.params_kernel = value;
         } else if (arg == "--warmup") {
@@ -89,6 +96,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
         } else {
             check(false, usage.c_str());
         }
+    }
+    if (feed_forward && options.hidden_dim == 0) {
+        check(options.width <= std::numeric_limits<std::size_t>::max() / 4, "Hidden dimension overflow");
+        options.hidden_dim = 4 * options.width;
     }
     check(options.backend != "metal" || options.threads == 1, "--threads requires --backend cpu or both");
     check(options.backend != "cpu" || options.kernel == "auto", "--kernel requires --backend metal or both");
@@ -154,9 +165,12 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     std::printf("%s f32  %s  seed=5489  warmup=%zu  iterations=%zu  cpu_threads=%zu  ops_per_sample=%zu  %s  batch=%zu",
                 name, NEURALFORGE_BENCHMARK_BUILD, samples.warmup, samples.iterations, options.backend == "metal" ? 0 : options.threads,
                 samples.operations, samples.operations == 1 ? "latency" : "throughput (ms/op)", batch.batches);
-    const bool show_kernel = batch.heads == 0 && options.backend != "cpu";
+    const bool show_kernel = std::string_view{name} == "layer_norm" && options.backend != "cpu";
     if (batch.heads == 0) {
         std::printf("  seq_len=%zu  features=%zu", options.length, options.width);
+        if (options.hidden_dim != 0) {
+            std::printf("  hidden_dim=%zu", options.hidden_dim);
+        }
         if (show_kernel) {
             std::printf("  kernel=%.*s (forward/dX)  params_kernel=%.*s (dgamma/dbeta)",
                         static_cast<int>(options.kernel.size()), options.kernel.data(),

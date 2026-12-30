@@ -17,6 +17,7 @@
 #include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
+#include <neuralforge/nn/detail/sequence.h>
 #include <neuralforge/nn/initializer.h>
 #include <neuralforge/nn/linear.h>
 #include <neuralforge/nn/parameter.h>
@@ -27,8 +28,7 @@ namespace neuralforge {
 namespace detail {
 
 template<typename E, typename T>
-concept AttentionViews = requires(const E& engine, const Tensor<T>& x, const Shape& shape) {
-    { engine.reshape_view(x, shape) } -> std::same_as<EngineResult<Tensor<T>>>;
+concept AttentionViews = SequenceViews<E, T> && requires(const E& engine, const Tensor<T>& x) {
     { engine.permute_view(x, {0, 2, 1, 3}) } -> std::same_as<EngineResult<Tensor<T>>>;
 };
 
@@ -44,16 +44,6 @@ concept MultiHeadBackward = AttentionViews<E, T> && AttentionBackward<E, T> && L
     requires(const E& engine, const Tensor<T>& x) {
         { engine.pack_qkv(x, x, x) } -> std::same_as<EngineResult<Tensor<T>>>;
     };
-
-template<typename Engine, typename T>
-[[nodiscard]] EngineResult<Tensor<T>> attention_view(const Engine& engine, const Tensor<T>& input, std::initializer_list<std::size_t> dims) {
-    const auto shape = Shape::create(dims);
-    if (!shape) {
-        return std::unexpected(EngineError{shape.error() == ShapeError::allocation_failure
-            ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow});
-    }
-    return engine.reshape_view(input, *shape);
-}
 
 } // namespace detail
 
@@ -129,9 +119,6 @@ private:
     explicit MultiHeadAttention(std::shared_ptr<const Projections> projections) noexcept;
 
     [[nodiscard]] static EngineResult<void> check_dimensions(std::size_t width, std::size_t heads) noexcept;
-
-    template<typename Engine>
-    [[nodiscard]] EngineResult<Tensor<T>> flatten(const Engine& engine, const Tensor<T>& input) const;
 
     template<typename Engine>
     [[nodiscard]] EngineResult<std::array<Tensor<T>, 3>> project(const Engine& engine, const Tensor<T>& tokens, const Shape& shape) const;
@@ -230,44 +217,7 @@ auto MultiHeadAttention<T>::make_parameters(const Engine& engine) const -> Engin
     }
     const auto& qkv = projections_->qkv;
     const auto& output = projections_->output;
-    for (const auto* a : {&qkv.weight(), &qkv.bias()}) {
-        for (const auto* b : {&output.weight(), &output.bias()}) {
-            if (auto status = engine.check_disjoint(*a, *b); !status) {
-                return std::unexpected(status.error());
-            }
-        }
-    }
-    auto first = qkv.make_parameters(engine);
-    if (!first) {
-        return std::unexpected(first.error());
-    }
-    auto last = output.make_parameters(engine);
-    if (!last) {
-        return std::unexpected(last.error());
-    }
-    return Parameters{std::move((*first)[0]), std::move((*first)[1]), std::move((*last)[0]), std::move((*last)[1])};
-}
-
-template<TrainingValue T>
-template<typename Engine>
-EngineResult<Tensor<T>> MultiHeadAttention<T>::flatten(const Engine& engine, const Tensor<T>& input) const {
-    if (!projections_) {
-        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
-    }
-    if (auto status = engine.check_compute_input(input, 3); !status) {
-        return std::unexpected(status.error());
-    }
-    const auto dims = input.layout().shape().dimensions();
-    if (dims[2] != embed_dim()) {
-        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
-    }
-    if (dims[1] == 0) {
-        return std::unexpected(EngineError{EngineErrorCode::empty_reduction});
-    }
-    if (!input.layout().is_contiguous()) {
-        return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
-    }
-    return detail::attention_view(engine, input, {dims[0] * dims[1], dims[2]});
+    return detail::projection_parameters(engine, qkv, output);
 }
 
 template<TrainingValue T>
@@ -279,7 +229,7 @@ EngineResult<std::array<Tensor<T>, 3>> MultiHeadAttention<T>::project(const Engi
     if (!packed) {
         return std::unexpected(packed.error());
     }
-    auto heads = detail::attention_view(engine, *packed, {dims[0], dims[1], num_heads(), 3 * width});
+    auto heads = detail::sequence_view(engine, *packed, {dims[0], dims[1], num_heads(), 3 * width});
     if (!heads) {
         return std::unexpected(heads.error());
     }
@@ -311,7 +261,7 @@ auto MultiHeadAttention<T>::forward_train(const Engine& engine, const Tensor<T>&
 template<TrainingValue T>
 template<bool Training, typename Engine>
 auto MultiHeadAttention<T>::run_forward(const Engine& engine, const Tensor<T>& input) const -> EngineResult<std::conditional_t<Training, TrainingPass, Tensor<T>>> {
-    auto tokens = flatten(engine, input);
+    auto tokens = detail::token_rows(engine, input, embed_dim(), true);
     if (!tokens) {
         return std::unexpected(tokens.error());
     }
@@ -365,7 +315,7 @@ template<TrainingValue T>
 template<typename Engine>
 EngineResult<Tensor<T>> MultiHeadAttention<T>::qkv_gradient(const Engine& engine, const TrainingPass& pass, Tensor<T> merged_gradient) const {
     const auto dims = pass.merged_.layout().shape().dimensions();
-    auto blocks = detail::attention_view(engine, merged_gradient, {dims[0], dims[1], num_heads(), embed_dim() / num_heads()});
+    auto blocks = detail::sequence_view(engine, merged_gradient, {dims[0], dims[1], num_heads(), embed_dim() / num_heads()});
     if (!blocks) {
         return std::unexpected(blocks.error());
     }
@@ -381,7 +331,7 @@ EngineResult<Tensor<T>> MultiHeadAttention<T>::qkv_gradient(const Engine& engine
     if (!packed) {
         return std::unexpected(packed.error());
     }
-    return detail::attention_view(engine, *packed, {dims[0] * dims[1], 3 * embed_dim()});
+    return detail::sequence_view(engine, *packed, {dims[0] * dims[1], 3 * embed_dim()});
 }
 
 template<TrainingValue T>
@@ -390,7 +340,7 @@ auto MultiHeadAttention<T>::backward(const Engine& engine, const TrainingPass& p
     if (!projections_ || pass.owner_ != projections_) {
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
     }
-    auto rows = flatten(engine, dy);
+    auto rows = detail::token_rows(engine, dy, embed_dim(), true);
     if (!rows) {
         return std::unexpected(rows.error());
     }

@@ -47,7 +47,7 @@ cmake -S . -B build-metal -DNEURALFORGE_ENABLE_METAL=ON -DBUILD_TESTING=ON -DNEU
 cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_link_test metal_matmul_params_test \
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
-    metal_layer_norm_test metal_cross_entropy_test metal_classification_test metal_gather_test
+    metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_cross_entropy_test metal_classification_test metal_gather_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -186,6 +186,19 @@ ctest --test-dir build-metal-release -R '^(metal_)?layer_norm(_probe)?_test$' --
 同一后端的反向对照复用同一份自动选择的训练前向缓存。上面的命令固定 `dx` 的行归约，将两种参数梯度实现分别用于 `backward` 和 `params`。后者只计算 `dgamma` 和 `dbeta`，`max_abs` 取两组梯度的最大绝对误差。先核对误差和实际内核，再比较 `params` 的 `gpu_ms` 与 `backward` 的 `median_ms`。两个操作分别采样，无法用中位数之差精确推算 `dx` 的耗时。
 
 要测试所有组合，可用 `--kernel all --params-kernel all`。两种行归约和两种参数梯度归约均可用时，Metal 输出两行前向、四行完整反向和两行独立参数梯度。某种实现不可用时，`all` 省略回退产生的重复行。
+
+## FeedForward 基准
+
+[`feed_forward_benchmark`](../../benchmarks/feed_forward_benchmark.cpp) 测量 [FeedForward](../components/feed-forward.md) 的两次线性投影和中间的 GELU。输入为 `[B,T,C]`，`--features` 指定 C，`--hidden-dim` 指定隐藏宽度 H，默认 H 为 4C。
+
+```sh
+cmake --build build-metal-release --target feed_forward_benchmark gelu_test feed_forward_test metal_gelu_test metal_feed_forward_test
+ctest --test-dir build-metal-release -R '^(metal_)?(gelu|feed_forward)_test$' --output-on-failure
+./build-metal-release/benchmarks/feed_forward_benchmark --backend both --threads 8 --batch 2 --seq-len 128 --features 256 --hidden-dim 1024 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/feed_forward_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --hidden-dim 1024 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+`forward` 测推理前向。`backward` 复用计时前准备的训练记录，计算输入梯度及四组参数梯度。两个后端使用相同的单精度输入、权重和上游梯度，参考结果由 CPU 双精度计算。表中 `max_abs` 分别取前向输出或全部五个反向结果的最大绝对误差。归一化、残差连接和优化器更新不计入该基准。
 
 ## 矩阵乘法基准
 

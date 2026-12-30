@@ -1,5 +1,5 @@
 set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark)
-foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark ${attention_benchmarks})
+foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
@@ -56,6 +56,35 @@ if(neuralforge_build_tests)
     add_test(NAME multi_head_attention_benchmark_invalid_layout COMMAND multi_head_attention_benchmark --layout packed)
     set_tests_properties(multi_head_attention_benchmark_weight_overflow multi_head_attention_benchmark_invalid_layout
         PROPERTIES WILL_FAIL TRUE)
+
+    set(feed_forward_args --batch 2 --seq-len 65 --features 17 --hidden-dim 67 --warmup 1 --iterations 2 --ops-per-sample 3)
+    add_test(NAME feed_forward_benchmark_cpu COMMAND feed_forward_benchmark --threads 2 ${feed_forward_args})
+    set_tests_properties(feed_forward_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+        "batch=2 +seq_len=65 +features=17 +hidden_dim=67[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME feed_forward_benchmark_default_hidden COMMAND feed_forward_benchmark
+        --batch 1 --seq-len 1 --features 3 --warmup 0 --iterations 1)
+    set_tests_properties(feed_forward_benchmark_default_hidden PROPERTIES PASS_REGULAR_EXPRESSION "features=3 +hidden_dim=12")
+    add_test(NAME feed_forward_benchmark_invalid_batch COMMAND feed_forward_benchmark --batch 2x3)
+    add_test(NAME feed_forward_benchmark_invalid_features COMMAND feed_forward_benchmark --features 0)
+    add_test(NAME feed_forward_benchmark_invalid_hidden COMMAND feed_forward_benchmark --hidden-dim 0)
+    add_test(NAME feed_forward_benchmark_invalid_kernel COMMAND feed_forward_benchmark --kernel auto)
+    add_test(NAME feed_forward_benchmark_invalid_params_kernel COMMAND feed_forward_benchmark --params-kernel auto)
+    add_test(NAME layer_norm_benchmark_invalid_hidden COMMAND layer_norm_benchmark --hidden-dim 7)
+    add_test(NAME feed_forward_benchmark_default_overflow COMMAND feed_forward_benchmark --features 4611686018427387904)
+    add_test(NAME feed_forward_benchmark_hidden_overflow COMMAND feed_forward_benchmark
+        --batch 1 --seq-len 4294967296 --features 1 --hidden-dim 4294967296)
+    add_test(NAME feed_forward_benchmark_weight_overflow COMMAND feed_forward_benchmark
+        --batch 1 --seq-len 1 --features 4294967296 --hidden-dim 4294967296)
+    add_test(NAME feed_forward_benchmark_group_overflow COMMAND feed_forward_benchmark
+        --batch 1 --seq-len 1 --features 1024 --ops-per-sample 1099511627776)
+    set_tests_properties(feed_forward_benchmark_invalid_batch feed_forward_benchmark_invalid_features
+        feed_forward_benchmark_invalid_hidden feed_forward_benchmark_invalid_kernel feed_forward_benchmark_invalid_params_kernel
+        layer_norm_benchmark_invalid_hidden feed_forward_benchmark_default_overflow feed_forward_benchmark_hidden_overflow
+        feed_forward_benchmark_weight_overflow feed_forward_benchmark_group_overflow PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME feed_forward_benchmark_metal COMMAND feed_forward_benchmark --backend both ${feed_forward_args})
+        set_tests_properties(feed_forward_benchmark_metal PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     set(layer_norm_args --batch 2 --seq-len 65 --features 257 --warmup 1 --iterations 2 --ops-per-sample 3)
     add_test(NAME layer_norm_benchmark_cpu COMMAND layer_norm_benchmark --threads 2 ${layer_norm_args})

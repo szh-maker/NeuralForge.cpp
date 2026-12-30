@@ -112,6 +112,8 @@ private:
     [[nodiscard]] EngineResult<void> add_column_bias_impl(const Tensor<float>& input, const Tensor<float>& bias, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> sum_columns_impl(const Tensor<float>& input, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> where_positive_impl(const Tensor<float>& condition, const Tensor<float>& values, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> gelu_impl(const Tensor<float>& input, Tensor<float>& output) const;
+    [[nodiscard]] EngineResult<void> gelu_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<void> scaled_difference_impl(const Tensor<float>& a, const Tensor<float>& b, float scale, Tensor<float>& output) const;
     [[nodiscard]] EngineResult<float> squared_distance_impl(const Tensor<float>& a, const Tensor<float>& b, std::size_t divisor) const;
     [[nodiscard]] EngineResult<void> normalized_exp_columns_impl(const Tensor<float>& input, Tensor<float>& output) const;
@@ -416,6 +418,16 @@ inline EngineResult<void> GpuEngine::sum_columns_impl(const Tensor<float>& input
 inline EngineResult<void> GpuEngine::where_positive_impl(const Tensor<float>& condition, const Tensor<float>& values, Tensor<float>& output) const {
     auto& dst = *storage_of(output).gpu_handle()->buffer_;
     return compute_result(context().run<&Operations::where_positive_f32>(buffer_view(condition), buffer_view(values), dst));
+}
+
+inline EngineResult<void> GpuEngine::gelu_impl(const Tensor<float>& input, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::gelu_f32>(buffer_view(input), dst));
+}
+
+inline EngineResult<void> GpuEngine::gelu_backward_impl(const Tensor<float>& input, const Tensor<float>& dy, Tensor<float>& output) const {
+    auto& dst = *storage_of(output).gpu_handle()->buffer_;
+    return compute_result(context().run<&Operations::gelu_backward_f32>(buffer_view(input), buffer_view(dy), dst));
 }
 
 inline EngineResult<void> GpuEngine::scaled_difference_impl(const Tensor<float>& a, const Tensor<float>& b, float scale, Tensor<float>& output) const {

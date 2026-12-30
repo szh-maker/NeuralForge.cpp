@@ -4,7 +4,7 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、[GELU 与 FeedForward](../components/feed-forward.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
@@ -38,6 +38,8 @@
 [`ScaledDotProductAttention<T>`](../components/attention.md) 是独立的三输入组件。它在算法层组合批量矩阵乘法、轴置换和因果 Softmax，训练记录随每次前向返回。CPU 和 Metal 共用前向与反向公式，设备调度留在引擎中。
 
 [`MultiHeadAttention<T>`](../components/multi-head-attention.md) 组合两个 `Linear<T>` 和 `ScaledDotProductAttention<T>`，接收三维序列张量。分头使用共享视图，合头和反向打包由引擎负责。参数与梯度按两个投影的前向顺序排列。
+
+[`FeedForward<T>`](../components/feed-forward.md) 组合两个 Linear 和 GELU。它与多头注意力共用序列视图和投影参数校验，保持输入输出布局一致。GELU 由引擎负责逐元素计算。
 
 [`LayerNorm<T>`](../components/layer-norm.md) 维护缩放和平移参数，训练记录持有独立缓存。引擎负责沿最后一维归一化和计算梯度，层与注意力通过连续的 `[B,T,C]` 张量连接。
 

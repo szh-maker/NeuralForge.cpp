@@ -33,6 +33,80 @@ kernel void where_positive_shared_f32(device const float* input [[buffer(0)]], d
     where_positive_element(input, input, output, params, position);
 }
 
+template<bool Gradient>
+inline float gelu_value(float x, float dy) {
+    // Both tails have saturated here. Avoid overflowing the cubic or multiplying infinity by zero.
+    if (x <= -32.0f) {
+        return Gradient ? 0.0f : -0.0f;
+    }
+    if (x >= 32.0f) {
+        return Gradient ? dy : x;
+    }
+
+    // (1 + tanh(u)) / 2 = sigmoid(2u). Compute both probabilities without subtracting from one.
+    constexpr float scale = 1.5957691216057307f; // 2 * sqrt(2 / pi)
+    const float q = 0.044715f * x * x;
+    const float z = scale * x * (1.0f + q);
+    if (z < -80.0f) {
+        // The denominator rounds to one. Even exp(z/2) can flush to zero before
+        // multiplication by dy, so apply the exponential in four factors.
+        const float root = exp(z * 0.25f);
+        if (!Gradient) {
+            return x * root * root * root * root;
+        }
+        const float scaled = (1.0f + scale * x * (1.0f + 3.0f * q)) * root;
+        if (!isfinite(dy) && scaled * root * root * root == 0.0f) {
+            return 0.0f;
+        }
+        return scaled * dy * root * root * root;
+    }
+    const float t = exp(-fabs(z));
+    const float hi = 1.0f / (1.0f + t);
+    const float lo = t * hi;
+    const float p = x < 0.0f ? lo : hi;
+    if (!Gradient) {
+        return x * p;
+    }
+    const float derivative = p + scale * x * (1.0f + 3.0f * q) * lo * hi;
+    return derivative == 0.0f ? 0.0f : dy * derivative;
+}
+
+kernel void gelu_f32(device const float* input [[buffer(0)]], device float* output [[buffer(2)]], constant MatrixLayout& layout [[buffer(3)]], uint2 position [[thread_position_in_grid]]) {
+    if (position.x >= uint(layout.cols) || position.y >= uint(layout.rows)) {
+        return;
+    }
+    const int row = int(position.y);
+    const int col = int(position.x);
+    output[row * layout.cols + col] = gelu_value<false>(input[matrix_index(layout, row, col)], 1.0f);
+}
+
+inline void gelu_backward_element(
+    device const float* input, device const float* dy, device float* output,
+    constant MatrixPair& params, uint2 position
+) {
+    if (position.x >= uint(params.left.cols) || position.y >= uint(params.left.rows)) {
+        return;
+    }
+    const int row = int(position.y);
+    const int col = int(position.x);
+    output[row * params.left.cols + col] = gelu_value<true>(
+        input[matrix_index(params.left, row, col)], dy[matrix_index(params.right, row, col)]);
+}
+
+kernel void gelu_backward_f32(
+    device const float* input [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant MatrixPair& params [[buffer(3)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    gelu_backward_element(input, dy, output, params, position);
+}
+
+kernel void gelu_backward_shared_f32(device const float* input [[buffer(0)]], device float* output [[buffer(2)]], constant MatrixPair& params [[buffer(3)]], uint2 position [[thread_position_in_grid]]) {
+    gelu_backward_element(input, input, output, params, position);
+}
+
 inline void scaled_difference_element(
     device const float* a, device const float* b, device float* output,
     constant ScaledPair& params, uint2 position
