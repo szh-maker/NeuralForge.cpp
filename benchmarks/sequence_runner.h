@@ -38,6 +38,8 @@ struct SequenceOptions {
     std::size_t width = 0;  // 多头输入的每头宽度 D，或未分头序列的特征数 C。
     std::size_t hidden_dim = 0;
     std::size_t vocab_size = 0;
+    std::size_t layers = 0;
+    bool tie_weights = true;
     std::size_t hot_percent = 0;
     Samples samples{2, 7, 1};
 
@@ -55,10 +57,12 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     const bool layer_norm = std::string_view{name} == "layer_norm";
     const bool feed_forward = std::string_view{name} == "feed_forward";
     const bool embedding = std::string_view{name} == "embedding";
-    const bool has_vocab = embedding || std::string_view{name} == "lm_head";
-    const bool split_heads = !layer_norm && !feed_forward && !has_vocab;
+    const bool lm_head = std::string_view{name} == "lm_head";
+    const bool gpt = std::string_view{name} == "gpt";
+    const bool has_vocab = embedding || lm_head || gpt;
+    const bool split_heads = !layer_norm && !feed_forward && !embedding && !lm_head;
     const bool block = std::string_view{name} == "transformer_block";
-    const bool has_hidden = feed_forward || block;
+    const bool has_hidden = feed_forward || block || gpt;
     auto usage = std::string("Usage: ") + name + "_benchmark [--backend cpu|metal|both] [--threads N]\n";
     usage += split_heads ? "       [--batch BxH] [--seq-len T] [--head-dim D]\n"
                          : "       [--batch B] [--seq-len T] [--features C]\n";
@@ -79,7 +83,10 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     } else if (has_vocab) {
         usage += "\n       [--vocab-size V] (defaults to 4096)";
         options.vocab_size = 4096;
-        if (embedding) {
+        if (gpt) {
+            usage += "\n       [--layers N] [--tie-weights on|off] (defaults to 2 layers, weights tied)";
+            options.layers = 2;
+        } else if (embedding) {
             usage += "\n       [--input uniform|repeated|hot] (default uniform)"
                      "\n       [--hot-percent N] (hot only, 1..100, default 50, rounded up to whole tokens)"
                      "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)"
@@ -115,6 +122,11 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
             options.hidden_dim = number(value);
         } else if (has_vocab && arg == "--vocab-size") {
             options.vocab_size = number(value);
+        } else if (gpt && arg == "--layers") {
+            options.layers = number(value);
+        } else if (gpt && arg == "--tie-weights") {
+            check(value == "on" || value == "off", usage.c_str());
+            options.tie_weights = value == "on";
         } else if (embedding && arg == "--ids") {
             check(value == "checked" || value == "cached" || value == "both", usage.c_str());
             options.ids = value;
@@ -236,6 +248,9 @@ int run_sequence(int argc, char** argv, const char* name, Prepare prepare) try {
     }
     if (options.vocab_size != 0) {
         std::printf("  vocab_size=%zu", options.vocab_size);
+    }
+    if (options.layers != 0) {
+        std::printf("  layers=%zu  tie_weights=%s", options.layers, options.tie_weights ? "on" : "off");
     }
     if (!options.input.empty()) {
         std::printf("  input=%.*s", static_cast<int>(options.input.size()), options.input.data());

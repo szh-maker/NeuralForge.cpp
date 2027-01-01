@@ -48,7 +48,7 @@ cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
     metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test \
-    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test metal_lm_head_test
+    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test metal_lm_head_test metal_gpt_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -249,6 +249,25 @@ ctest --test-dir build-metal-release -R '^(metal_)?lm_head_' --output-on-failure
 ```
 
 每个样本保留整组结果。单精度前向输出占 `4 × B × T × V × ops_per_sample` 字节，反向结果占 `4 × (B × T + V) × C × ops_per_sample` 字节。测试大词表时宜先用 `--ops-per-sample 1`。
+
+## GPT 基准
+
+[`gpt_benchmark`](../../benchmarks/gpt_benchmark.cpp) 测量 [GPT](../components/gpt.md) 的完整前向和参数反向。`--batch BxH` 指定批次与头数，`--head-dim D` 决定每头宽度，特征数为 `C = H × D`。默认两层、隐藏宽度 `4C`、词表大小 4096，位置表长度等于 `--seq-len`。用 `--layers`、`--hidden-dim` 和 `--tie-weights on|off` 改变模型结构。
+
+```sh
+cmake --build build-metal-release --target gpt_config_test gpt_test metal_gpt_test gpt_benchmark
+ctest --test-dir build-metal-release -R '^(metal_)?gpt_' --output-on-failure
+./build-metal-release/benchmarks/gpt_benchmark --backend both --threads 8 --batch 2x4 --seq-len 128 --head-dim 64 --layers 2 --vocab-size 4096 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/gpt_benchmark --backend both --threads 8 --batch 2x4 --seq-len 512 --head-dim 64 --layers 2 --vocab-size 4096 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+- `forward` 从整数 ID 开始，计入 ID 校验、位置生成、查表、所有因果块、最终归一化和投影。Metal 在准备下一次前向的 ID 时可能同步之前的命令，一组操作可以发生多次等待。
+- `backward` 复用计时前生成的训练记录，计算所有参数梯度，共享模式还会合并词表梯度。两项计时均排除交叉熵、优化器、结果回读和校验。
+- 模型初始化和输入数据各自使用种子 5489。上游梯度按 `1 / sqrt(B × T × V)` 缩放。CPU 双精度参考模型的初始参数先舍入到单精度。`max_abs` 是最后一组中所有输出或所有参数梯度相对参考值的最大绝对误差。
+
+每个元素的允许误差为 `1e-5 + 1e-5 × abs(reference)`。特征很少时，部分 token 的特征方差很小，归一化和多层反向可能放大单精度舍入误差。例如 `--batch 2x1 --seq-len 64 --head-dim 4 --vocab-size 31` 在 CPU 上可能触发词表梯度校验失败。报错中的 `gradient[i]` 对应 [GPT 参数顺序](../components/gpt.md#前向和反向约定) 的第 i 项，从 0 开始。可对照 `abs_error` 和 `tolerance` 判断超限幅度。
+
+每组保留全部结果。单精度前向输出占 `4 × B × T × V × ops_per_sample` 字节，反向结果占 `4 × parameter_count × ops_per_sample` 字节。双精度参考值、逐层注意力缓存和临时张量另占内存。大模型可先使用 `--ops-per-sample 1`。
 
 ## TransformerBlock 基准
 

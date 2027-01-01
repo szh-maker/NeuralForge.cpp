@@ -55,6 +55,22 @@ void check_gradient_group(const SequenceOptions& options, std::initializer_list<
     }
 }
 
+// 使用与单精度后端完全相同的初始参数，保留双精度计算。临时梯度在参考前向前释放。
+template<typename Model>
+void round_reference_parameters(const CpuEngine& engine, const Model& model) {
+    const auto parameters = take(model.make_parameters(engine), "Cannot bind reference parameters");
+    std::vector<double> host;
+    for (const auto& parameter : parameters) {
+        auto value = parameter.value();
+        host.resize(value.layout().shape().numel());
+        check(engine.read(value, host).has_value(), "Cannot read reference parameter");
+        for (auto& element : host) {
+            element = static_cast<float>(element);
+        }
+        check(engine.write(value, host).has_value(), "Cannot write reference parameter");
+    }
+}
+
 template<typename Layer>
 struct ProjectionInputs {
     Layer layer;
@@ -168,13 +184,11 @@ auto ProjectionReference<ParameterCount>::create(const CpuEngine& cpu, const Pro
     return {cpu, std::move(pass.output), std::move(gradients.dx), std::move(gradients.dparams)};
 }
 
-template<std::size_t ParameterCount>
-template<typename Engine, typename Layer>
-void ProjectionReference<ParameterCount>::measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const Names& names) const {
-    const auto& [layer, x, dy] = inputs;
-    std::vector<float> host;
-    std::vector<double> expected;
-    const auto verify = [&](const char* name, const Tensor<float>& actual, const Tensor<double>& target) {
+// 在一次后端测量内复用读回缓冲区。两个引擎在校验期间均须存活。
+template<typename Engine>
+auto projection_verifier(const Engine& engine, const CpuEngine& reference) {
+    return [&engine, &reference, host = std::vector<float>{}, expected = std::vector<double>{}]
+           (const char* name, const Tensor<float>& actual, const Tensor<double>& target) mutable {
         check(actual.layout().shape() == target.layout().shape(), "Wrong sequence result shape");
         host.resize(actual.layout().shape().numel());
         expected.resize(host.size());
@@ -182,15 +196,23 @@ void ProjectionReference<ParameterCount>::measure(const Engine& engine, Sequence
         double maximum = 0;
         for (std::size_t i = 0; i < host.size(); ++i) {
             const double error = std::abs(host[i] - expected[i]);
-            if (!std::isfinite(error) || error > 1e-5 + 1e-5 * std::abs(expected[i])) {
-                std::fprintf(stderr, "%s mismatch at offset %zu: got %.9g, expected %.9g\n", name, i, host[i], expected[i]);
+            const double tolerance = 1e-5 + 1e-5 * std::abs(expected[i]);
+            if (!std::isfinite(error) || error > tolerance) {
+                std::fprintf(stderr, "%s mismatch at offset %zu: got %.9g, expected %.9g, abs_error=%.9g, tolerance=%.9g\n",
+                             name, i, host[i], expected[i], error, tolerance);
                 std::exit(EXIT_FAILURE);
             }
             maximum = std::max(maximum, error);
         }
         return maximum;
     };
+}
 
+template<std::size_t ParameterCount>
+template<typename Engine, typename Layer>
+void ProjectionReference<ParameterCount>::measure(const Engine& engine, SequenceOptions options, const ProjectionInputs<Layer>& inputs, const Names& names) const {
+    const auto& [layer, x, dy] = inputs;
+    auto verify = projection_verifier(engine, reference);
     options.samples.force_group = true;
     const auto forward = [&] { return layer.forward(engine, x); };
     measure_sequence(engine, options, "forward", forward, [&](const auto& result) {

@@ -52,7 +52,7 @@ correct 4/4
 
 ```sh
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark embedding_benchmark lm_head_benchmark
+cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark embedding_benchmark lm_head_benchmark gpt_benchmark
 ./build-bench/benchmarks/matmul_benchmark --shape 128x784x64 --layout all
 ./build-bench/benchmarks/matmul_benchmark --batch 2x4 --shape 128x64x128 --layout transpose-right --threads 4
 ./build-bench/benchmarks/matmul_benchmark --linear --shape 128x784x64 --threads 4 --ops-per-sample 8
@@ -89,7 +89,10 @@ cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark att
 ./build-bench/benchmarks/embedding_benchmark --batch 2 --seq-len 128 --features 256 --vocab-size 4096 --threads 4 --ops-per-sample 8
 ./build-bench/benchmarks/transformer_block_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --threads 4 --ops-per-sample 8
 ./build-bench/benchmarks/lm_head_benchmark --batch 2 --seq-len 128 --features 256 --vocab-size 4096 --threads 4 --ops-per-sample 8
+./build-bench/benchmarks/gpt_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --layers 2 --vocab-size 4096 --threads 4 --ops-per-sample 8
 ```
+
+[GPT 基准](docs/development/testing-and-performance.md#gpt-基准) 测量从词 ID 到词表得分的完整前向和全部参数的反向。默认共享输入和输出词表，追加 `--tie-weights off` 可测独立输出投影。
 
 使用启用 Metal 的构建时，给 `layer_norm_benchmark` 加上 `--backend both --kernel all`，可以对比两种[行归约内核](docs/development/testing-and-performance.md#layernorm-基准)。用 `--backend both --params-kernel all` 对比按列和二维分块归约，分别查看完整反向和单独计算参数梯度的耗时。
 
@@ -172,6 +175,7 @@ make_xor(const neuralforge::CpuEngine& cpu) {
 | 对每个 token 做两次线性投影和 GELU 激活 | [FeedForward](docs/components/feed-forward.md) |
 | 组合 Pre-LN 因果 Transformer 块，训练全部 12 组参数 | [TransformerBlock](docs/components/transformer-block.md) |
 | 计算每个位置的词表得分，复用词嵌入权重训练 | [LMHead](docs/components/lm-head.md) |
+| 组装多层因果语言模型，计算下一词损失并更新参数 | [GPT](docs/components/gpt.md) |
 | 用类别编号、独热标签或软标签训练分类器 | [交叉熵与三分类训练](docs/components/cross-entropy-loss.md) |
 | 读取预测类别、按样本累计准确率、查看误分类 | [分类评估](docs/components/classification-metrics.md) |
 | 按列划分数据集和遍历小批次 | [TensorDataset 与批次遍历](docs/architecture/data-layout.md#数据集与批次遍历) |

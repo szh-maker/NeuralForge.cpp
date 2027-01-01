@@ -1,4 +1,4 @@
-set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark)
+set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark gpt_benchmark)
 foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark lm_head_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
@@ -23,6 +23,8 @@ if(neuralforge_build_tests)
         set(dimensions "batch=2 +heads=3 +seq_len=65 +head_dim=7")
         if(target STREQUAL "transformer_block_benchmark")
             string(APPEND dimensions " +hidden_dim=84 +input=standardized")
+        elseif(target STREQUAL "gpt_benchmark")
+            string(APPEND dimensions " +hidden_dim=84 +vocab_size=4096 +layers=2 +tie_weights=on")
         endif()
         add_test(NAME ${target}_cpu COMMAND ${target} --threads 2 ${causal_args})
         set_tests_properties(${target}_cpu PROPERTIES PASS_REGULAR_EXPRESSION
@@ -91,6 +93,31 @@ if(neuralforge_build_tests)
         transformer_block_benchmark_invalid_params_kernel transformer_block_benchmark_embed_overflow transformer_block_benchmark_default_overflow
         transformer_block_benchmark_weight_overflow transformer_block_benchmark_hidden_overflow
         transformer_block_benchmark_gradient_overflow PROPERTIES WILL_FAIL TRUE)
+
+    set(untied_args --layers 3 --tie-weights off --vocab-size 37 --hidden-dim 67 ${causal_args})
+    add_test(NAME gpt_benchmark_untied COMMAND gpt_benchmark ${untied_args})
+    set_tests_properties(gpt_benchmark_untied PROPERTIES PASS_REGULAR_EXPRESSION
+        "head_dim=7 +hidden_dim=67 +vocab_size=37 +layers=3 +tie_weights=off[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME gpt_benchmark_invalid_layers COMMAND gpt_benchmark --layers 0)
+    add_test(NAME gpt_benchmark_invalid_tie COMMAND gpt_benchmark --tie-weights unknown)
+    add_test(NAME gpt_benchmark_invalid_vocab COMMAND gpt_benchmark --vocab-size 0)
+    add_test(NAME gpt_benchmark_invalid_hidden COMMAND gpt_benchmark --hidden-dim 0)
+    add_test(NAME gpt_benchmark_invalid_input COMMAND gpt_benchmark --input standardized)
+    add_test(NAME gpt_benchmark_layer_overflow COMMAND gpt_benchmark --layers 18446744073709551615)
+    add_test(NAME gpt_benchmark_logits_overflow COMMAND gpt_benchmark
+        --batch 1x1 --head-dim 1 --seq-len 1024 --vocab-size 18014398509481984)
+    add_test(NAME gpt_benchmark_gradient_overflow COMMAND gpt_benchmark
+        --batch 1x1 --head-dim 1 --seq-len 1 --vocab-size 1 --layers 1024 --ops-per-sample 1099511627776000)
+    add_test(NAME transformer_block_benchmark_invalid_layers COMMAND transformer_block_benchmark --layers 2)
+    add_test(NAME lm_head_benchmark_invalid_tie COMMAND lm_head_benchmark --tie-weights off)
+    set_tests_properties(gpt_benchmark_invalid_layers gpt_benchmark_invalid_tie gpt_benchmark_invalid_vocab
+        gpt_benchmark_invalid_hidden gpt_benchmark_invalid_input gpt_benchmark_layer_overflow
+        gpt_benchmark_logits_overflow gpt_benchmark_gradient_overflow transformer_block_benchmark_invalid_layers
+        lm_head_benchmark_invalid_tie PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME gpt_benchmark_metal_untied COMMAND gpt_benchmark --backend metal ${untied_args})
+        set_tests_properties(gpt_benchmark_metal_untied PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     set(feed_forward_args --batch 2 --seq-len 65 --features 17 --hidden-dim 67 --warmup 1 --iterations 2 --ops-per-sample 3)
     add_test(NAME feed_forward_benchmark_cpu COMMAND feed_forward_benchmark --threads 2 ${feed_forward_args})

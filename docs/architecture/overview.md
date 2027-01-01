@@ -11,7 +11,7 @@
 | L0 基础支持 | 数值 traits、错误类型、断言、[CPU 任务调度](../../include/neuralforge/backend/cpu/cpu_executor.h) | 提供通用支持，不依赖 Matrix、Tensor 或 Layer |
 | L1 数据与代数 | Matrix、Shape、TensorLayout、设备资源、矩阵算法、CPU/GPU 内核 | 存储与通用数学计算，不包含神经网络前后向公式 |
 | L2 计算与算法 | Storage、Tensor、引擎接口与实现、Parameter、Layer、Loss、Optimizer | 引擎执行原语，算法组件组合原语表达公式 |
-| L3 模型组织 | Sequential、LinearSpec、TransformerBlock | 组合网络层、管理训练缓存、收集参数和梯度 |
+| L3 模型组织 | Sequential、LinearSpec、TransformerBlock、GPTConfig、GPT | 组合网络层、管理训练缓存、收集参数和梯度 |
 | L4 领域构建 | 模型工厂、数据集适配与批次准备 | 组装具体任务所需的模型和数据 |
 | L5 用户入口 | 示例、训练和推理程序 | 选择配置，驱动训练循环，输出日志与评估结果 |
 
@@ -40,6 +40,8 @@
 [`Embedding<T>`](../components/embedding.md) 用同一个层类型描述可训练的词表和位置表。层管理权重和训练时的 ID 快照，引擎负责查表、检查 ID 范围和累加重复行的梯度。
 
 [`LMHead<T>`](../components/lm-head.md) 通过矩阵乘法和视图执行词表投影。与词嵌入共享权重时，由嵌入层注册参数，训练代码将两路梯度累加后更新一次。
+
+[`GPT<T>`](../components/gpt.md) 根据 `GPTConfig` 建立独立的因果块，负责生成位置 ID、组合前后向、合并共享词表梯度。CPU 和 Metal 通过同一组引擎原语运行。标签移位、交叉熵和优化器更新由训练入口负责。
 
 [`MultiHeadAttention<T>`](../components/multi-head-attention.md) 组合两个 `Linear<T>` 和 `ScaledDotProductAttention<T>`，接收三维序列张量。分头使用共享视图，合头和反向打包由引擎负责。参数与梯度按两个投影的前向顺序排列。
 

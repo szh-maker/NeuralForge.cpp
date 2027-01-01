@@ -18,6 +18,7 @@
 | [Embedding](components/embedding.md) | 词表和位置表、重复 ID 的梯度累加及[查表基准](development/testing-and-performance.md#embedding-基准) |
 | [TransformerBlock](components/transformer-block.md) | Pre-LN 残差路径、训练记录、参数顺序和[整块基准](development/testing-and-performance.md#transformerblock-基准) |
 | [LMHead](components/lm-head.md) | 无偏置词表投影、交叉熵视图、共享词嵌入权重和[投影基准](development/testing-and-performance.md#lmhead-基准) |
+| [GPT](components/gpt.md) | 多层因果解码器、位置编码、下一词训练和[整模型基准](development/testing-and-performance.md#gpt-基准) |
 | [GELU 与 FeedForward](components/feed-forward.md) | 逐元素激活、逐 token 投影、参数梯度和[性能基准](development/testing-and-performance.md#feedforward-基准) |
 | [LayerNorm](components/layer-norm.md) | 末轴归一化、训练缓存、仿射参数和[性能基准](development/testing-and-performance.md#layernorm-基准) |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
@@ -55,6 +56,7 @@
 - [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
 - [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
 - [TransformerBlock](components/transformer-block.md) 在两个 Pre-LN 残差分支中组合因果注意力和前馈网络。
+- [GPT](components/gpt.md) 将词嵌入和可学习位置嵌入相加，依次经过多个因果块、最后的归一化和词表投影。
 - [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear、ReLU 和 Softmax，支持按尺寸初始化或复用已有层。
 - [Safetensors](../include/neuralforge/io/safetensors.h) 按名称保存和恢复已有模型的参数。[ONNX](../include/neuralforge/io/onnx.h) 可以从支持的推理图重建 Sequential。
 - [TensorDataset](../include/neuralforge/data/tensor_dataset.h) 按列配对输入和标签，支持连续子集视图、按索引复制样本、顺序分批和[随机分批](../include/neuralforge/data/shuffle.h)。[XOR 示例](../examples/xor_training.cpp) 使用同一训练循环执行全批量和小批量训练。
