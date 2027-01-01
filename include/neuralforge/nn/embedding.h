@@ -6,15 +6,14 @@
 #include <cstddef>
 #include <expected>
 #include <memory>
-#include <new>
 #include <random>
 #include <utility>
 
 #include <neuralforge/core/precision.h>
-#include <neuralforge/core/shape.h>
 #include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
+#include <neuralforge/nn/detail/embedding_weight.h>
 #include <neuralforge/nn/initializer.h>
 #include <neuralforge/nn/parameter.h>
 
@@ -114,43 +113,22 @@ template<TrainingValue T>
 template<detail::EmbeddingForward<T> Engine>
 requires detail::GeneratesTensor<Engine, T>
 auto Embedding<T>::create(const Engine& engine, std::size_t num_embeddings, std::size_t embed_dim, std::mt19937_64& rng) -> EngineResult<Embedding> {
-    if (num_embeddings == 0 || embed_dim == 0) {
-        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    auto weight = detail::initialize_embedding_weight<T>(engine, num_embeddings, embed_dim, rng);
+    if (!weight) {
+        return std::unexpected(weight.error());
     }
-    const auto shape = Shape::create({num_embeddings, embed_dim});
-    if (!shape) {
-        const auto code = shape.error() == ShapeError::allocation_failure ? EngineErrorCode::allocation_failure : EngineErrorCode::size_overflow;
-        return std::unexpected(EngineError{code});
-    }
-    auto table = initialize<T>(engine, *shape, Normal{0., 0.02}, rng);
-    if (!table) {
-        return std::unexpected(table.error());
-    }
-    try {
-        return Embedding(std::make_shared<Tensor<T>>(std::move(*table)));
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
-    }
+    return Embedding(std::move(*weight));
 }
 
 template<TrainingValue T>
 template<detail::EmbeddingForward<T> Engine>
 requires detail::ChecksMatrix<Engine, T>
 auto Embedding<T>::create(const Engine& engine, const Tensor<T>& weight) -> EngineResult<Embedding> {
-    if (auto status = engine.check_matrix(weight); !status) {
-        return std::unexpected(status.error());
+    auto table = detail::share_embedding_weight(engine, weight);
+    if (!table) {
+        return std::unexpected(table.error());
     }
-    if (weight.layout().shape().empty()) {
-        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
-    }
-    if (!weight.layout().is_contiguous()) {
-        return std::unexpected(EngineError{EngineErrorCode::unsupported_layout});
-    }
-    try {
-        return Embedding(std::make_shared<Tensor<T>>(weight));
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
-    }
+    return Embedding(std::move(*table));
 }
 
 template<TrainingValue T>

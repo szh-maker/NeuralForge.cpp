@@ -48,7 +48,7 @@ cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
     metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test \
-    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test
+    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test metal_lm_head_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -236,6 +236,19 @@ done
 | `commits`、`waits` | 每个样本实际提交和等待的次数，保留整组计数 |
 
 GPU 执行和宿主等待可能重叠，两列不能相加。反向的 GPU 时间包含梯度表清零。用 `--ops-per-sample 8` 看合并效果，用 `--ops-per-sample 1` 测单次调用延迟。计时统计排除预热、结果读回和数值校验。
+
+## LMHead 基准
+
+[`lm_head_benchmark`](../../benchmarks/lm_head_benchmark.cpp) 使用相同的单精度隐藏状态、词表权重和上游梯度对比 CPU 与 Metal。前向测量 [LMHead](../components/lm-head.md) 的原始得分，反向复用计时前保存的训练记录，同时计算输入和权重梯度。参考值由独立的双精度循环求出。`max_abs` 取前向输出或两项反向结果的最大绝对误差。计时不含交叉熵、查表分支的梯度累加或参数更新。
+
+```sh
+cmake --build build-metal-release --target lm_head_test lm_head_training_test metal_lm_head_test lm_head_benchmark
+ctest --test-dir build-metal-release -R '^(metal_)?lm_head_' --output-on-failure
+./build-metal-release/benchmarks/lm_head_benchmark --backend both --threads 8 --batch 2 --seq-len 128 --features 256 --vocab-size 4096 --warmup 20 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/lm_head_benchmark --backend both --threads 8 --batch 2 --seq-len 512 --features 256 --vocab-size 4096 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+每个样本保留整组结果。单精度前向输出占 `4 × B × T × V × ops_per_sample` 字节，反向结果占 `4 × (B × T + V) × C × ops_per_sample` 字节。测试大词表时宜先用 `--ops-per-sample 1`。
 
 ## TransformerBlock 基准
 

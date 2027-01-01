@@ -55,7 +55,8 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     const bool layer_norm = std::string_view{name} == "layer_norm";
     const bool feed_forward = std::string_view{name} == "feed_forward";
     const bool embedding = std::string_view{name} == "embedding";
-    const bool split_heads = !layer_norm && !feed_forward && !embedding;
+    const bool has_vocab = embedding || std::string_view{name} == "lm_head";
+    const bool split_heads = !layer_norm && !feed_forward && !has_vocab;
     const bool block = std::string_view{name} == "transformer_block";
     const bool has_hidden = feed_forward || block;
     auto usage = std::string("Usage: ") + name + "_benchmark [--backend cpu|metal|both] [--threads N]\n";
@@ -75,14 +76,17 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
     if (block) {
         usage += "\n       [--input standardized|uniform] (defaults to standardized)";
         options.input = "standardized";
-    } else if (embedding) {
-        usage += "\n       [--vocab-size V] [--input uniform|repeated|hot] (defaults to 4096, uniform)"
-                 "\n       [--hot-percent N] (hot only, 1..100, default 50, rounded up to whole tokens)"
-                 "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)"
-                 "\n       [--kernel auto|atomic|grouped|all] (Metal cached backward only, default auto)";
+    } else if (has_vocab) {
+        usage += "\n       [--vocab-size V] (defaults to 4096)";
         options.vocab_size = 4096;
-        options.input = "uniform";
-        options.ids = "both";
+        if (embedding) {
+            usage += "\n       [--input uniform|repeated|hot] (default uniform)"
+                     "\n       [--hot-percent N] (hot only, 1..100, default 50, rounded up to whole tokens)"
+                     "\n       [--ids checked|cached|both] (default both, cached excludes one-time ID preparation)"
+                     "\n       [--kernel auto|atomic|grouped|all] (Metal cached backward only, default auto)";
+            options.input = "uniform";
+            options.ids = "both";
+        }
     }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -109,7 +113,7 @@ inline SequenceOptions parse_sequence_options(int argc, char** argv, const char*
             options.layout = value;
         } else if (has_hidden && arg == "--hidden-dim") {
             options.hidden_dim = number(value);
-        } else if (embedding && arg == "--vocab-size") {
+        } else if (has_vocab && arg == "--vocab-size") {
             options.vocab_size = number(value);
         } else if (embedding && arg == "--ids") {
             check(value == "checked" || value == "cached" || value == "both", usage.c_str());

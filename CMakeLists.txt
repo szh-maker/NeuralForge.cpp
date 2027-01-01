@@ -44,7 +44,8 @@ set(neuralforge_headers
     engine/detail/matmul engine/detail/normalized_exp
     ops/matrix_ops ops/matrix_expr
     nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/scaled_dot_product_attention nn/multi_head_attention
-    nn/detail/sequence nn/embedding nn/layer_norm nn/gelu nn/feed_forward nn/mse_loss nn/cross_entropy_loss
+    nn/detail/sequence nn/detail/embedding_weight nn/embedding nn/lm_head nn/layer_norm nn/gelu nn/feed_forward
+    nn/mse_loss nn/cross_entropy_loss
     optim/sgd metrics/accuracy model/sequential model/transformer_block
     data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result io/mnist_idx io/detail/file_io)
 set(neuralforge_components neuralforge::neuralforge)
@@ -116,7 +117,7 @@ if(neuralforge_build_tests)
     endforeach()
     if(NEURALFORGE_ENABLE_METAL)
         foreach(test IN ITEMS
-                metal_allocation_test metal_engine_test metal_batched_matmul_test metal_gather_test metal_embedding_test
+                metal_allocation_test metal_engine_test metal_batched_matmul_test metal_gather_test metal_embedding_test metal_lm_head_test
                 metal_activation_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test
                 metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test
                 metal_cross_entropy_test metal_classification_test)
@@ -139,6 +140,8 @@ if(neuralforge_build_tests)
     neuralforge_add_test(initializer_test)
     neuralforge_add_test(initialized_layers_test)
     neuralforge_add_test(embedding_test)
+    neuralforge_add_test(lm_head_test)
+    neuralforge_add_test(lm_head_training_test)
     neuralforge_add_test(linear_test)
     neuralforge_add_test(relu_test)
     neuralforge_add_test(gelu_test)

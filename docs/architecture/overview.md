@@ -39,6 +39,8 @@
 
 [`Embedding<T>`](../components/embedding.md) 用同一个层类型描述可训练的词表和位置表。层管理权重和训练时的 ID 快照，引擎负责查表、检查 ID 范围和累加重复行的梯度。
 
+[`LMHead<T>`](../components/lm-head.md) 通过矩阵乘法和视图执行词表投影。与词嵌入共享权重时，由嵌入层注册参数，训练代码将两路梯度累加后更新一次。
+
 [`MultiHeadAttention<T>`](../components/multi-head-attention.md) 组合两个 `Linear<T>` 和 `ScaledDotProductAttention<T>`，接收三维序列张量。分头使用共享视图，合头和反向打包由引擎负责。参数与梯度按两个投影的前向顺序排列。
 
 [`FeedForward<T>`](../components/feed-forward.md) 组合两个 Linear 和 GELU。它与多头注意力共用序列视图和投影参数校验，保持输入输出布局一致。GELU 由引擎负责逐元素计算。

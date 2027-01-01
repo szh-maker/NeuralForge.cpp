@@ -35,6 +35,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 [TransformerBlock](../components/transformer-block.md) 两个残差分支的输入、输出和梯度均为连续的 `[B,T,C]`。两条直连路径逐元素相加，反向时各自保留上游梯度。
 
+[LMHead](../components/lm-head.md) 用 `[V,C]` 权重将连续的 `[B,T,C]` 投影为 `[B,T,V]`。对输出先展平位置轴再转置，即可按 `[V,B*T]` 读取原始得分。第 `b*T+t` 列对应样本 b 的位置 t，整数标签按相同顺序排成 `[1,B*T]`。
+
 [FeedForward](../components/feed-forward.md) 以视图将连续的 `[B,T,C]` 展平为 `[B*T,C]`，在 `[B*T,H]` 上执行 GELU，再投影并恢复原形状。两个权重分别为 `[H,C]` 和 `[C,H]`。
 
 [LayerNorm](../components/layer-norm.md) 将每个前导索引对应的 `C` 个特征视为一行，参数形状为 `[1,C]`。训练缓存形状为 `[...,C+1]`，末列是各行的标准差倒数。输出和输入梯度保持 `[...,C]` 的原始形状。

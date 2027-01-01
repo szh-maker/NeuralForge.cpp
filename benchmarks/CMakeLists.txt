@@ -1,5 +1,5 @@
 set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark)
-foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark ${attention_benchmarks})
+foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark lm_head_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
@@ -121,8 +121,28 @@ if(neuralforge_build_tests)
         set_tests_properties(feed_forward_benchmark_metal PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    set(embedding_args --batch 2 --seq-len 65 --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
-    add_test(NAME embedding_benchmark_cpu COMMAND embedding_benchmark --threads 2 ${embedding_args})
+    set(vocab_args --batch 2 --seq-len 65 --features 17 --vocab-size 37 --warmup 1 --iterations 2 --ops-per-sample 3)
+    add_test(NAME lm_head_benchmark_cpu COMMAND lm_head_benchmark --threads 2 ${vocab_args})
+    set_tests_properties(lm_head_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+        "batch=2 +seq_len=65 +features=17 +vocab_size=37[\r\n]+[^\r\n]*[\r\n]+cpu +forward +[^\r\n]+[\r\n]+cpu +backward +")
+    add_test(NAME lm_head_benchmark_single COMMAND lm_head_benchmark --batch 1 --seq-len 1 --features 1 --vocab-size 1 --warmup 0 --iterations 1)
+    add_test(NAME lm_head_benchmark_invalid_batch COMMAND lm_head_benchmark --batch 2x3)
+    add_test(NAME lm_head_benchmark_invalid_vocab COMMAND lm_head_benchmark --vocab-size 0)
+    add_test(NAME lm_head_benchmark_invalid_ids COMMAND lm_head_benchmark --ids cached)
+    add_test(NAME lm_head_benchmark_logits_overflow COMMAND lm_head_benchmark
+        --batch 1 --seq-len 4294967296 --features 1 --vocab-size 4294967296)
+    add_test(NAME lm_head_benchmark_weight_overflow COMMAND lm_head_benchmark
+        --batch 1 --seq-len 1 --features 4294967296 --vocab-size 4294967296)
+    add_test(NAME lm_head_benchmark_group_overflow COMMAND lm_head_benchmark
+        --batch 1 --seq-len 1 --features 1024 --vocab-size 4096 --ops-per-sample 1099511627776)
+    set_tests_properties(lm_head_benchmark_invalid_batch lm_head_benchmark_invalid_vocab lm_head_benchmark_invalid_ids
+        lm_head_benchmark_logits_overflow lm_head_benchmark_weight_overflow lm_head_benchmark_group_overflow PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME lm_head_benchmark_metal COMMAND lm_head_benchmark --backend both ${vocab_args})
+        set_tests_properties(lm_head_benchmark_metal PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    add_test(NAME embedding_benchmark_cpu COMMAND embedding_benchmark --threads 2 ${vocab_args})
     set(embedding_row " +[^\r\n]*")
     set(embedding_ms "[0-9]+[.][0-9]+")
     set(embedding_median " +[(]median per snapshot, samples=2, warmup=1, excluded from cached timings[)]")
@@ -134,14 +154,14 @@ if(neuralforge_build_tests)
         "cpu +forward${embedding_row}cached${cpu_counts}cpu +backward${embedding_row}cached${cpu_counts}"
         " +cpu prepare_ids_ms=${embedding_ms}${embedding_median}")
     set_tests_properties(embedding_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION "${embedding_cpu_output}")
-    add_test(NAME embedding_benchmark_repeated COMMAND embedding_benchmark --input repeated ${embedding_args})
-    add_test(NAME embedding_benchmark_hot COMMAND embedding_benchmark --input hot ${embedding_args})
+    add_test(NAME embedding_benchmark_repeated COMMAND embedding_benchmark --input repeated ${vocab_args})
+    add_test(NAME embedding_benchmark_hot COMMAND embedding_benchmark --input hot ${vocab_args})
     set_tests_properties(embedding_benchmark_hot PROPERTIES PASS_REGULAR_EXPRESSION "input=hot +hot_percent=50 +ids=both")
-    add_test(NAME embedding_benchmark_hot_all COMMAND embedding_benchmark --hot-percent 100 --input hot ${embedding_args})
-    add_test(NAME embedding_benchmark_checked COMMAND embedding_benchmark --ids checked ${embedding_args})
+    add_test(NAME embedding_benchmark_hot_all COMMAND embedding_benchmark --hot-percent 100 --input hot ${vocab_args})
+    add_test(NAME embedding_benchmark_checked COMMAND embedding_benchmark --ids checked ${vocab_args})
     set_tests_properties(embedding_benchmark_checked PROPERTIES PASS_REGULAR_EXPRESSION "cpu +backward${embedding_row}checked"
         FAIL_REGULAR_EXPRESSION "cached|prepare_ids_ms")
-    add_test(NAME embedding_benchmark_cached COMMAND embedding_benchmark --ids cached --input repeated ${embedding_args})
+    add_test(NAME embedding_benchmark_cached COMMAND embedding_benchmark --ids cached --input repeated ${vocab_args})
     set_tests_properties(embedding_benchmark_cached PROPERTIES PASS_REGULAR_EXPRESSION "cpu +backward${embedding_row}cached"
         FAIL_REGULAR_EXPRESSION "checked")
     add_test(NAME embedding_benchmark_single COMMAND embedding_benchmark --batch 1 --seq-len 1 --features 1 --vocab-size 1 --iterations 1 --warmup 0)
@@ -170,8 +190,8 @@ if(neuralforge_build_tests)
         embedding_benchmark_zero_hot_percent embedding_benchmark_high_hot_percent
         embedding_benchmark_table_overflow embedding_benchmark_group_overflow transformer_block_benchmark_invalid_vocab PROPERTIES WILL_FAIL TRUE)
     if(NEURALFORGE_ENABLE_METAL)
-        add_test(NAME embedding_benchmark_metal COMMAND embedding_benchmark --backend both ${embedding_args})
-        add_test(NAME embedding_benchmark_metal_repeated COMMAND embedding_benchmark --backend metal --input repeated ${embedding_args})
+        add_test(NAME embedding_benchmark_metal COMMAND embedding_benchmark --backend both ${vocab_args})
+        add_test(NAME embedding_benchmark_metal_repeated COMMAND embedding_benchmark --backend metal --input repeated ${vocab_args})
         set(embedding_times " +(-|${embedding_ms}) +${embedding_ms}")
         set(embedding_auto " +metal prepare_ids_ms=${embedding_ms} requested=auto group_ms=${embedding_ms}")
         string(CONCAT embedding_metal_output
