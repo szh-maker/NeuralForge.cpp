@@ -19,6 +19,11 @@ struct Statistics {
     double min_ms;
 };
 
+// 字节数和有效耗时均按单次操作统计，1 GB = 10^9 字节。
+[[nodiscard]] constexpr double effective_gbps(std::size_t bytes, double milliseconds) noexcept {
+    return static_cast<double>(bytes) / (milliseconds * 1e6);
+}
+
 // 输入为各组的总耗时（毫秒）。校验后原地排序，返回每次运算的摊销耗时。
 [[nodiscard]] inline std::optional<Statistics> summarize(std::span<double> samples, std::size_t operations_per_sample = 1) {
     if (samples.empty() || operations_per_sample == 0 || samples.size() > std::numeric_limits<std::size_t>::max() / operations_per_sample) {

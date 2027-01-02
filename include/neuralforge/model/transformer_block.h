@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <limits>
@@ -94,6 +95,10 @@ public:
     template<detail::BindsParameters<T> Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
+    // 与 make_parameters 顺序一致的共享值张量，不分配梯度。
+    template<detail::ChecksMatrix<T> Engine>
+    [[nodiscard]] EngineResult<std::array<Tensor<T>, 12>> parameter_values(const Engine& engine) const;
+
     template<detail::TransformerForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
@@ -108,6 +113,9 @@ public:
 
 private:
     TransformerBlock(Norm first, Attention attention, Norm second, FFN ffn) noexcept;
+
+    template<typename U, typename Collect>
+    [[nodiscard]] EngineResult<std::array<U, 12>> collect_parameters(Collect&& collect) const;
 
     Norm first_;
     Attention attention_;
@@ -184,19 +192,40 @@ std::size_t TransformerBlock<T>::hidden_dim() const noexcept {
 template<TrainingValue T>
 template<detail::BindsParameters<T> Engine>
 auto TransformerBlock<T>::make_parameters(const Engine& engine) const -> EngineResult<Parameters> {
-    auto first = first_.make_parameters(engine);
+    return collect_parameters<Parameter<T>>([&](const auto& layer) { return layer.make_parameters(engine); });
+}
+
+template<TrainingValue T>
+template<detail::ChecksMatrix<T> Engine>
+EngineResult<std::array<Tensor<T>, 12>> TransformerBlock<T>::parameter_values(const Engine& engine) const {
+    return collect_parameters<Tensor<T>>([&]<typename Layer>(const Layer& layer) {
+        if constexpr (std::same_as<Layer, Norm>) {
+            return detail::parameter_values(engine, layer.gamma(), layer.beta());
+        } else {
+            return layer.parameter_values(engine);
+        }
+    });
+}
+
+template<TrainingValue T>
+template<typename U, typename Collect>
+EngineResult<std::array<U, 12>> TransformerBlock<T>::collect_parameters(Collect&& collect) const {
+    if (embed_dim() == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    auto first = collect(first_);
     if (!first) {
         return std::unexpected(first.error());
     }
-    auto attention = attention_.make_parameters(engine);
+    auto attention = collect(attention_);
     if (!attention) {
         return std::unexpected(attention.error());
     }
-    auto second = second_.make_parameters(engine);
+    auto second = collect(second_);
     if (!second) {
         return std::unexpected(second.error());
     }
-    auto ffn = ffn_.make_parameters(engine);
+    auto ffn = collect(ffn_);
     if (!ffn) {
         return std::unexpected(ffn.error());
     }

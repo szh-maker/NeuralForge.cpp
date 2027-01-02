@@ -1,10 +1,14 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <ostream>
 #include <span>
+#include <string>
+#include <variant>
+#include <vector>
 
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
@@ -13,8 +17,29 @@
 #include <neuralforge/io/detail/weight_io.h>
 #include <neuralforge/io/io_result.h>
 #include <neuralforge/model/sequential.h>
+#include <neuralforge/nn/linear.h>
 
 namespace neuralforge {
+
+namespace detail::safetensors {
+
+// 键使用实际层下标，跳过无参数的激活层时仍保留其位置。
+template<WeightFileValue T>
+[[nodiscard]] std::vector<TensorSpec> sequential_specs(const Sequential<T>& model) {
+    std::vector<TensorSpec> specs;
+    const auto layers = model.layers();
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (const auto* linear = std::get_if<Linear<T>>(&layers[i])) {
+            const auto prefix = std::to_string(i);
+            const auto dims = linear->weight().layout().shape().dimensions();
+            specs.push_back({prefix + ".weight", dims[0], dims[1]});
+            specs.push_back({prefix + ".bias", dims[0], 1, true});
+        }
+    }
+    return specs;
+}
+
+} // namespace detail::safetensors
 
 // 按层下标命名参数，权重 [out, in]、偏置 [out]，与 torch.nn.Sequential 对应。
 // 路径须以 .safetensors 结尾，写入完成后才替换目标。
@@ -33,7 +58,7 @@ requires requires(const Engine& engine, const Sequential<T>& model, const Tensor
             return std::unexpected(tensors.error());
         }
         return detail::weights::write_file(path, [&](std::ostream& out) {
-            return detail::safetensors::encode(out, engine, model, std::span{*tensors});
+            return detail::safetensors::encode(out, engine, std::span{*tensors}, detail::safetensors::sequential_specs(model));
         });
     });
 }
@@ -64,7 +89,11 @@ requires requires(const Engine& engine, const Sequential<T>& model, std::span<Te
         if (!in) {
             return std::unexpected(in.error());
         }
-        const auto values = detail::safetensors::decode<T>(*in, model, *tensors);
+        const auto header = detail::safetensors::read_header(*in);
+        if (!header) {
+            return std::unexpected(header.error());
+        }
+        const auto values = detail::safetensors::decode<T>(*in, *header, detail::safetensors::sequential_specs(model));
         if (!values) {
             return std::unexpected(values.error());
         }

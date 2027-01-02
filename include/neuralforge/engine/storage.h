@@ -19,6 +19,10 @@ namespace neuralforge {
 class CpuEngine;
 class GpuEngine;
 
+namespace detail {
+class TensorInterval;
+}
+
 enum class StorageError {
     invalid_allocation,
     size_overflow
@@ -64,10 +68,12 @@ public:
 private:
     friend class CpuEngine;
     friend class GpuEngine;
+    friend class detail::TensorInterval;
     Storage() noexcept = default;
     Storage(Handle handle, size_type count, DeviceInfo device) noexcept;
 
     // 各引擎完成上下文检查后才能访问对应的句柄。
+    [[nodiscard]] const void* allocation_id() const noexcept;
     [[nodiscard]] const CpuHandle& cpu_handle() const noexcept;
     [[nodiscard]] const GpuHandle& gpu_handle() const noexcept;
 
@@ -144,6 +150,16 @@ template<typename T>
 [[nodiscard]] bool Storage<T>::belongs_to(const detail::GpuContext& context) const noexcept {
     const auto* owner = std::get_if<GpuHandle>(&handle_);
     return owner && (*owner)->belongs_to(context);
+}
+
+template<typename T>
+const void* Storage<T>::allocation_id() const noexcept {
+    // 与 shares_allocation 一样按分配对象区分视图，CPU 与 GPU 均无需映射数据。
+    assert(valid());
+    if (const auto* cpu = std::get_if<CpuHandle>(&handle_)) {
+        return cpu->get();
+    }
+    return gpu_handle().get();
 }
 
 template<typename T>

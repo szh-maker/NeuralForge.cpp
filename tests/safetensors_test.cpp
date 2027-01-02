@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -25,6 +27,8 @@
 #include <neuralforge/engine/cpu_engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/gpu_engine.h>
+#include <neuralforge/engine/tensor.h>
+#include <neuralforge/io/detail/safetensors_codec.h>
 #include <neuralforge/model/sequential.h>
 #include <neuralforge/nn/relu.h>
 #include <neuralforge/nn/softmax.h>
@@ -175,6 +179,43 @@ void test_import(const CpuEngine& cpu, const fs::path& path) {
     check(load_weights(cpu, with_softmax, path) && values(cpu, with_softmax) == values(cpu, target),
           "Softmax contributes a layer index but no weight keys");
 }
+
+void test_mixed_state(const CpuEngine& cpu) {
+    namespace codec = neuralforge::detail::safetensors;
+    using codec::TensorSpec;
+    const auto weight = take(cpu.from_host<f16>(take(Shape::create({1, 1})), std::array{f16{1.5f}}));
+    const auto tensors = std::span{&weight, 1};
+    const std::array specs{TensorSpec{"w", 1, 1}};
+    const std::array state_specs{TensorSpec{"m", 1, 1}, TensorSpec{"v", 1, 1}};
+    const std::vector<float> state{-0.1234567f, 1e-12f};
+    std::stringstream stream;
+    const auto write = [&](std::span<const float> src, std::span<const TensorSpec> layout) {
+        return codec::encode_with_state(stream, cpu, tensors, specs, codec::Json::object(), src, layout);
+    };
+    const auto short_state = write(std::span{state}.first(1), state_specs);
+    check(!short_state && short_state.error().code == Code::element_count_mismatch, "short state array");
+    const auto oversized = write(state, std::array{TensorSpec{"m", std::numeric_limits<std::size_t>::max(), 2}});
+    check(!oversized && oversized.error().code == Code::size_overflow, "state shape overflow");
+    check(!write(state, std::array{TensorSpec{"w", 1, 2}}) && stream.str().empty(), "reject duplicate names before writing");
+    check(write(state, state_specs).has_value(), "write F16 weights with F32 moments");
+    auto header = take(codec::read_header(stream));
+    check(header.payload == 10 && header.tensors.at("w").at("dtype") == "F16" &&
+          header.tensors.at("m").at("dtype") == "F32", "mixed precision header");
+    const auto decoded = take(codec::decode_with_state<f16, float>(stream, header, specs, state_specs));
+    check(decoded.first == std::vector{f16{1.5f}} && decoded.second == state, "exact mixed precision round trip");
+
+    // 文件顺序 v、w、m 与宿主存储顺序无关，F32 数据也可能从非对齐地址开始。
+    const auto bytes = stream.str();
+    std::istringstream reordered(bytes.substr(bytes.size() - 4) + bytes.substr(bytes.size() - 10, 6));
+    header.tensors.at("v")["data_offsets"] = {0u, 4u};
+    header.tensors.at("w")["data_offsets"] = {4u, 6u};
+    header.tensors.at("m")["data_offsets"] = {5u, 9u};
+    check(!codec::decode_with_state<f16, float>(reordered, header, specs, state_specs) && reordered.tellg() == 0,
+          "detect overlap between moments and weights before reading");
+    header.tensors.at("m")["data_offsets"] = {6u, 10u};
+    check(take(codec::decode_with_state<f16, float>(reordered, header, specs, state_specs)) == decoded,
+          "interleaved payload order");
+}
 } // namespace
 
 int main() {
@@ -185,6 +226,7 @@ int main() {
     test_round_trip<float>(cpu, path, "F32");
     test_round_trip<double>(cpu, path, "F64");
     test_import(cpu, path);
+    test_mixed_state(cpu);
     auto relu = take(Sequential<float>::create(cpu, ReLU<float>{}));
     write_file(path, std::string("\x02\0\0\0\0\0\0\0{}", 10));
     check(load_weights(cpu, relu, path).has_value(), "empty safetensors without metadata or padding");

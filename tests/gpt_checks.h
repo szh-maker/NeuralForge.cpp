@@ -60,6 +60,8 @@ void test_training(const Engine& engine, bool tied, double tolerance) {
     std::mt19937_64 rng{19}, reference_rng{19};
     const auto model = take(GPT<T>::create(engine, config, rng));
     auto params = take(model.make_parameters(engine));
+    const auto handles = take(model.parameter_values(engine));
+    check(handles.size() == params.size(), "parameter values count each shared weight once");
 
     // 独立拼接双精度前向。显式给出位置和下一词标签，第二个样本从位置零重新开始。
     const auto cpu = take(neuralforge::CpuEngine::create());
@@ -104,6 +106,10 @@ void test_training(const Engine& engine, bool tied, double tolerance) {
     std::size_t count = 0;
     for (std::size_t i = 0; i < params.size(); ++i) {
         const auto& value = params[i].value();
+        const auto& layout = handles[i].layout();
+        check(layout.shape() == value.layout().shape() && layout.offset() == value.layout().offset() && layout.is_contiguous(),
+              "value handles preserve parameter layouts");
+        reject(engine.check_disjoint(handles[i], value), EngineErrorCode::overlapping_write);
         count += value.layout().shape().numel();
         const auto actual = read(engine, value);
         auto expected = read(cpu, weights[i]);
@@ -202,6 +208,7 @@ void test_validation(const Engine& engine, const Engine& other) {
     reject(model.forward(engine, take(other.template zeros<std::size_t>(shape({2, 3})))), EngineErrorCode::device_mismatch);
     reject(model.forward_train(other, ids), EngineErrorCode::device_mismatch);
     reject(model.make_parameters(other), EngineErrorCode::device_mismatch);
+    reject(model.parameter_values(other), EngineErrorCode::device_mismatch);
     reject(model.backward(engine, pass, take(other.template zeros<float>(dy.layout().shape()))), EngineErrorCode::device_mismatch);
 
     const auto empty = take(model.forward_train(engine, take(engine.template zeros<std::size_t>(shape({0, 3})))));

@@ -4,7 +4,7 @@
 
 ## 各层职责
 
-公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、[GELU 与 FeedForward](../components/feed-forward.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter 和 SGD。L3 的 [TransformerBlock](../components/transformer-block.md) 组合两个归一化层、因果多头注意力和前馈层，负责残差连接和训练记录。[Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
+公共库已实现 L0 数值类型与累加 traits，L1 的 Matrix、Shape、TensorLayout、逐元素表达式、矩阵乘法、广播与求和算子，以及 L2 的 Storage、Tensor、CpuEngine、GpuEngine、Linear、ReLU、[Softmax](../components/softmax.md)、[缩放点积注意力](../components/attention.md)、[多头自注意力](../components/multi-head-attention.md)、[LayerNorm](../components/layer-norm.md)、[GELU 与 FeedForward](../components/feed-forward.md)、MSELoss、[CrossEntropyLoss](../components/cross-entropy-loss.md)、Parameter、SGD 和 [AdamW](../components/adamw.md)。L3 的 [TransformerBlock](../components/transformer-block.md) 组合两个归一化层、因果多头注意力和前馈层，负责残差连接和训练记录。[Sequential](../components/sequential.md) 按指定顺序执行各层前向，逆序执行反向。引擎提供可选的融合原语时，相邻层可合并执行。
 
 | 层级 | 组成 | 职责与边界 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | L1 数据与代数 | Matrix、Shape、TensorLayout、设备资源、矩阵算法、CPU/GPU 内核 | 存储与通用数学计算，不包含神经网络前后向公式 |
 | L2 计算与算法 | Storage、Tensor、引擎接口与实现、Parameter、Layer、Loss、Optimizer | 引擎执行原语，算法组件组合原语表达公式 |
 | L3 模型组织 | Sequential、LinearSpec、TransformerBlock、GPTConfig、GPT | 组合网络层、管理训练缓存、收集参数和梯度 |
-| L4 领域构建 | 模型工厂、数据集适配与批次准备 | 组装具体任务所需的模型和数据 |
+| L4 领域构建 | 模型工厂、数据集适配、批次准备与自回归生成 | 组装具体任务所需的模型和数据，管理生成上下文与采样 |
 | L5 用户入口 | 示例、训练和推理程序 | 选择配置，驱动训练循环，输出日志与评估结果 |
 
 层级是职责划分，不要求与目录一一对应。可以跨越中间层使用必要的公开接口，但不能穿透私有存储或形成循环依赖。
@@ -27,7 +27,7 @@
 - Layer、Loss、Optimizer 不读取 Tensor 的 CPU 数组，不自行启动线程或调用 GPU API。
 - `CpuEngine` 的副本共享同一组工作线程。矩阵乘法划分输出列，`CpuExecutor` 通过协程派发任务并等待所有工作线程完成。调度器只接收块编号和计算函数。Tensor 仅持有存储上下文，不持有执行器。
 - `core/` 的设备和上下文契约不依赖具体后端。`Storage` 可以持有 CPU 或 GPU 资源，`CpuEngine` 只访问归属当前 CPU 上下文的资源。算法组件通过引擎操作 Tensor。
-- 同一个层的数学公式应复用于不同后端。ReLU、交叉熵、Adam 等语义属于算法组件。
+- 同一个层的数学公式应复用于不同后端。ReLU、交叉熵、AdamW 等语义属于算法组件。
 
 ## 泛型与对象组织
 
@@ -84,8 +84,10 @@ ReLU、Softmax、MSELoss 和 CrossEntropyLoss 共用[引擎算子接口](../comp
 | `nn/`、`optim/` | L2 参数、网络层、损失和优化器 |
 | `metrics/` | L2 [分类评估](../components/classification-metrics.md)，由引擎提取类别和计数，Accuracy 累计各批样本数与正确数 |
 | `model/` | L3 模型组织，Sequential 支持按规格初始化和从运行时层序列构建 |
-| `io/` | [模型交换与权重文件](../components/serialization.md) 使用公开的模型和引擎接口。[MNIST IDX 读取](../../include/neuralforge/io/mnist_idx.h) 独立解析文件并交给数据集适配器。计算核心不依赖文件格式 |
-| `domain/`、`data/` | L4 模型工厂与数据准备，`data/` 已实现 [TensorDataset 与批次遍历](data-layout.md#数据集与批次遍历) 和 [MNIST 加载](../components/mnist.md) |
+| `inference/` | L4 [自回归生成](../components/gpt.md#自回归生成)，使用模型的末位得分选择下一个 token，与文本编码解耦 |
+| `training/` | L4 [GPT 训练状态](../../include/neuralforge/training/gpt_state.h)，组合模型、AdamW 和每轮训练进度，文件读写由 `io/` 负责 |
+| `io/` | [模型交换与权重文件](../components/serialization.md) 使用公开的模型和引擎接口。[MNIST IDX 读取](../../include/neuralforge/io/mnist_idx.h) 和[文本读取](../../include/neuralforge/io/text.h) 负责文件访问，数据集适配器负责准备样本。计算核心不依赖文件格式 |
+| `domain/`、`data/` | L4 模型工厂与数据准备，含 [TensorDataset 与批次遍历](data-layout.md#数据集与批次遍历)、[MNIST 加载](../components/mnist.md) 和[字节编码与下一词数据集](../components/language-model-dataset.md) |
 | 根目录的 `examples/`、后续 `apps/` | L5 使用示例及训练推理入口 |
 | 根目录的 [`benchmarks/`](../../benchmarks/) | L5 独立性能测试程序，通过公开引擎接口测量，核心库不依赖计时代码 |
 
@@ -101,8 +103,10 @@ ReLU、Softmax、MSELoss 和 CrossEntropyLoss 共用[引擎算子接口](../comp
 
 ## 训练流程与实现顺序
 
-训练循环依次准备批次、执行前向、计算损失及其梯度、执行反向、更新参数。每批更新一次时，SGD 可直接使用本批梯度。跨批累积时，在窗口开始前清零 `Parameter` 的梯度，每批反向后累加，窗口结束时更新。损失平均规则见[数据布局](data-layout.md)。
+训练循环依次准备批次、执行前向、计算损失及其梯度、执行反向、更新参数。每批更新一次时，SGD 和 AdamW 均可直接使用本批梯度。跨批累积时，在窗口开始前清零 `Parameter` 的梯度，每批反向后累加，窗口结束时更新。损失平均规则见[数据布局](data-layout.md)。
+
+AdamW 优化器维护整组步数，计算偏差修正，并指定哪些参数参与衰减。引擎在 `prepare_adamw` 中校验绑定并创建持有两份矩的 `AdamWPlan`，每步由 `adamw_multi_inplace` 统一校验梯度并原地更新。默认逐张量执行。显式启用[多参数融合](../components/adamw.md#多参数融合)后，CPU 缓存跨张量的分块起点并按整组规模调度工作线程，Metal 缓存设备地址和线程组分块表，合并为一次派发。
 
 各层手写 `backward`。`Sequential` 按前向顺序收集每个 Linear 的权重和偏置，`g.dparams[i]` 与 `params[i]` 对应。一次前向的缓存只供原模型或共享副本使用。所有依赖同一组参数的反向都完成后，优化器才能更新参数。
 
-[MNIST 示例](../components/mnist.md) 支持 CPU 和 Metal 训练、评估及模型读写。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输、[按索引采样](../components/tensor.md#按索引复制列)和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可配合 MSELoss 或 CrossEntropyLoss 和 SGD 训练。最后一层 Linear 的原始得分可直接用于计算交叉熵、[准确率和混淆矩阵](../components/classification-metrics.md)。当前已支持独立的因果 Transformer 块。完整语言模型、通用自动微分和混合精度留待后续扩展。
+[MNIST 示例](../components/mnist.md) 支持 CPU 和 Metal 训练、评估及模型读写。`GpuEngine` 复用 `EngineBase` 的校验和视图操作，支持同步传输、[按索引采样](../components/tensor.md#按索引复制列)和 [Metal 单精度矩阵运算](../components/storage.md#metal-矩阵运算)。`Sequential<float>` 可配合 MSELoss 或 CrossEntropyLoss 和 SGD 训练。最后一层 Linear 的原始得分可直接用于计算交叉熵、[准确率和混淆矩阵](../components/classification-metrics.md)。[GPT 示例](../components/gpt.md#下一词训练) 用两层因果解码器、交叉熵和 AdamW 训练下一词预测。

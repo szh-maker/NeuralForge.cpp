@@ -5,10 +5,12 @@
 #include <cstddef>
 #include <expected>
 #include <initializer_list>
+#include <new>
 #include <utility>
 
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
+#include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/nn/linear.h>
@@ -62,6 +64,21 @@ template<typename Engine, typename T>
     }
     const auto dims = input.layout().shape().dimensions();
     return sequence_view(engine, input, {dims[0] * dims[1], dims[2]});
+}
+
+// 只共享矩阵句柄，按传入顺序保留各自的布局，不为读取参数分配梯度。
+template<TrainingValue T, ChecksMatrix<T> Engine, std::same_as<Tensor<T>>... Rest>
+[[nodiscard]] EngineResult<std::array<Tensor<T>, 1 + sizeof...(Rest)>> parameter_values(const Engine& engine, const Tensor<T>& first, const Rest&... rest) {
+    for (const auto* value : {&first, &rest...}) {
+        if (auto status = engine.check_matrix(*value); !status) {
+            return std::unexpected(status.error());
+        }
+    }
+    try {
+        return std::array{first, rest...};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
 }
 
 // 两次线性投影分别校验自身的参数，这里还要排除跨投影的重叠写入。

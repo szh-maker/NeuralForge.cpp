@@ -6,6 +6,7 @@
 #include <expected>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -21,6 +22,7 @@ class TensorLayout;
 namespace neuralforge::detail {
 
 struct EmbeddingGroups;
+struct AdamWDevicePlan;
 
 template<typename T>
 class GpuAllocation;
@@ -51,6 +53,7 @@ private:
 
     friend struct MetalAdapter;
     friend struct EmbeddingGroups;
+    friend struct AdamWDevicePlan;
     using Factory = Result (*)(DeviceInfo);
     static inline constinit std::atomic<Factory> metal_factory_{nullptr};
 
@@ -64,6 +67,26 @@ private:
     struct BufferView {
         const Buffer& buffer;
         const TensorLayout& layout;
+    };
+    struct MutableBufferView {
+        Buffer& buffer;
+        const TensorLayout& layout;
+    };
+    struct AdamWCoefficients {
+        float beta1;
+        float beta2;
+        float correction1;
+        float sqrt_correction2;
+        float learning_rate;
+        float epsilon;
+        float decay_factor;
+    };
+    struct AdamWBindingView {
+        MutableBufferView value;
+        std::optional<BufferView> gradient;
+        MutableBufferView first;
+        MutableBufferView second;
+        bool decay;
     };
     // index_bytes 为零时标签是与得分同形的 float 权重，其他情况按整数类型读取。
     struct TargetView {
@@ -115,6 +138,9 @@ private:
         ComputeResult (*log_softmax_batch_f32)(State&, BufferView, TargetView, std::size_t, Buffer&, float&, std::size_t&);
         ComputeResult (*enqueue_log_softmax_batch_f32)(State&, BufferView, TargetView, Buffer&);
         ComputeResult (*add_scaled_inplace_f32)(State&, Buffer&, const TensorLayout&, BufferView, float);
+        ComputeResult (*adamw_inplace_f32)(State&, MutableBufferView, BufferView, MutableBufferView, MutableBufferView, AdamWCoefficients);
+        ComputeResult (*prepare_adamw_f32)(State&, std::span<const AdamWBindingView>, std::shared_ptr<const AdamWDevicePlan>&);
+        ComputeResult (*adamw_multi_inplace_f32)(State&, const AdamWDevicePlan&, std::span<const BufferView>, AdamWCoefficients);
     };
 
     GpuContext(DeviceInfo device, StateHandle state, const Operations& operations) noexcept;

@@ -1,0 +1,56 @@
+# Run the three training jobs in separate processes. Each epoch includes a partial batch.
+cmake_minimum_required(VERSION 3.30)
+string(RANDOM LENGTH 12 id)
+set(work "${CMAKE_CURRENT_BINARY_DIR}/gpt_resume_${id}")
+file(MAKE_DIRECTORY "${work}")
+
+function(fail message_text)
+    file(REMOVE_RECURSE "${work}")
+    message(FATAL_ERROR "${message_text}")
+endfunction()
+
+function(train log)
+    execute_process(COMMAND "${PROGRAM}" --data "${CORPUS}" --threads 2 ${ARGN}
+        WORKING_DIRECTORY "${work}" RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE detail)
+    if(NOT status EQUAL 0)
+        fail("GPT training failed. ${output} ${detail}")
+    endif()
+    set(${log} "${output}" PARENT_SCOPE)
+endfunction()
+
+set(initial --block-size 7 --batch-size 4 --layers 1 --heads 2 --embed-dim 16 --learning-rate 0.003 --seed 42)
+train(full ${initial} --epochs 6 --checkpoint full.safetensors --save model.safetensors)
+train(first ${initial} --epochs 3 --checkpoint split.safetensors)
+train(last --resume split.safetensors --epochs 3 --checkpoint split.safetensors --save resumed.safetensors)
+if(NOT last MATCHES "epoch 4/6  step 20 " OR NOT last MATCHES "epoch 6/6  step 30 ")
+    fail("Expected 15 previous updates and 15 more after resuming. ${last}")
+endif()
+set(metrics "step [0-9]+  train tokens [0-9]+  val tokens [0-9]+  train loss [0-9.]+  val loss [0-9.]+")
+string(REGEX MATCHALL "${metrics}" expected "${full}")
+string(REGEX MATCHALL "${metrics}" actual "${first}${last}")
+list(LENGTH actual count)
+if(NOT count EQUAL 6 OR NOT actual STREQUAL expected)
+    fail("Training or validation metrics changed on resume. ${expected} / ${actual}")
+endif()
+
+function(compare_files a b)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${a}" "${b}"
+        WORKING_DIRECTORY "${work}" RESULT_VARIABLE status)
+    if(NOT status EQUAL 0)
+        fail("Expected identical files ${a} and ${b}")
+    endif()
+endfunction()
+compare_files(full.safetensors split.safetensors)
+compare_files(model.safetensors resumed.safetensors)
+
+# A one-byte change to the held-out text must not replace the last valid checkpoint.
+file(READ "${CORPUS}" original)
+string(REGEX REPLACE "a$" "b" changed "${original}")
+file(WRITE "${work}/changed.txt" "${changed}")
+execute_process(COMMAND "${PROGRAM}" --data changed.txt --resume split.safetensors --checkpoint split.safetensors
+    WORKING_DIRECTORY "${work}" RESULT_VARIABLE status ERROR_VARIABLE detail)
+if(status EQUAL 0 OR NOT detail MATCHES "Training corpus does not match")
+    fail("Expected a corpus mismatch. ${detail}")
+endif()
+compare_files(full.safetensors split.safetensors)
+file(REMOVE_RECURSE "${work}")

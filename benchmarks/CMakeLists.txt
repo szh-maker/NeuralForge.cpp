@@ -1,5 +1,5 @@
 set(attention_benchmarks causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark transformer_block_benchmark gpt_benchmark)
-foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark lm_head_benchmark ${attention_benchmarks})
+foreach(target IN ITEMS matmul_benchmark layer_norm_benchmark feed_forward_benchmark embedding_benchmark lm_head_benchmark adamw_benchmark ${attention_benchmarks})
     add_executable(${target} ${target}.cpp)
     target_link_libraries(${target} PRIVATE neuralforge::gpu)
     target_compile_definitions(${target} PRIVATE
@@ -8,15 +8,195 @@ endforeach()
 target_include_directories(matmul_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_include_directories(layer_norm_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_include_directories(embedding_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_include_directories(adamw_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_compile_definitions(adamw_benchmark PRIVATE NEURALFORGE_ADAMW_BENCHMARK=1)
 if(NEURALFORGE_ENABLE_METAL)
     target_compile_definitions(neuralforge_metal PRIVATE NEURALFORGE_METAL_BENCHMARK=1)
 endif()
 
 if(neuralforge_build_tests)
     add_executable(benchmark_test ../tests/benchmark_test.cpp)
-    target_include_directories(benchmark_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(benchmark_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../src")
     target_link_libraries(benchmark_test PRIVATE neuralforge::neuralforge)
     add_test(NAME benchmark_test COMMAND benchmark_test)
+
+    add_executable(adamw_formula_test ../tests/adamw_formula_test.cpp)
+    target_include_directories(adamw_formula_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+    target_compile_definitions(adamw_formula_test PRIVATE NEURALFORGE_ADAMW_BENCHMARK=1)
+    target_link_libraries(adamw_formula_test PRIVATE neuralforge::neuralforge)
+    add_test(NAME adamw_formula_test COMMAND adamw_formula_test)
+
+    set(adamw_samples --warmup 1 --iterations 2 --ops-per-sample 3)
+    set(adamw_args --elements 65539 ${adamw_samples})
+    add_test(NAME adamw_benchmark_cpu COMMAND adamw_benchmark --threads 2 ${adamw_args})
+    set(adamw_number "[0-9]+[.][0-9]+")
+    set(adamw_header "max_abs +GB/s +gpu_ms +wait_ms +commits +waits +gpu_GB/s +kernel +threadgroup +formula +params +elems/param +dispatches +encode_ms +fusion")
+    set(adamw_cpu_columns "[^\r\n]* +${adamw_number} +- +- +- +- +- +- +-")
+    set(adamw_cpu_step "cpu +step +${adamw_cpu_columns}")
+    set(adamw_cpu_row "${adamw_cpu_step} +original +1 +65539 +- +- +off")
+    set_tests_properties(adamw_benchmark_cpu PROPERTIES PASS_REGULAR_EXPRESSION
+        "elements=65539 +steps=9 +kernel=auto +threadgroup=auto +formula=original +params=1 +gradients=direct +fusion=off[\r\n]+[^\r\n]*${adamw_header}[\r\n]+${adamw_cpu_row}")
+    add_test(NAME adamw_benchmark_cpu_formulas COMMAND adamw_benchmark --threads 2 --formula all ${adamw_args})
+    set_tests_properties(adamw_benchmark_cpu_formulas PROPERTIES PASS_REGULAR_EXPRESSION
+        "${adamw_cpu_row}[\r\n]+${adamw_cpu_step} +precomputed +1 +65539 +- +- +off[\r\n]+cpu +memory +${adamw_cpu_columns} +memory +1 +65539 +- +- +off")
+    add_test(NAME adamw_benchmark_cpu_params COMMAND adamw_benchmark --params all --gradients bound --elements 1024 --warmup 0 --iterations 2)
+    set(adamw_bound_rows "learning_rate=0[.]0009765625 +elements=1024 [^\r\n]*params=all +gradients=bound +fusion=off[\r\n]+[^\r\n]+")
+    foreach(count IN ITEMS 1 16 64 256 1024)
+        math(EXPR per_param "1024 / ${count}")
+        string(APPEND adamw_bound_rows "[\r\n]+${adamw_cpu_step} +original +${count} +${per_param} +- +- +off")
+    endforeach()
+    set_tests_properties(adamw_benchmark_cpu_params PROPERTIES PASS_REGULAR_EXPRESSION "${adamw_bound_rows}")
+    add_test(NAME adamw_benchmark_bound_formulas COMMAND adamw_benchmark --params 4 --gradients bound --elements 1028
+        --formula all --warmup 5 --iterations 31 --ops-per-sample 32)
+    # Keep the measured sequence at 16,384 updates. Check one full gradient cycle independently.
+    set(adamw_long --elements 1024 --warmup 0 --iterations 32 --ops-per-sample 512)
+    add_test(NAME adamw_benchmark_long_direct COMMAND adamw_benchmark ${adamw_long} --gradients direct --formula all)
+    add_test(NAME adamw_benchmark_long_bound COMMAND adamw_benchmark ${adamw_long} --gradients bound --params 4 --fusion both)
+    set(adamw_replay "steps=16384 [^\r\n]*replay_steps=257 +final_parameters=roundoff_check[\r\n]+[^\r\n]*max_abs +replay_abs +GB/s[^\r\n]+")
+    set_tests_properties(adamw_benchmark_long_direct PROPERTIES PASS_REGULAR_EXPRESSION
+        "${adamw_replay}[\r\n]+${adamw_cpu_step} +original +1 +1024 +- +- +off[\r\n]+${adamw_cpu_step} +precomputed +1 +1024 +- +- +off[\r\n]+cpu +memory +${adamw_cpu_columns} +memory +1 +1024 +- +- +off")
+    set_tests_properties(adamw_benchmark_long_bound PROPERTIES PASS_REGULAR_EXPRESSION
+        "${adamw_replay}[\r\n]+${adamw_cpu_step} +original +4 +256 +- +- +off[\r\n]+${adamw_cpu_step} +original +4 +256 +- +- +on")
+    add_test(NAME adamw_benchmark_cpu_direct COMMAND adamw_benchmark --params 61 --gradients direct --elements 305 --formula all ${adamw_samples})
+    set_tests_properties(adamw_benchmark_cpu_direct PROPERTIES PASS_REGULAR_EXPRESSION
+        "${adamw_cpu_step} +original +61 +5 +- +- +off[\r\n]+${adamw_cpu_step} +precomputed +61 +5 +- +- +off[\r\n]+cpu +memory +${adamw_cpu_columns} +memory +61 +5 +- +- +off")
+    set(adamw_fusion_args --params 4 --elements 1028 ${adamw_samples})
+    set(adamw_cpu_fusion_row "${adamw_cpu_step} +original +4 +257 +- +-")
+    set(adamw_cpu_fusion_rows "${adamw_cpu_fusion_row} +off[\r\n]+${adamw_cpu_fusion_row} +on")
+    add_test(NAME adamw_benchmark_cpu_fusion COMMAND adamw_benchmark --backend cpu --fusion on --gradients direct ${adamw_fusion_args})
+    set_tests_properties(adamw_benchmark_cpu_fusion PROPERTIES PASS_REGULAR_EXPRESSION "${adamw_cpu_fusion_row} +on"
+        FAIL_REGULAR_EXPRESSION "cpu +step +[^\r\n]+[\r\n]+cpu +step")
+    add_test(NAME adamw_benchmark_cpu_fusion_both COMMAND adamw_benchmark --threads 2 --fusion both --gradients bound ${adamw_fusion_args})
+    set_tests_properties(adamw_benchmark_cpu_fusion_both PROPERTIES PASS_REGULAR_EXPRESSION "${adamw_cpu_fusion_rows}")
+    foreach(mode IN ITEMS on both)
+        add_test(NAME adamw_benchmark_cpu_fusion_single_${mode} COMMAND adamw_benchmark --fusion ${mode} ${adamw_args})
+        set_tests_properties(adamw_benchmark_cpu_fusion_single_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "${adamw_cpu_row}"
+            FAIL_REGULAR_EXPRESSION "cpu +step +[^\r\n]+[\r\n]+cpu +step")
+    endforeach()
+    add_test(NAME adamw_benchmark_memory COMMAND adamw_benchmark --formula memory --elements 259 --warmup 1 --iterations 3)
+    add_test(NAME adamw_benchmark_precomputed COMMAND adamw_benchmark --formula precomputed --elements 257 --warmup 0 --iterations 2)
+    add_test(NAME adamw_benchmark_invalid_formula COMMAND adamw_benchmark --formula unknown)
+    add_test(NAME adamw_benchmark_missing_formula COMMAND adamw_benchmark --formula)
+    add_test(NAME adamw_benchmark_zero_params COMMAND adamw_benchmark --params 0)
+    add_test(NAME adamw_benchmark_invalid_params COMMAND adamw_benchmark --params unknown)
+    add_test(NAME adamw_benchmark_missing_params COMMAND adamw_benchmark --params)
+    add_test(NAME adamw_benchmark_uneven_params COMMAND adamw_benchmark --params 3 --elements 16)
+    add_test(NAME adamw_benchmark_uneven_sweep COMMAND adamw_benchmark --params all --elements 512)
+    add_test(NAME adamw_benchmark_invalid_gradients COMMAND adamw_benchmark --gradients unknown)
+    add_test(NAME adamw_benchmark_missing_gradients COMMAND adamw_benchmark --gradients)
+    add_test(NAME adamw_benchmark_invalid_fusion COMMAND adamw_benchmark --fusion auto)
+    add_test(NAME adamw_benchmark_missing_fusion COMMAND adamw_benchmark --fusion)
+    add_test(NAME adamw_benchmark_cpu_fusion_kernel COMMAND adamw_benchmark --backend cpu --fusion on --kernel scalar)
+    add_test(NAME adamw_benchmark_cpu_fusion_width COMMAND adamw_benchmark --backend cpu --fusion both --threadgroup 256)
+    add_test(NAME adamw_benchmark_cpu_fusion_memory COMMAND adamw_benchmark --backend cpu --fusion on --formula memory)
+    add_test(NAME adamw_benchmark_fusion_float4 COMMAND adamw_benchmark --backend metal --fusion on --kernel float4)
+    add_test(NAME adamw_benchmark_fusion_kernels COMMAND adamw_benchmark --backend both --fusion both --kernel all)
+    add_test(NAME adamw_benchmark_fusion_formula COMMAND adamw_benchmark --backend both --fusion on --formula precomputed)
+    add_test(NAME adamw_benchmark_fusion_formulas COMMAND adamw_benchmark --backend metal --fusion both --formula all)
+    add_test(NAME adamw_benchmark_help COMMAND adamw_benchmark --help)
+    string(CONCAT adamw_help "--formula original[|]precomputed[|]memory[|]all[^\r\n]*[\r\n]+"
+        " +[[]--kernel auto[|]scalar[|]float4[|]all[^\r\n]*[\r\n]+"
+        " +[[]--threadgroup auto[|]32[|]64[|]128[|]256[|]512[|]all[^\r\n]*[\r\n]+"
+        " +[[]--params N[|]all[^\r\n]*[\r\n]+ +[[]--gradients direct[|]bound[^\r\n]*[\r\n]+"
+        " +[[]--fusion off[|]on[|]both")
+    set_tests_properties(adamw_benchmark_help PROPERTIES PASS_REGULAR_EXPRESSION "${adamw_help}")
+    add_test(NAME adamw_benchmark_invalid_kernel COMMAND adamw_benchmark --kernel tiled)
+    add_test(NAME adamw_benchmark_cpu_kernel COMMAND adamw_benchmark --backend cpu --kernel float4)
+    add_test(NAME adamw_benchmark_cpu_threadgroup COMMAND adamw_benchmark --backend cpu --threadgroup all)
+    add_test(NAME adamw_benchmark_invalid_threadgroup COMMAND adamw_benchmark --backend metal --threadgroup 96)
+    add_test(NAME adamw_benchmark_zero_threadgroup COMMAND adamw_benchmark --backend both --threadgroup 0)
+    add_test(NAME adamw_benchmark_missing_threadgroup COMMAND adamw_benchmark --threadgroup)
+    add_test(NAME adamw_benchmark_single COMMAND adamw_benchmark --elements 1 --warmup 0 --iterations 1)
+    add_test(NAME adamw_benchmark_invalid_elements COMMAND adamw_benchmark --elements 0)
+    add_test(NAME adamw_benchmark_invalid_group COMMAND adamw_benchmark --ops-per-sample 0)
+    add_test(NAME adamw_benchmark_invalid_threads COMMAND adamw_benchmark --backend metal --threads 2)
+    add_test(NAME adamw_benchmark_storage_overflow COMMAND adamw_benchmark --elements 18446744073709551615)
+    add_test(NAME adamw_benchmark_step_overflow COMMAND adamw_benchmark --warmup 18446744073709551615)
+    add_test(NAME adamw_benchmark_group_overflow COMMAND adamw_benchmark --ops-per-sample 18446744073709551615)
+    set_tests_properties(adamw_benchmark_invalid_elements adamw_benchmark_invalid_group adamw_benchmark_invalid_threads
+        adamw_benchmark_invalid_formula adamw_benchmark_missing_formula
+        adamw_benchmark_zero_params adamw_benchmark_invalid_params adamw_benchmark_missing_params
+        adamw_benchmark_uneven_params adamw_benchmark_uneven_sweep adamw_benchmark_invalid_gradients adamw_benchmark_missing_gradients
+        adamw_benchmark_invalid_fusion adamw_benchmark_missing_fusion
+        adamw_benchmark_cpu_fusion_kernel adamw_benchmark_cpu_fusion_width adamw_benchmark_cpu_fusion_memory
+        adamw_benchmark_fusion_float4 adamw_benchmark_fusion_kernels adamw_benchmark_fusion_formula adamw_benchmark_fusion_formulas
+        adamw_benchmark_invalid_kernel adamw_benchmark_cpu_kernel
+        adamw_benchmark_cpu_threadgroup adamw_benchmark_invalid_threadgroup adamw_benchmark_zero_threadgroup adamw_benchmark_missing_threadgroup
+        adamw_benchmark_storage_overflow adamw_benchmark_step_overflow adamw_benchmark_group_overflow PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        foreach(target IN ITEMS metal_adamw_kernel_test metal_adamw_fusion_test)
+            add_executable(${target} ../tests/${target}.cpp)
+            target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+            target_link_libraries(${target} PRIVATE neuralforge::gpu)
+            add_test(NAME ${target} COMMAND ${target})
+            set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+
+        add_test(NAME adamw_benchmark_metal COMMAND adamw_benchmark --backend both ${adamw_args})
+        set(adamw_device "(-|${adamw_number})")
+        set(adamw_metal_columns "[^\r\n]* +${adamw_number} +${adamw_device} +${adamw_number} +1 +1 +${adamw_device}")
+        set(adamw_metal_row "metal +step +${adamw_metal_columns}")
+        set(adamw_metal_counts "1 +65539 +3 +${adamw_number} +off")
+        set(adamw_metal_default "original +${adamw_metal_counts}")
+        set_tests_properties(adamw_benchmark_metal PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_cpu_row}[\r\n]+${adamw_metal_row} +scalar +[1-9][0-9]* +${adamw_metal_default}")
+        add_test(NAME adamw_benchmark_metal_replay COMMAND adamw_benchmark --backend metal --elements 1024
+            --warmup 1 --iterations 16 --ops-per-sample 128)
+        set_tests_properties(adamw_benchmark_metal_replay PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "replay_steps=257 [^\r\n]*[\r\n]+[^\r\n]+[\r\n]+${adamw_metal_row} +scalar +[1-9][0-9]* +original +1 +1024 +128 +${adamw_number} +off")
+        add_test(NAME adamw_benchmark_metal_all COMMAND adamw_benchmark --backend both --kernel all ${adamw_args})
+        set_tests_properties(adamw_benchmark_metal_all PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_cpu_row}[\r\n]+${adamw_metal_row} +scalar +[1-9][0-9]* +${adamw_metal_default}[\r\n]+${adamw_metal_row} +float4 +[1-9][0-9]* +${adamw_metal_default}")
+        add_test(NAME adamw_benchmark_metal_width COMMAND adamw_benchmark --backend metal --kernel all --threadgroup 64 ${adamw_args})
+        set_tests_properties(adamw_benchmark_metal_width PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_metal_row} +scalar +64 +${adamw_metal_default}[\r\n]+${adamw_metal_row} +float4 +64 +${adamw_metal_default}")
+        add_test(NAME adamw_benchmark_metal_sweep COMMAND adamw_benchmark --backend both --kernel all --threadgroup all ${adamw_args})
+        set_tests_properties(adamw_benchmark_metal_sweep PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_cpu_row}[\r\n]+${adamw_metal_row} +scalar +32 +${adamw_metal_default}[\r\n]+${adamw_metal_row} +scalar +64 +${adamw_metal_default}")
+        add_test(NAME adamw_benchmark_metal_formulas COMMAND adamw_benchmark --backend metal --kernel float4 --threadgroup 64 --formula all ${adamw_args})
+        string(CONCAT adamw_formula_rows "${adamw_metal_row} +float4 +64 +${adamw_metal_default}[\r\n]+"
+            "${adamw_metal_row} +float4 +64 +precomputed +${adamw_metal_counts}[\r\n]+"
+            "metal +memory +${adamw_metal_columns} +float4 +64 +memory +${adamw_metal_counts}")
+        set_tests_properties(adamw_benchmark_metal_formulas PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_formula_rows}")
+        add_test(NAME adamw_benchmark_metal_params COMMAND adamw_benchmark --backend both --params 4 --elements 20 --gradients bound --kernel float4 ${adamw_samples})
+        set_tests_properties(adamw_benchmark_metal_params PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_cpu_step} +original +4 +5 +- +- +off[\r\n]+${adamw_metal_row} +float4 +[1-9][0-9]* +original +4 +5 +12 +${adamw_number} +off")
+        add_test(NAME adamw_benchmark_metal_params_fallback COMMAND adamw_benchmark --backend metal --params 5 --elements 15 --kernel float4 ${adamw_samples})
+        set_tests_properties(adamw_benchmark_metal_params_fallback PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_metal_row} +scalar +[1-9][0-9]* +original +5 +3 +15 +${adamw_number} +off")
+        set(adamw_fusion_row "${adamw_metal_row} +scalar +[1-9][0-9]* +original +4 +257")
+        add_test(NAME adamw_benchmark_metal_fusion_off COMMAND adamw_benchmark --backend metal --fusion off ${adamw_fusion_args})
+        set_tests_properties(adamw_benchmark_metal_fusion_off PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_fusion_row} +12 +${adamw_number} +off")
+        add_test(NAME adamw_benchmark_metal_fusion_on COMMAND adamw_benchmark --backend metal --gradients direct --fusion on ${adamw_fusion_args})
+        set_tests_properties(adamw_benchmark_metal_fusion_on PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_fusion_row} +3 +${adamw_number} +on")
+        add_test(NAME adamw_benchmark_metal_fusion_both COMMAND adamw_benchmark --backend both --kernel scalar
+            --gradients bound --fusion both ${adamw_fusion_args})
+        string(CONCAT adamw_fusion_rows "gradients=bound +fusion=both[\r\n]+[^\r\n]+[\r\n]+"
+            "${adamw_cpu_fusion_rows}[\r\n]+"
+            "${adamw_fusion_row} +12 +${adamw_number} +off[\r\n]+${adamw_fusion_row} +3 +${adamw_number} +on")
+        set_tests_properties(adamw_benchmark_metal_fusion_both PROPERTIES SKIP_RETURN_CODE 77
+            SKIP_REGULAR_EXPRESSION "Skipping AdamW fusion" PASS_REGULAR_EXPRESSION "${adamw_fusion_rows}")
+        add_test(NAME adamw_benchmark_fusion_width COMMAND adamw_benchmark --backend both --threadgroup 256 --fusion on ${adamw_fusion_args})
+        set_tests_properties(adamw_benchmark_fusion_width PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_cpu_fusion_row} +on[\r\n]+${adamw_metal_row} +scalar +256 +original +4 +257 +3 +${adamw_number} +on")
+        add_test(NAME adamw_benchmark_metal_fusion_single COMMAND adamw_benchmark --backend metal --fusion both ${adamw_args})
+        set_tests_properties(adamw_benchmark_metal_fusion_single PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_metal_row} +scalar +[1-9][0-9]* +${adamw_metal_default}"
+            FAIL_REGULAR_EXPRESSION "metal +step +[^\r\n]+[\r\n]+metal +step")
+        add_test(NAME adamw_benchmark_metal_fusion_sweep COMMAND adamw_benchmark --backend metal --threadgroup all --fusion both ${adamw_fusion_args})
+        set_tests_properties(adamw_benchmark_metal_fusion_sweep PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME adamw_benchmark_metal_matrix COMMAND adamw_benchmark --backend both --formula all --kernel all --threadgroup all ${adamw_args})
+        set_tests_properties(adamw_benchmark_metal_matrix PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME adamw_benchmark_metal_single COMMAND adamw_benchmark --backend metal --kernel float4 --elements 257 --warmup 0 --iterations 1)
+        set_tests_properties(adamw_benchmark_metal_single PROPERTIES SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "${adamw_metal_row} +float4")
+        add_test(NAME adamw_benchmark_metal_scalar COMMAND adamw_benchmark --backend metal --kernel scalar ${adamw_args})
+        add_test(NAME adamw_benchmark_metal_fallback COMMAND adamw_benchmark --backend metal --kernel float4 --elements 3)
+        set_tests_properties(adamw_benchmark_metal_scalar adamw_benchmark_metal_fallback PROPERTIES SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "${adamw_metal_row} +scalar")
+    endif()
 
     set(causal_args --batch 2x3 --seq-len 65 --head-dim 7 --warmup 1 --iterations 2 --ops-per-sample 3)
     foreach(target IN LISTS attention_benchmarks)
@@ -293,7 +473,7 @@ if(neuralforge_build_tests)
             layer_norm_benchmark_metal_combinations PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    foreach(target IN ITEMS metal_matmul_probe_test metal_layer_norm_probe_test metal_embedding_probe_test)
+    foreach(target IN ITEMS metal_matmul_probe_test metal_layer_norm_probe_test metal_embedding_probe_test metal_command_probe_test metal_adamw_probe_test)
         add_executable(${target} ../tests/${target}.cpp)
         target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
         target_link_libraries(${target} PRIVATE neuralforge::neuralforge)

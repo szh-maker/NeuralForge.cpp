@@ -5,6 +5,7 @@
 | 数据集 | 本地目录 | 文件说明 |
 | --- | --- | --- |
 | MNIST 手写数字 | `datasets/mnist/` | [MNIST 文件清单](mnist/README.md) |
+| Tiny Shakespeare 文本 | `datasets/tiny-shakespeare/` | [语料下载和 GPT 训练](tiny-shakespeare/README.md) |
 
 新增数据集时，在这里创建同级目录，例如 `datasets/fashion-mnist/`。如果需要共享放置说明，添加该目录的 `README.md`，并在上表中补充链接。
 

@@ -46,13 +46,30 @@ correct 4/4
 
 默认使用 CPU，每批 64 个样本，训练 10 轮。在 macOS 上可配置 `-DNEURALFORGE_ENABLE_METAL=ON` 并重新构建，再给训练或加载命令加上 `--backend metal`。完整训练建议使用 Release 构建。只训练和评估时可以省略 `--save`，无需启用模型读写。参见 [MNIST 后端选择和运行命令](docs/components/mnist.md#训练和评估)。
 
+## GPT 文本训练
+
+[gpt_training](examples/gpt_training.cpp) 使用两层因果 GPT 和 AdamW 学习预测下一个字节。用项目自带的文本就能跑通训练和验证。
+
+```sh
+./build/gpt_training --data README.md --backend cpu --threads 4 --epochs 3
+```
+
+按[数据说明](datasets/tiny-shakespeare/README.md)准备 Tiny Shakespeare 后，省略 `--data` 即可使用该语料。启用 Metal 后可以用 `--backend metal` 训练。参见 [GPT 训练参数与指标](docs/components/gpt.md#用文本文件训练)。
+
+加上 `--save` 可以把 GPT 的结构和权重写入一个 Safetensors 文件。之后用 `--load` 和 `--prompt` [直接续写](docs/components/gpt.md#保存模型与独立推理)，无需原始语料。也可以在训练命令中指定 `--prompt`，在最后一轮验证后立即生成。
+
+```sh
+./build/gpt_training --data README.md --threads 4 --epochs 3 --save build/gpt.safetensors
+./build/gpt_training --load build/gpt.safetensors --prompt "NeuralForge" --max-new-tokens 64 --temperature 0.8 --top-k 20 --sample-seed 42
+```
+
 ## 测量矩阵乘法和注意力性能
 
 可选的 [matmul_benchmark](docs/development/testing-and-performance.md#矩阵乘法基准) 直接调用引擎，无需下载数据集。默认使用 CPU，报告每次调用的耗时、吞吐量和相对于双精度参考值的最大绝对误差。
 
 ```sh
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DNEURALFORGE_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark embedding_benchmark lm_head_benchmark gpt_benchmark
+cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark attention_benchmark multi_head_attention_benchmark layer_norm_benchmark feed_forward_benchmark transformer_block_benchmark embedding_benchmark lm_head_benchmark gpt_benchmark adamw_benchmark
 ./build-bench/benchmarks/matmul_benchmark --shape 128x784x64 --layout all
 ./build-bench/benchmarks/matmul_benchmark --batch 2x4 --shape 128x64x128 --layout transpose-right --threads 4
 ./build-bench/benchmarks/matmul_benchmark --linear --shape 128x784x64 --threads 4 --ops-per-sample 8
@@ -90,9 +107,12 @@ cmake --build build-bench --target matmul_benchmark causal_softmax_benchmark att
 ./build-bench/benchmarks/transformer_block_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --threads 4 --ops-per-sample 8
 ./build-bench/benchmarks/lm_head_benchmark --batch 2 --seq-len 128 --features 256 --vocab-size 4096 --threads 4 --ops-per-sample 8
 ./build-bench/benchmarks/gpt_benchmark --batch 2x4 --seq-len 128 --head-dim 64 --layers 2 --vocab-size 4096 --threads 4 --ops-per-sample 8
+./build-bench/benchmarks/adamw_benchmark --elements 1048576 --threads 4 --ops-per-sample 8
 ```
 
 [GPT 基准](docs/development/testing-and-performance.md#gpt-基准) 测量从词 ID 到词表得分的完整前向和全部参数的反向。默认共享输入和输出词表，追加 `--tie-weights off` 可测独立输出投影。
+
+[AdamW 基准](docs/development/testing-and-performance.md#adamw-基准) 报告每步耗时与等效带宽。用 `--backend both --params all --gradients bound --fusion both` 可在固定元素总数下[对比逐张量和融合更新](docs/development/testing-and-performance.md#对比-adamw-多参数更新)，Metal 还会报告派发次数、命令编码、GPU 执行与宿主等待耗时。用 `--formula all` 可[对比原公式、预计算和等量访存](docs/development/testing-and-performance.md#对比-adamw-公式和访存开销)。用 `--backend both --kernel all --threadgroup all` 可对比标量和 `float4` 内核在[五档线程组尺寸](docs/development/testing-and-performance.md#对比-adamw-的线程组尺寸)下的表现。
 
 使用启用 Metal 的构建时，给 `layer_norm_benchmark` 加上 `--backend both --kernel all`，可以对比两种[行归约内核](docs/development/testing-and-performance.md#layernorm-基准)。用 `--backend both --params-kernel all` 对比按列和二维分块归约，分别查看完整反向和单独计算参数梯度的耗时。
 
@@ -175,7 +195,8 @@ make_xor(const neuralforge::CpuEngine& cpu) {
 | 对每个 token 做两次线性投影和 GELU 激活 | [FeedForward](docs/components/feed-forward.md) |
 | 组合 Pre-LN 因果 Transformer 块，训练全部 12 组参数 | [TransformerBlock](docs/components/transformer-block.md) |
 | 计算每个位置的词表得分，复用词嵌入权重训练 | [LMHead](docs/components/lm-head.md) |
-| 组装多层因果语言模型，计算下一词损失并更新参数 | [GPT](docs/components/gpt.md) |
+| 组装多层因果语言模型，计算下一词损失并更新参数 | [GPT](docs/components/gpt.md)、[AdamW](docs/components/adamw.md) |
+| 将文本编码为字节 ID，切分训练集与验证集，生成下一词预测批次 | [ByteTokenizer 与 LanguageModelDataset](docs/components/language-model-dataset.md) |
 | 用类别编号、独热标签或软标签训练分类器 | [交叉熵与三分类训练](docs/components/cross-entropy-loss.md) |
 | 读取预测类别、按样本累计准确率、查看误分类 | [分类评估](docs/components/classification-metrics.md) |
 | 按列划分数据集和遍历小批次 | [TensorDataset 与批次遍历](docs/architecture/data-layout.md#数据集与批次遍历) |

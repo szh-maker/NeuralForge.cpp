@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <expected>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -55,7 +57,7 @@ public:
     [[nodiscard]] EngineResult<void> with_command_batch(Fn&& fn) const;
 
     // 延迟读取分类统计。返回各批平均损失按样本数加权的总和、正确数与样本数。
-    // 同一线程和上下文的原地加法受设备校验保护，出错前的更新不会回滚。
+    // 同一线程和上下文的原地加法受设备校验保护，AdamW 更新前会先收集待校验的统计。出错前的更新不会回滚。
     template<typename Fn>
     requires requires(Fn& fn) { { fn() } -> std::same_as<EngineResult<void>>; }
     [[nodiscard]] EngineResult<BatchTotals> with_deferred_metrics(Fn&& fn) const;
@@ -148,6 +150,11 @@ private:
 
     [[nodiscard]] EngineResult<void> add_inplace_impl(Tensor<float>& dst, const Tensor<float>& src) const;
     [[nodiscard]] EngineResult<void> add_scaled_inplace_impl(Tensor<float>& dst, const Tensor<float>& src, float alpha) const;
+    [[nodiscard]] EngineResult<void> adamw_inplace_impl(Tensor<float>& value, const Tensor<float>& gradient, AdamWMoments<float>& moments, const AdamWUpdate<float>& update) const;
+    [[nodiscard]] EngineResult<void> prepare_adamw_impl(AdamWPlan<float>& plan) const;
+    [[nodiscard]] EngineResult<void> adamw_multi_inplace_impl(const AdamWPlan<float>& plan, std::span<const Tensor<float>> gradients, const AdamWUpdate<float>& update) const;
+    [[nodiscard]] static context_type::AdamWCoefficients adamw_coefficients(const AdamWUpdate<float>& update) noexcept;
+    [[nodiscard]] static context_type::MutableBufferView writable_view(Tensor<float>& tensor) noexcept;
 
     template<detail::GpuStorageValue T>
     [[nodiscard]] static context_type::BufferView buffer_view(const Tensor<T>& input) noexcept;
@@ -586,6 +593,62 @@ inline EngineResult<void> GpuEngine::add_scaled_inplace_impl(Tensor<float>& dst,
         return dispatch(src);
     }
     return with_contiguous_source(dst, src, shared, dispatch);
+}
+
+inline GpuEngine::context_type::MutableBufferView GpuEngine::writable_view(Tensor<float>& tensor) noexcept {
+    return {*storage_of(tensor).gpu_handle()->buffer_, tensor.layout()};
+}
+
+inline GpuEngine::context_type::AdamWCoefficients GpuEngine::adamw_coefficients(const AdamWUpdate<float>& update) noexcept {
+    return {
+        update.beta1, update.beta2, update.correction1, std::sqrt(update.correction2),
+        update.learning_rate, update.epsilon, update.decay_factor
+    };
+}
+
+inline EngineResult<void> GpuEngine::adamw_inplace_impl(Tensor<float>& value, const Tensor<float>& gradient, AdamWMoments<float>& moments, const AdamWUpdate<float>& update) const {
+    return compute_result(context().run<&Operations::adamw_inplace_f32>(
+        writable_view(value), buffer_view(gradient), writable_view(moments.first), writable_view(moments.second), adamw_coefficients(update)));
+}
+
+inline EngineResult<void> GpuEngine::prepare_adamw_impl(AdamWPlan<float>& plan) const {
+    if (!context().operations_.prepare_adamw_f32 || !context().operations_.adamw_multi_inplace_f32) {
+        return {};
+    }
+    std::vector<context_type::AdamWBindingView> views;
+    if (plan.size() > views.max_size()) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    try {
+        views.reserve(plan.size());
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            auto& binding = plan.bindings_[i];
+            auto& moments = plan.moments_[i];
+            const auto gradient = binding.gradient.transform([](const auto& tensor) { return buffer_view(tensor); });
+            views.push_back({writable_view(binding.value), gradient,
+                             writable_view(moments.first), writable_view(moments.second), binding.decay});
+        }
+        return compute_result(context().run<&Operations::prepare_adamw_f32>(views, plan.device_));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+}
+
+inline EngineResult<void> GpuEngine::adamw_multi_inplace_impl(const AdamWPlan<float>& plan, std::span<const Tensor<float>> gradients, const AdamWUpdate<float>& update) const {
+    // 只借用本次调用的梯度视图。绑定模式复用设备计划中的地址表。
+    std::vector<context_type::BufferView> views;
+    if (gradients.size() > views.max_size()) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    try {
+        views.reserve(gradients.size());
+        for (const auto& gradient : gradients) {
+            views.push_back(buffer_view(gradient));
+        }
+        return compute_result(context().run<&Operations::adamw_multi_inplace_f32>(*plan.device_, views, adamw_coefficients(update)));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
 }
 
 } // namespace neuralforge

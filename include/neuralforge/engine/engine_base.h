@@ -22,6 +22,7 @@
 #include <neuralforge/core/precision.h>
 #include <neuralforge/core/shape.h>
 #include <neuralforge/core/tensor_layout.h>
+#include <neuralforge/engine/detail/adamw.h>
 #include <neuralforge/engine/engine.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/storage.h>
@@ -238,6 +239,22 @@ class EngineBase {
     template<TrainingValue T>
     static constexpr bool supports_add_scaled = supports_storage<T> && requires(const Derived& engine, Tensor<T>& dst, const Tensor<T>& src, accumulator_t<T> alpha) {
         { engine.add_scaled_inplace_impl(dst, src, alpha) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_adamw = supports_storage<T> && supports_storage<accumulator_t<T>> && requires(
+        const Derived& engine, Tensor<T>& value, const Tensor<T>& gradient,
+        AdamWMoments<T>& moments, const AdamWUpdate<accumulator_t<T>>& update
+    ) {
+        { engine.adamw_inplace_impl(value, gradient, moments, update) } -> std::same_as<EngineResult<void>>;
+    };
+
+    template<TrainingValue T>
+    static constexpr bool supports_adamw_fusion = supports_adamw<T> && requires(
+        const Derived& engine, AdamWPlan<T>& plan, std::span<const Tensor<T>> gradients, const AdamWUpdate<accumulator_t<T>>& update
+    ) {
+        { engine.prepare_adamw_impl(plan) } -> std::same_as<EngineResult<void>>;
+        { engine.adamw_multi_inplace_impl(plan, gradients, update) } -> std::same_as<EngineResult<void>>;
     };
 
 public:
@@ -483,6 +500,18 @@ public:
     // dst += alpha * src，布局和重叠规则同 add_inplace。乘加完成后再转回 T。
     template<TrainingValue T>
     [[nodiscard]] EngineResult<void> add_scaled_inplace(Tensor<T>& dst, const Tensor<T>& src, accumulator_t<T> alpha) const requires supports_add_scaled<T>;
+
+    // 同形、连续且互不重叠。一次遍历更新参数和两份矩，保留输入梯度。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> adamw_inplace(Tensor<T>& value, const Tensor<T>& gradient, AdamWMoments<T>& moments, const AdamWUpdate<accumulator_t<T>>& update) const requires supports_adamw<T>;
+
+    // 创建独立的零矩并持有参数及可选的累计梯度。未启用或不支持融合时仍可逐项更新。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<AdamWPlan<T>> prepare_adamw(std::span<const AdamWBinding<T>> bindings, bool fuse_parameters = false) const requires supports_adamw<T>;
+
+    // 空梯度列表要求已绑定累计梯度。外部梯度只借用于本步，所有项目先统一校验。
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> adamw_multi_inplace(AdamWPlan<T>& plan, std::span<const Tensor<std::type_identity_t<T>>> gradients, const AdamWUpdate<accumulator_t<T>>& update) const requires supports_adamw<T>;
 
 protected:
     ~EngineBase() = default;
@@ -1893,6 +1922,69 @@ EngineResult<void> EngineBase<Derived, Context>::add_scaled_inplace(Tensor<T>& d
         return status;
     }
     return derived().add_scaled_inplace_impl(dst, src, alpha);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<void> EngineBase<Derived, Context>::adamw_inplace(Tensor<T>& value, const Tensor<T>& gradient, AdamWMoments<T>& moments, const AdamWUpdate<accumulator_t<T>>& update) const requires supports_adamw<T> {
+    if (!valid_adamw_update(update)) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    if (auto status = check_disjoint(value, gradient); !status) {
+        return status;
+    }
+    if (auto status = check_disjoint(moments.first, moments.second); !status) {
+        return status;
+    }
+    const auto& shape = value.layout_.shape();
+    if (shape != gradient.layout_.shape() || shape != moments.first.layout_.shape() || shape != moments.second.layout_.shape()) {
+        return std::unexpected(EngineError{EngineErrorCode::shape_mismatch});
+    }
+    if (auto status = check_kernel_size(shape); !status || shape.empty()) {
+        return status;
+    }
+    if constexpr (std::same_as<T, accumulator_t<T>>) {
+        for (const auto* state : {&moments.first, &moments.second}) {
+            if (auto status = check_disjoint(*state, value); !status) {
+                return status;
+            }
+            if (auto status = check_disjoint(*state, gradient); !status) {
+                return status;
+            }
+        }
+    }
+    return derived().adamw_inplace_impl(value, gradient, moments, update);
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<AdamWPlan<T>> EngineBase<Derived, Context>::prepare_adamw(std::span<const AdamWBinding<T>> bindings, bool fuse_parameters) const requires supports_adamw<T> {
+    auto plan = AdamWOperations::prepare(derived(), bindings);
+    if constexpr (supports_adamw_fusion<T>) {
+        if (plan && fuse_parameters && plan->size() > 1) {
+            if (auto status = derived().prepare_adamw_impl(*plan); !status) {
+                return std::unexpected(status.error());
+            }
+        }
+    }
+    return plan;
+}
+
+template<typename Derived, DeviceContext Context>
+template<TrainingValue T>
+EngineResult<void> EngineBase<Derived, Context>::adamw_multi_inplace(AdamWPlan<T>& plan, std::span<const Tensor<std::type_identity_t<T>>> gradients, const AdamWUpdate<accumulator_t<T>>& update) const requires supports_adamw<T> {
+    if (!valid_adamw_update(update)) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    if (auto status = AdamWOperations::validate(derived(), plan, gradients); !status) {
+        return status;
+    }
+    if constexpr (supports_adamw_fusion<T>) {
+        if (plan.fused()) {
+            return derived().adamw_multi_inplace_impl(plan, gradients, update);
+        }
+    }
+    return AdamWOperations::apply(derived(), plan, gradients, update);
 }
 
 template<typename Derived, DeviceContext Context>

@@ -53,6 +53,8 @@ Linear 前向为 `Y = W × X + b`。偏置沿 batch 维扩展，每个样本使�
 
 ## 数据集与批次遍历
 
+[`LanguageModelDataset`](../components/language-model-dataset.md) 按窗口组织序列样本。取 B 个长度为 T 的窗口时，输入 ID 为 `[B,T]`，目标 ID 为 `[1,B*T]`，与 GPT 投影得分的列顺序一致。训练集和验证集按原始 token 切分，窗口不能跨越两段的边界。
+
 [`TensorDataset<T, Target = T>`](../../include/neuralforge/data/tensor_dataset.h) 把输入矩阵和标签矩阵的第 `i` 列配成一个样本。`create(engine, inputs, targets)` 检查两个矩阵是否属于当前引擎、列数是否相等。输入和标签的行数可以不同。`size()` 返回样本数，`empty()` 表示样本数为零。
 
 `TensorDataset<float>` 的输入与标签都用 `float`。`TensorDataset<float, int>` 允许用形状为 `[1, N]` 的整数张量保存类别索引。子集、划分、顺序分批和随机分批均保留标签类型。类别范围由[交叉熵](../components/cross-entropy-loss.md)根据模型输出宽度校验。

@@ -61,6 +61,7 @@ void test_assignment(const CpuEngine& cpu) {
     model = std::move(alias);
     check(read(cpu, take(model.forward(cpu, ids))) == read(cpu, pass.output), "self move preserves all blocks");
     const auto moved = std::move(model);
+    reject(model.parameter_values(cpu), EngineErrorCode::invalid_argument);
     reject(model.forward(cpu, ids), EngineErrorCode::invalid_argument);
     check(model.parameter_count() == 0 && take(moved.backward(cpu, pass, pass.output)).size() == 29,
           "moved model accepts the shared training record");
@@ -71,6 +72,12 @@ void test_half(const CpuEngine& cpu) {
     std::mt19937_64 rng{14};
     const GPTConfig config{.vocab_size = 3, .block_size = 2, .num_layers = 1, .num_heads = 1, .embed_dim = 4};
     const auto model = take(GPT<T>::create(cpu, config, rng));
+    // 只提供矩阵校验，不提供创建梯度的原语。
+    struct MatrixChecker {
+        const CpuEngine& engine;
+        auto check_matrix(const Tensor<T>& value) const { return engine.check_matrix(value); }
+    };
+    check(take(model.parameter_values(MatrixChecker{cpu})).size() == 16, "inspect f16 weights without allocating gradients");
     const auto ids = take(cpu.zeros<std::size_t>(shape({1, 1})));
     const auto pass = take(model.forward_train(cpu, ids));
     check(pass.output.layout().shape() == shape({1, 1, 3}) && read(cpu, pass.output) == read(cpu, take(model.forward(cpu, ids))),

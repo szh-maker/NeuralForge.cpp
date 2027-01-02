@@ -35,6 +35,7 @@ public:
 private:
     template<typename Derived, DeviceContext Context>
     friend class detail::EngineBase;
+    friend class detail::TensorInterval;
 
     // EngineBase 先校验存储与布局，再绑定张量。
     Tensor(Storage<T> storage, TensorLayout layout) noexcept;

@@ -104,6 +104,10 @@ public:
     template<detail::BindsParameters<T> Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
+    // 与 make_parameters 顺序一致的共享值张量，不分配梯度。
+    template<detail::ChecksMatrix<T> Engine>
+    [[nodiscard]] EngineResult<std::array<Tensor<T>, 4>> parameter_values(const Engine& engine) const;
+
     template<detail::MultiHeadForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
@@ -218,6 +222,17 @@ auto MultiHeadAttention<T>::make_parameters(const Engine& engine) const -> Engin
     const auto& qkv = projections_->qkv;
     const auto& output = projections_->output;
     return detail::projection_parameters(engine, qkv, output);
+}
+
+template<TrainingValue T>
+template<detail::ChecksMatrix<T> Engine>
+EngineResult<std::array<Tensor<T>, 4>> MultiHeadAttention<T>::parameter_values(const Engine& engine) const {
+    if (!projections_) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    const auto& qkv = projections_->qkv;
+    const auto& output = projections_->output;
+    return detail::parameter_values(engine, qkv.weight(), qkv.bias(), output.weight(), output.bias());
 }
 
 template<TrainingValue T>

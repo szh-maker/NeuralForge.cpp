@@ -18,7 +18,9 @@
 | [Embedding](components/embedding.md) | 词表和位置表、重复 ID 的梯度累加及[查表基准](development/testing-and-performance.md#embedding-基准) |
 | [TransformerBlock](components/transformer-block.md) | Pre-LN 残差路径、训练记录、参数顺序和[整块基准](development/testing-and-performance.md#transformerblock-基准) |
 | [LMHead](components/lm-head.md) | 无偏置词表投影、交叉熵视图、共享词嵌入权重和[投影基准](development/testing-and-performance.md#lmhead-基准) |
-| [GPT](components/gpt.md) | 多层因果解码器、位置编码、下一词训练和[整模型基准](development/testing-and-performance.md#gpt-基准) |
+| [AdamW](components/adamw.md) | 整组参数更新、跨批梯度累积、权重衰减和[优化器基准](development/testing-and-performance.md#adamw-基准) |
+| [GPT](components/gpt.md) | 多层因果解码器、[文本训练和验证](components/gpt.md#用文本文件训练)、[断点续训](components/gpt.md#断点续训)、[保存模型与独立推理](components/gpt.md#保存模型与独立推理)、[自回归生成](components/gpt.md#自回归生成)与[整模型基准](development/testing-and-performance.md#gpt-基准) |
+| [字节编码与下一词数据集](components/language-model-dataset.md) | 字节往返、滑动窗口、按时间切分和批次遍历 |
 | [GELU 与 FeedForward](components/feed-forward.md) | 逐元素激活、逐 token 投影、参数梯度和[性能基准](development/testing-and-performance.md#feedforward-基准) |
 | [LayerNorm](components/layer-norm.md) | 末轴归一化、训练缓存、仿射参数和[性能基准](development/testing-and-performance.md#layernorm-基准) |
 | [Matrix 设计](components/matrix.md) | 当前容器契约、已有能力和下一步接口 |
@@ -54,11 +56,12 @@
 - [MSELoss](../include/neuralforge/nn/mse_loss.h) 按全部输出元素计算均方误差。[CrossEntropyLoss](../include/neuralforge/nn/cross_entropy_loss.h) 接收原始分类得分和类别索引或概率标签，按样本数取平均。
 - CPU 和 Metal 都支持按列预测类别、统计正确数和生成[混淆矩阵](components/classification-metrics.md#读取混淆矩阵)。[Accuracy](../include/neuralforge/metrics/accuracy.h) 可计算单批和跨批准确率。
 - [Parameter](../include/neuralforge/nn/parameter.h) 保存参数值和同形梯度，支持多次反向传播后原地累加与清零。
+- [AdamW 优化器](components/adamw.md) 按整组参数维护步数，按参数保存两份矩，支持直接梯度和累积梯度。
 - [SGD 优化器](../include/neuralforge/optim/sgd.h) 按学习率和累积梯度原地更新单个参数，保留梯度供调用方显式清零。
 - [TransformerBlock](components/transformer-block.md) 在两个 Pre-LN 残差分支中组合因果注意力和前馈网络。
 - [GPT](components/gpt.md) 将词嵌入和可学习位置嵌入相加，依次经过多个因果块、最后的归一化和词表投影。
 - [Sequential](../include/neuralforge/model/sequential.h) 按指定顺序组合 Linear、ReLU 和 Softmax，支持按尺寸初始化或复用已有层。
-- [Safetensors](../include/neuralforge/io/safetensors.h) 按名称保存和恢复已有模型的参数。[ONNX](../include/neuralforge/io/onnx.h) 可以从支持的推理图重建 Sequential。
+- Safetensors 可以按名称恢复 [Sequential 权重](../include/neuralforge/io/safetensors.h)，也可以从一个文件[重建 GPT](../include/neuralforge/io/gpt_safetensors.h)。[ONNX](../include/neuralforge/io/onnx.h) 可以从支持的推理图重建 Sequential。
 - [TensorDataset](../include/neuralforge/data/tensor_dataset.h) 按列配对输入和标签，支持连续子集视图、按索引复制样本、顺序分批和[随机分批](../include/neuralforge/data/shuffle.h)。[XOR 示例](../examples/xor_training.cpp) 使用同一训练循环执行全批量和小批量训练。
 - [train_test_split](../include/neuralforge/data/split.h) 按指定测试样本数随机划分数据集。[线性回归示例](../examples/mse_regression.cpp) 在训练结束后单独评估测试集。
 
@@ -80,7 +83,7 @@ ctest --test-dir build --output-on-failure
 ./build/xor_training
 ```
 
-顶层构建默认开启 `BUILD_TESTING`，关闭 `NEURALFORGE_BUILD_EXAMPLES`。任一选项开启都会构建 Storage、Tensor 绑定、MSE 回归、XOR、三分类和 MNIST 示例。MNIST 训练需要[准备本地数据](../datasets/mnist/README.md)，常规测试使用临时生成的 IDX 文件。开启示例选项还会构建 `tensor_engine_example` 并编译 CPU/GPU 接口草图。输出与接口边界见 [Tensor 设计](components/tensor.md)。
+顶层构建默认开启 `BUILD_TESTING`，关闭 `NEURALFORGE_BUILD_EXAMPLES`。任一选项开启都会构建 Storage、Tensor 绑定、MSE 回归、XOR、三分类、MNIST 和 GPT 示例。MNIST 训练需要[准备本地数据](../datasets/mnist/README.md)，GPT 支持[自选文本或 Tiny Shakespeare](../datasets/tiny-shakespeare/README.md)。常规测试使用生成的 IDX 文件和短文本。开启示例选项还会构建 `tensor_engine_example` 并编译 CPU/GPU 接口草图。输出与接口边界见 [Tensor 设计](components/tensor.md)。
 
 文档中的“当前”描述已有代码；“规划”描述后续开发约定；“待决”表示尚未确定。规划接口名称用于讨论，不能视为已经可调用的 API。
 

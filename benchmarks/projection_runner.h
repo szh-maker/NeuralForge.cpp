@@ -55,13 +55,12 @@ void check_gradient_group(const SequenceOptions& options, std::initializer_list<
     }
 }
 
-// 使用与单精度后端完全相同的初始参数，保留双精度计算。临时梯度在参考前向前释放。
+// 使用与单精度后端完全相同的初始参数，保留双精度计算。
 template<typename Model>
 void round_reference_parameters(const CpuEngine& engine, const Model& model) {
-    const auto parameters = take(model.make_parameters(engine), "Cannot bind reference parameters");
+    auto values = take(model.parameter_values(engine), "Cannot bind reference parameters");
     std::vector<double> host;
-    for (const auto& parameter : parameters) {
-        auto value = parameter.value();
+    for (auto& value : values) {
         host.resize(value.layout().shape().numel());
         check(engine.read(value, host).has_value(), "Cannot read reference parameter");
         for (auto& element : host) {

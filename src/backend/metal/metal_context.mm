@@ -22,6 +22,7 @@
 #include <ratio>
 #include <span>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,12 +31,16 @@
 #include <neuralforge/core/device.h>
 #include <neuralforge/core/tensor_layout.h>
 
+#include "adamw_plan.h"
 #include "buffer_cache.h"
 #include "buffer_pool.h"
 #include "command_schedule.h"
 #include "embedding_plan.h"
 #include "matmul_plan.h"
 #ifdef NEURALFORGE_METAL_BENCHMARK
+#include "../adamw_formula.h"
+#include "adamw_probe.h"
+#include "command_probe.h"
 #include "embedding_probe.h"
 #include "layer_norm_probe.h"
 #include "matmul_probe.h"
@@ -58,6 +63,7 @@ struct GpuContext::State {
     id<MTLLibrary> library;
     id<MTLLibrary> simdgroup_library;
     bool simdgroup_library_attempted = false;
+    id<MTLComputePipelineState> adamw_multi_pipeline;
     NSMutableSet<NSString*>* unavailable_simdgroup_pipelines;
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* pipelines;
 
@@ -159,7 +165,14 @@ struct GpuContext::State {
     [[nodiscard]] static ComputeResult add_scaled_inplace_f32(
         State& state, Buffer& dst, const TensorLayout& layout, BufferView src, float alpha
     );
+    [[nodiscard]] static ComputeResult adamw_inplace_f32(
+        State& state, MutableBufferView value, BufferView gradient, MutableBufferView first, MutableBufferView second, AdamWCoefficients coefficients
+    );
+    [[nodiscard]] static ComputeResult prepare_adamw_f32(State& state, std::span<const AdamWBindingView> bindings, std::shared_ptr<const AdamWDevicePlan>& result);
+    [[nodiscard]] static ComputeResult adamw_multi_inplace_f32(State& state, const AdamWDevicePlan& plan, std::span<const BufferView> gradients, AdamWCoefficients coefficients);
+    [[nodiscard]] ComputeResult flush_adamw_validation();
 
+    [[nodiscard]] id<MTLComputePipelineState> pipeline_for_adamw_multi();
     [[nodiscard]] id<MTLComputePipelineState> pipeline_for(NSString* name, bool simdgroup = false);
 
     enum class Dispatch { standard, checked, clear_output, checked_clear_output };
@@ -185,6 +198,42 @@ struct GpuContext::State {
 
 struct GpuContext::Buffer {
     id<MTLBuffer> resource;
+
+    [[nodiscard]] std::uint64_t gpu_address(const TensorLayout& layout) const noexcept;
+};
+
+// 计划只保存设备地址快照和资源，不借用临时视图。命令编码时仍需声明所有间接访问的资源。
+struct AdamWDevicePlan {
+    struct StateBinding {
+        std::uint64_t value, first, second;
+        std::uint32_t count, decay;
+    };
+    struct Block {
+        std::uint32_t parameter, start;
+    };
+    static_assert(sizeof(StateBinding) == 32 && sizeof(Block) == 8);
+
+    struct Gradients {
+        GpuContext::BufferHandle table;
+        std::vector<id<MTLResource>> reads;
+    };
+    struct Dispatch {
+        const AdamWDevicePlan& plan;
+        const Gradients& gradients;
+        const GpuContext::AdamWCoefficients& coefficients;
+    };
+
+    GpuContext::State* owner;
+    id<MTLComputePipelineState> pipeline;
+    std::size_t count, groups, width;
+    GpuContext::BufferHandle states;
+    GpuContext::BufferHandle blocks;
+    Gradients bound;
+    std::unordered_set<const GpuContext::Buffer*> writable;
+    std::vector<id<MTLResource>> read_write;
+
+    template<typename GetGradient>
+    [[nodiscard]] GpuContext::ComputeResult prepare_gradients(Gradients& output, GetGradient get) const;
 };
 
 thread_local GpuContext::State::Commands* GpuContext::State::active = nullptr;
@@ -265,7 +314,7 @@ void GpuContext::State::Commands::submit() noexcept {
     if (auto* probe = metal::MatmulProbe::active(); probe && !deferred) {
         probe->submitted();
     }
-    if (auto* probe = metal::EmbeddingProbe::active(); probe && !deferred) {
+    if (auto* probe = metal::CommandProbe::active(); probe && !deferred) {
         probe->submitted();
     }
 #endif
@@ -275,13 +324,13 @@ void GpuContext::State::Commands::submit() noexcept {
 
 void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexcept {
 #ifdef NEURALFORGE_METAL_BENCHMARK
-    auto* embedding = deferred ? nullptr : metal::EmbeddingProbe::active();
+    auto* timing = deferred ? nullptr : metal::CommandProbe::active();
     double wait_ms = 0.;
 #endif
     if (wait) {
 #ifdef NEURALFORGE_METAL_BENCHMARK
         auto* profile = deferred ? nullptr : metal::MatmulProbe::profile();
-        const bool measure = profile || (embedding && embedding->measuring());
+        const bool measure = profile || (timing && timing->measuring());
         const auto start = measure ? ProfileClock::now() : ProfileClock::time_point{};
 #endif
         [buffer waitUntilCompleted];
@@ -304,7 +353,7 @@ void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexce
 #ifdef NEURALFORGE_METAL_BENCHMARK
     auto* matmul = metal::MatmulProbe::active();
     auto* layer_norm = metal::LayerNormProbe::active();
-    if (!deferred && (matmul || layer_norm || embedding)) {
+    if (!deferred && (matmul || layer_norm || timing)) {
         double start = 0, end = 0;
         if (@available(macOS 10.15, *)) {
             start = buffer.GPUStartTime;
@@ -316,8 +365,8 @@ void GpuContext::State::Commands::finish(CommandBuffer buffer, bool wait) noexce
         if (layer_norm) {
             layer_norm->completed(start, end);
         }
-        if (embedding) {
-            embedding->completed(start, end, wait, wait_ms);
+        if (timing) {
+            timing->completed(start, end, wait, wait_ms);
         }
     }
 #endif
@@ -443,6 +492,29 @@ bool metal::supports_simdgroup_matmul() noexcept {
 }
 #endif
 
+static id<MTLLibrary> compile_library(id<MTLDevice> device, const char* source) {
+    MTLCompileOptions* options = [MTLCompileOptions new];
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
+    options.mathMode = MTLMathModeSafe;
+    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+#else
+    options.fastMathEnabled = NO;
+#endif
+    return [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:nil];
+}
+
+id<MTLComputePipelineState> GpuContext::State::pipeline_for_adamw_multi() {
+    const std::lock_guard lock(pipeline_mutex);
+    if (!adamw_multi_pipeline) {
+        auto source = compile_library(device, adamw_multi_source.data());
+        id<MTLFunction> function = [source newFunctionWithName:@"adamw_multi_f32"];
+        if (function) {
+            adamw_multi_pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+        }
+    }
+    return adamw_multi_pipeline;
+}
+
 id<MTLComputePipelineState> GpuContext::State::pipeline_for(NSString* name, bool simdgroup) {
     // 引擎副本共享缓存。只在查找和首次创建时持锁，提交命令和等待计算时不持锁。
     const std::lock_guard lock(pipeline_mutex);
@@ -466,15 +538,7 @@ id<MTLComputePipelineState> GpuContext::State::pipeline_for(NSString* name, bool
     // 按需编译独立的 SIMD-group 源码。两套库可以按任意顺序初始化。
     auto& selected = simdgroup ? simdgroup_library : library;
     if (!selected) {
-        MTLCompileOptions* options = [MTLCompileOptions new];
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
-        options.mathMode = MTLMathModeSafe;
-        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-#else
-        options.fastMathEnabled = NO;
-#endif
-        NSString* source = [NSString stringWithUTF8String:simdgroup ? simdgroup_source.data() : matrix_source.data()];
-        selected = [device newLibraryWithSource:source options:options error:nil];
+        selected = compile_library(device, simdgroup ? simdgroup_source.data() : matrix_source.data());
         if (!selected) {
             return nil;
         }
@@ -538,6 +602,9 @@ GpuContext::Result GpuContext::create_metal(DeviceInfo device) {
         .log_softmax_batch_f32 = State::log_softmax_batch_f32,
         .enqueue_log_softmax_batch_f32 = State::enqueue_log_softmax_batch_f32,
         .add_scaled_inplace_f32 = State::add_scaled_inplace_f32,
+        .adamw_inplace_f32 = State::adamw_inplace_f32,
+        .prepare_adamw_f32 = State::prepare_adamw_f32,
+        .adamw_multi_inplace_f32 = State::adamw_multi_inplace_f32,
     };
     StateHandle state(new State{}, [](State* p) { delete p; });
     @autoreleasepool {
@@ -703,7 +770,9 @@ GpuContext::ComputeResult GpuContext::State::encode(
     }
 #ifdef NEURALFORGE_METAL_BENCHMARK
     auto* profile = metal::MatmulProbe::profile();
-    const auto start = profile_start(profile);
+    auto* probe = commands.deferred ? nullptr : metal::CommandProbe::active();
+    const bool time_encode = probe && probe->measuring_encode();
+    const auto start = profile || time_encode ? ProfileClock::now() : ProfileClock::time_point{};
 #endif
     // 普通 commandBuffer 持有已绑定的缓冲区，即使中间张量在提交前析构也安全。
     if (!commands.command) {
@@ -731,7 +800,19 @@ GpuContext::ComputeResult GpuContext::State::encode(
         [encoder setBuffer:second->resource offset:0 atIndex:1];
     }
     [encoder setBuffer:output.resource offset:0 atIndex:2];
-    [encoder setBytes:&params length:sizeof(params) atIndex:3];
+    if constexpr (std::same_as<Params, AdamWDevicePlan::Dispatch>) {
+        // 参数、矩及其共享切片统一按读写声明，纯梯度缓冲区只读。每个编码器都要重新声明。
+        const auto& writes = params.plan.read_write;
+        const auto& reads = params.gradients.reads;
+        [encoder useResources:writes.data() count:writes.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        if (!reads.empty()) {
+            [encoder useResources:reads.data() count:reads.size() usage:MTLResourceUsageRead];
+        }
+        static_assert(sizeof(AdamWCoefficients) == 28);
+        [encoder setBytes:&params.coefficients length:sizeof(params.coefficients) atIndex:3];
+    } else {
+        [encoder setBytes:&params length:sizeof(params) atIndex:3];
+    }
     if constexpr (check_values) {
         [encoder setBuffer:error_flag->resource offset:0 atIndex:4];
     } else if (extra) {
@@ -744,8 +825,12 @@ GpuContext::ComputeResult GpuContext::State::encode(
     [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     [encoder endEncoding];
 #ifdef NEURALFORGE_METAL_BENCHMARK
+    const auto elapsed = profile || time_encode ? ProfileClock::now() - start : ProfileClock::duration{};
+    if (probe) {
+        probe->dispatched(std::chrono::duration<double, std::milli>(elapsed).count());
+    }
     if (profile) {
-        profile->encode += ProfileClock::now() - start;
+        profile->encode += elapsed;
     }
 #endif
     if constexpr (!check_values) {
@@ -1336,6 +1421,277 @@ GpuContext::ComputeResult GpuContext::State::add_scaled_inplace_f32(
     }
     NSString* name = &dst == &src.buffer ? @"add_scaled_inplace_shared_f32" : @"add_scaled_inplace_f32";
     return state.dispatch(name, src.buffer, nullptr, dst, *params, MTLSizeMake(layout.shape().numel(), 1, 1));
+}
+
+std::uint64_t GpuContext::Buffer::gpu_address(const TensorLayout& layout) const noexcept {
+    if (@available(macOS 13.0, *)) {
+        const auto base = resource.gpuAddress;
+        const auto offset = static_cast<std::uint64_t>(layout.offset());
+        if (base != 0 && offset <= (std::numeric_limits<std::uint64_t>::max() - base) / sizeof(float)) {
+            return base + offset * sizeof(float);
+        }
+    }
+    return 0;
+}
+
+template<typename GetGradient>
+GpuContext::ComputeResult AdamWDevicePlan::prepare_gradients(Gradients& output, GetGradient get) const {
+    std::vector<std::uint64_t> addresses(count);
+    std::unordered_set<const GpuContext::Buffer*> seen;
+    seen.reserve(count);
+    output.reads.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto view = get(i);
+        addresses[i] = view.buffer.gpu_address(view.layout);
+        if (!addresses[i] || !view.layout.is_contiguous()) {
+            return std::unexpected(GpuContext::ComputeError::invalid_argument);
+        }
+        // 多个参数可读取同一梯度。地址表按参数排列，资源声明按底层分配去重。
+        if (!writable.contains(&view.buffer) && seen.insert(&view.buffer).second) {
+            output.reads.push_back(view.buffer.resource);
+        }
+    }
+    auto table = owner->upload(std::as_bytes(std::span{addresses}));
+    if (!table) {
+        return std::unexpected(table.error());
+    }
+    output.table = std::move(*table);
+    return {};
+}
+
+GpuContext::ComputeResult GpuContext::State::prepare_adamw_f32(State& state, std::span<const AdamWBindingView> bindings, std::shared_ptr<const AdamWDevicePlan>& result) try {
+    result.reset();
+    using StateBinding = AdamWDevicePlan::StateBinding;
+    using Block = AdamWDevicePlan::Block;
+    const auto max_bytes = state.device.maxBufferLength;
+    constexpr auto max_index = std::numeric_limits<std::uint32_t>::max();
+    if (bindings.size() < 2 || bindings.size() > max_index || bindings.size() > max_bytes / sizeof(StateBinding)) {
+        return {};
+    }
+    // 能力缺失时保留逐项路径。支持融合的设备如果编译失败，必须向调用方报告。
+    if (@available(macOS 13.0, *)) {
+        if (state.device.argumentBuffersSupport != MTLArgumentBuffersTier2) {
+            return {};
+        }
+    } else {
+        return {};
+    }
+    id<MTLComputePipelineState> pipeline;
+    @autoreleasepool {
+        pipeline = state.pipeline_for_adamw_multi();
+    }
+    if (!pipeline) {
+        return std::unexpected(ComputeError::initialization_failure);
+    }
+    const auto limit = std::min(pipeline.maxTotalThreadsPerThreadgroup, state.device.maxThreadsPerThreadgroup.width);
+    auto width = std::min<NSUInteger>(256, limit);
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    auto* probe = metal::AdamWProbe::active();
+    if (probe) {
+        width = probe->dispatched(metal::AdamWKernel::scalar, width, limit);
+    }
+#endif
+    if (width == 0) {
+        return std::unexpected(ComputeError::invalid_argument);
+    }
+    // 每个线程组只处理一个张量的一段，避免在内核中查找参数边界或填充到最大张量尺寸。
+    const auto max_groups = std::min<std::size_t>(max_index / width, max_bytes / sizeof(Block));
+    std::size_t groups = 0;
+    for (const auto& binding : bindings) {
+        const auto count = binding.value.layout.shape().numel();
+        if (count == 0 || count > metal::matrix_index_limit || !binding.value.layout.is_contiguous() ||
+            !binding.first.layout.is_contiguous() || !binding.second.layout.is_contiguous()) {
+            return {};
+        }
+        const auto tiles = 1 + (count - 1) / width;
+        if (tiles > max_groups - groups) {
+            return {};
+        }
+        groups += tiles;
+    }
+    auto plan = std::make_shared<AdamWDevicePlan>();
+    plan->owner = &state;
+    plan->pipeline = pipeline;
+    plan->count = bindings.size();
+    plan->groups = groups;
+    plan->width = width;
+    plan->writable.reserve(bindings.size() * 3);
+    plan->read_write.reserve(bindings.size() * 3);
+    const auto address = [&](MutableBufferView view) {
+        if (plan->writable.insert(&view.buffer).second) {
+            plan->read_write.push_back(view.buffer.resource);
+        }
+        return view.buffer.gpu_address(view.layout);
+    };
+    std::vector<StateBinding> states;
+    std::vector<Block> blocks;
+    states.reserve(bindings.size());
+    blocks.reserve(groups);
+    for (const auto& binding : bindings) {
+        const auto count = static_cast<std::uint32_t>(binding.value.layout.shape().numel());
+        const auto index = static_cast<std::uint32_t>(states.size());
+        const StateBinding row{address(binding.value), address(binding.first), address(binding.second), count, binding.decay};
+        if (!row.value || !row.first || !row.second) {
+            return {};
+        }
+        states.push_back(row);
+        for (std::size_t start = 0; start < count; start += width) {
+            blocks.push_back({index, static_cast<std::uint32_t>(start)});
+        }
+    }
+    auto state_table = state.upload(std::as_bytes(std::span{states}));
+    if (!state_table) {
+        return std::unexpected(state_table.error());
+    }
+    auto block_table = state.upload(std::as_bytes(std::span{blocks}));
+    if (!block_table) {
+        return std::unexpected(block_table.error());
+    }
+    plan->states = std::move(*state_table);
+    plan->blocks = std::move(*block_table);
+    if (bindings.front().gradient) {
+        auto status = plan->prepare_gradients(plan->bound, [&](std::size_t i) { return *bindings[i].gradient; });
+        if (!status) {
+            return status.error() == ComputeError::invalid_argument ? ComputeResult{} : status;
+        }
+    }
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (probe) {
+        probe->prepared_fusion();
+    }
+#endif
+    result = std::move(plan);
+    return {};
+} catch (const std::bad_alloc&) {
+    return std::unexpected(ComputeError::allocation_failure);
+} catch (const std::length_error&) {
+    return std::unexpected(ComputeError::size_overflow);
+}
+
+GpuContext::ComputeResult GpuContext::State::flush_adamw_validation() {
+    // 步数由宿主推进。第一项更新前先确认待处理的标签校验，失败时参数、矩和步数都保持原值。
+    if (active && &active->owner == this && active->deferred && active->deferred->count > 0) {
+        return active->flush();
+    }
+    return {};
+}
+
+GpuContext::ComputeResult GpuContext::State::adamw_multi_inplace_f32(State& state, const AdamWDevicePlan& plan, std::span<const BufferView> gradients, AdamWCoefficients coefficients) try {
+    if (plan.owner != &state || (gradients.empty() ? !plan.bound.table : gradients.size() != plan.count)) {
+        return std::unexpected(ComputeError::invalid_argument);
+    }
+    if (auto status = state.flush_adamw_validation(); !status) {
+        return status;
+    }
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (auto* formula = AdamWFormulaProbe::active()) {
+        formula->select_fused();
+    }
+#endif
+    // 同一个命令缓冲区可以连续编码多步。动态梯度每步使用独立快照，由命令持有直到执行结束。
+    AdamWDevicePlan::Gradients snapshot;
+    if (!gradients.empty()) {
+        if (auto status = plan.prepare_gradients(snapshot, [&](std::size_t i) { return gradients[i]; }); !status) {
+            return status;
+        }
+    }
+    const auto& inputs = gradients.empty() ? plan.bound : snapshot;
+    const AdamWDevicePlan::Dispatch dispatch{plan, inputs, coefficients};
+    @autoreleasepool {
+        return state.encode(plan.pipeline, *plan.states, inputs.table.get(), *plan.blocks, dispatch,
+                            MTLSizeMake(plan.groups, 1, 1), MTLSizeMake(plan.width, 1, 1), nullptr);
+    }
+} catch (const std::bad_alloc&) {
+    return std::unexpected(ComputeError::allocation_failure);
+} catch (const std::length_error&) {
+    return std::unexpected(ComputeError::size_overflow);
+}
+
+GpuContext::ComputeResult GpuContext::State::adamw_inplace_f32(
+    State& state, MutableBufferView value, BufferView gradient, MutableBufferView first, MutableBufferView second, AdamWCoefficients coefficients
+) {
+    const auto count = value.layout.shape().numel();
+    if (count > metal::matrix_index_limit) {
+        return std::unexpected(ComputeError::size_overflow);
+    }
+    if (auto status = state.flush_adamw_validation(); !status) {
+        return status;
+    }
+
+    // 同一分配的不同切片只能绑定一次。逻辑槽 0 为参数，剩余槽按梯度、一阶矩、二阶矩首次出现的顺序分配。
+    std::array<const Buffer*, 4> bindings{&value.buffer};
+    std::uint32_t used = 1;
+    const auto slot = [&](const Buffer& buffer) {
+        for (std::uint32_t i = 0; i < used; ++i) {
+            if (bindings[i] == &buffer) {
+                return i;
+            }
+        }
+        bindings[used] = &buffer;
+        return used++;
+    };
+    // 线程数受内核上限约束，连续切片在底层分配中的偏移仍可超过 32 位。
+    struct AdamWParams {
+        std::size_t value_offset;
+        std::size_t gradient_offset;
+        std::size_t first_offset;
+        std::size_t second_offset;
+        std::uint32_t count;
+        std::uint32_t slots[3];
+        AdamWCoefficients coefficients;
+    };
+    static_assert(sizeof(AdamWParams) == 80 && offsetof(AdamWParams, coefficients) == 48);
+    AdamWParams params{
+        static_cast<std::size_t>(value.layout.offset()), static_cast<std::size_t>(gradient.layout.offset()),
+        static_cast<std::size_t>(first.layout.offset()), static_cast<std::size_t>(second.layout.offset()),
+        static_cast<std::uint32_t>(count), {slot(gradient.buffer), slot(first.buffer), slot(second.buffer)}, coefficients
+    };
+
+    auto requested = metal::AdamWKernel::automatic;
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    auto* probe = metal::AdamWProbe::active();
+    if (probe) {
+        requested = probe->requested();
+    }
+#endif
+    const auto plan = metal::adamw_plan(requested, count, used, {
+        params.value_offset, params.gradient_offset, params.first_offset, params.second_offset
+    });
+    static NSString* const names[] = {@"adamw_one_f32", @"adamw_two_f32", @"adamw_three_f32", @"adamw_f32"};
+    NSString* name = plan.kernel == metal::AdamWKernel::float4 ? @"adamw_float4_f32" : names[used - 1];
+    // dispatch 将逻辑槽 0、1、2、3 分别绑定到 MSL 参数 2、0、1、4。
+    const auto& input = used == 1 ? value.buffer : *bindings[1];
+#ifdef NEURALFORGE_METAL_BENCHMARK
+    if (auto* formula = AdamWFormulaProbe::active()) {
+        // 实验入口只接受四块独立存储。共享切片保留原始公式与绑定方式。
+        const auto selected = formula->select(params.coefficients, coefficients.sqrt_correction2, used == bindings.size());
+        const bool vectorized = plan.kernel == metal::AdamWKernel::float4;
+        if (selected == AdamWFormula::precomputed) {
+            name = vectorized ? @"adamw_precomputed_float4_f32" : @"adamw_precomputed_f32";
+        } else if (selected == AdamWFormula::memory) {
+            name = vectorized ? @"adamw_memory_float4_f32" : @"adamw_memory_f32";
+        }
+    }
+    if (probe) {
+        @autoreleasepool {
+            auto pipeline = state.pipeline_for(name);
+            if (!pipeline) {
+                return std::unexpected(ComputeError::initialization_failure);
+            }
+            // 一维线程组同时受设备的 X 维和当前计算管线的线程总数限制。
+            const auto limit = std::min(pipeline.maxTotalThreadsPerThreadgroup, state.device.maxThreadsPerThreadgroup.width);
+            const auto width = probe->dispatched(plan.kernel, pipeline.threadExecutionWidth, limit);
+            if (width == 0) {
+                return std::unexpected(ComputeError::invalid_argument);
+            }
+            const auto groups = MTLSizeMake(1 + (plan.threads - 1) / width, 1, 1);
+            return state.encode<Dispatch::standard>(pipeline, input, bindings[2], value.buffer, params,
+                                                    groups, MTLSizeMake(width, 1, 1), bindings[3]);
+        }
+    }
+#endif
+    return state.dispatch(name, input, bindings[2], value.buffer,
+                          params, MTLSizeMake(plan.threads, 1, 1), nil, 0, bindings[3]);
 }
 
 } // namespace neuralforge::detail

@@ -38,6 +38,10 @@
 #include <neuralforge/engine/storage.h>
 #include <neuralforge/engine/tensor.h>
 
+#ifdef NEURALFORGE_ADAMW_BENCHMARK
+#include <backend/adamw_formula.h>
+#endif
+
 namespace neuralforge {
 
 // 这里的约束是 CPU 存储和支持复制的元素类型
@@ -175,6 +179,17 @@ private:
 
     template<TrainingValue T>
     [[nodiscard]] EngineResult<void> add_scaled_inplace_impl(Tensor<T>& dst, const Tensor<T>& src, accumulator_t<T> alpha) const;
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> adamw_inplace_impl(Tensor<T>& value, const Tensor<T>& gradient, AdamWMoments<T>& moments, const AdamWUpdate<accumulator_t<T>>& update) const;
+
+    static constexpr std::size_t adamw_block_size = 2048;
+
+    template<TrainingValue T>
+    [[nodiscard]] static EngineResult<void> prepare_adamw_impl(AdamWPlan<T>& plan);
+
+    template<TrainingValue T>
+    [[nodiscard]] EngineResult<void> adamw_multi_inplace_impl(AdamWPlan<T>& plan, std::span<const Tensor<T>> gradients, const AdamWUpdate<accumulator_t<T>>& update) const;
 
     // 调用方已验证绑定和元素数。写入目标必须连续，二维读取按逻辑坐标访问。
     template<CpuValue T>
@@ -931,6 +946,106 @@ EngineResult<void> CpuEngine::add_scaled_inplace_impl(Tensor<T>& dst, const Tens
         detail::add_scaled_to_span(out, in, alpha);
         return {};
     });
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::adamw_inplace_impl(Tensor<T>& value, const Tensor<T>& gradient, AdamWMoments<T>& moments, const AdamWUpdate<accumulator_t<T>>& update) const {
+    const auto weights = contiguous_span(value);
+    const auto grads = contiguous_span(gradient);
+    const auto first = contiguous_span(moments.first);
+    const auto second = contiguous_span(moments.second);
+    const auto run = [&](auto kernel) {
+        run_blocks(weights.size(), 1 + (weights.size() - 1) / adamw_block_size, [&](std::size_t block) noexcept {
+            const auto start = block * adamw_block_size;
+            const auto count = std::min(adamw_block_size, weights.size() - start);
+            kernel(weights.subspan(start, count), grads.subspan(start, count), first.subspan(start, count), second.subspan(start, count));
+        });
+    };
+#ifdef NEURALFORGE_ADAMW_BENCHMARK
+    if constexpr (std::same_as<T, float>) {
+        if (auto* probe = detail::AdamWFormulaProbe::active()) {
+            auto coefficients = update;
+            const auto formula = probe->select(coefficients, std::sqrt(update.correction2));
+            if (formula == detail::AdamWFormula::precomputed) {
+                run([&](auto... spans) { detail::adamw_update_span<true>(spans..., coefficients); });
+                return {};
+            }
+            if (formula == detail::AdamWFormula::memory) {
+                run(detail::adamw_memory_span);
+                return {};
+            }
+        }
+    }
+#endif
+    run([&](auto... spans) { detail::adamw_update_span(spans..., update); });
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::prepare_adamw_impl(AdamWPlan<T>& plan) {
+    std::size_t total = 0;
+    for (const auto& binding : plan.bindings_) {
+        const auto size = binding.value.layout().shape().numel();
+        if (size > std::numeric_limits<std::size_t>::max() - total) {
+            return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+        }
+        total += size;
+    }
+    const auto blocks = 1 + (total - 1) / adamw_block_size;
+    if (blocks > plan.host_blocks_.max_size()) {
+        return std::unexpected(EngineError{EngineErrorCode::size_overflow});
+    }
+    try {
+        plan.host_blocks_.reserve(blocks);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(EngineError{EngineErrorCode::allocation_failure});
+    }
+    // 依次定位各块起点。小张量可以共用一个块，大张量可以跨多个块。
+    std::size_t parameter = 0, begin = 0;
+    auto end = plan.bindings_.front().value.layout().shape().numel();
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const auto start = block * adamw_block_size;
+        while (start >= end) {
+            begin = end;
+            ++parameter;
+            end += plan.bindings_[parameter].value.layout().shape().numel();
+        }
+        plan.host_blocks_.push_back({parameter, start - begin});
+    }
+    plan.host_elements_ = total;
+    return {};
+}
+
+template<TrainingValue T>
+EngineResult<void> CpuEngine::adamw_multi_inplace_impl(AdamWPlan<T>& plan, std::span<const Tensor<T>> gradients, const AdamWUpdate<accumulator_t<T>>& update) const {
+#ifdef NEURALFORGE_ADAMW_BENCHMARK
+    if (auto* probe = detail::AdamWFormulaProbe::active()) {
+        probe->select_fused();
+    }
+#endif
+    // 按整组规模决定是否并行。每个任务独占一个逻辑区间，只在张量边界处切换存储。
+    run_blocks(plan.host_elements_, plan.host_blocks_.size(), [&](std::size_t block) noexcept {
+        auto [index, offset] = plan.host_blocks_[block];
+        auto remaining = std::min(adamw_block_size, plan.host_elements_ - block * adamw_block_size);
+        while (remaining > 0) {
+            auto& binding = plan.bindings_[index];
+            auto& moments = plan.moments_[index];
+            const auto& gradient = gradients.empty() ? *binding.gradient : gradients[index];
+            const auto weights = contiguous_span(binding.value);
+            const auto count = std::min(remaining, weights.size() - offset);
+            auto factors = update;
+            if (!binding.decay) {
+                factors.decay_factor = 1;
+            }
+            detail::adamw_update_span(weights.subspan(offset, count), contiguous_span(gradient).subspan(offset, count),
+                                      contiguous_span(moments.first).subspan(offset, count),
+                                      contiguous_span(moments.second).subspan(offset, count), factors);
+            remaining -= count;
+            ++index;
+            offset = 0;
+        }
+    });
+    return {};
 }
 
 template<CpuValue T, typename Op>

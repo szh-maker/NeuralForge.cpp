@@ -40,20 +40,22 @@ set(neuralforge_headers
     engine/storage engine/tensor engine/engine_result engine/engine engine/engine_base
     engine/cpu_engine engine/gpu_engine engine/detail/transfer engine/detail/classification
     engine/detail/causal_softmax engine/detail/cross_entropy engine/detail/embedding engine/detail/gelu
-    engine/detail/inplace engine/detail/integer engine/detail/layer_norm
+    engine/detail/adamw engine/detail/inplace engine/detail/integer engine/detail/layer_norm engine/detail/tensor_interval
     engine/detail/matmul engine/detail/normalized_exp
     ops/matrix_ops ops/matrix_expr
     nn/initializer nn/linear nn/parameter nn/relu nn/softmax nn/scaled_dot_product_attention nn/multi_head_attention
     nn/detail/sequence nn/detail/embedding_weight nn/embedding nn/lm_head nn/layer_norm nn/gelu nn/feed_forward
     nn/mse_loss nn/cross_entropy_loss
-    optim/sgd metrics/accuracy model/sequential model/transformer_block model/gpt_config model/gpt
-    data/batch data/tensor_dataset data/shuffle data/split data/mnist io/io_result io/mnist_idx io/detail/file_io)
+    optim/sgd optim/adamw metrics/accuracy model/sequential model/transformer_block model/gpt_config model/gpt
+    inference/sampling inference/generation training/gpt_state
+    data/batch data/tensor_dataset data/shuffle data/split data/mnist data/byte_tokenizer data/language_model_dataset
+    io/io_result io/mnist_idx io/text io/detail/file_io)
 set(neuralforge_components neuralforge::neuralforge)
 if(NEURALFORGE_ENABLE_SAFETENSORS OR NEURALFORGE_ENABLE_ONNX)
     list(APPEND neuralforge_headers io/detail/weight_io)
 endif()
 if(NEURALFORGE_ENABLE_SAFETENSORS)
-    list(APPEND neuralforge_headers io/safetensors io/detail/safetensors_codec)
+    list(APPEND neuralforge_headers io/safetensors io/gpt_safetensors io/gpt_checkpoint io/detail/safetensors_codec)
     list(APPEND neuralforge_components neuralforge::safetensors)
 endif()
 if(NEURALFORGE_ENABLE_ONNX)
@@ -83,6 +85,12 @@ if(neuralforge_build_tests OR NEURALFORGE_BUILD_EXAMPLES)
 
     add_executable(mnist_training examples/mnist_training.cpp)
     target_link_libraries(mnist_training PRIVATE ${neuralforge_components} neuralforge::gpu)
+
+    add_executable(gpt_training examples/gpt_training.cpp)
+    target_link_libraries(gpt_training PRIVATE neuralforge::neuralforge neuralforge::gpu)
+    if(NEURALFORGE_ENABLE_SAFETENSORS)
+        target_link_libraries(gpt_training PRIVATE neuralforge::safetensors)
+    endif()
 
     add_executable(mse_regression examples/mse_regression.cpp)
     target_link_libraries(mse_regression PRIVATE neuralforge::neuralforge)
@@ -120,7 +128,8 @@ if(neuralforge_build_tests)
                 metal_allocation_test metal_engine_test metal_batched_matmul_test metal_gather_test metal_embedding_test metal_lm_head_test
                 metal_activation_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test
                 metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test metal_gpt_test
-                metal_cross_entropy_test metal_classification_test)
+                metal_cross_entropy_test metal_classification_test metal_adamw_test metal_language_model_dataset_test
+                metal_generation_test)
             neuralforge_add_test(${test})
             target_link_libraries(${test} PRIVATE neuralforge::gpu)
             set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
@@ -155,14 +164,20 @@ if(neuralforge_build_tests)
     neuralforge_add_test(transformer_block_test)
     neuralforge_add_test(gpt_config_test)
     neuralforge_add_test(gpt_test)
+    neuralforge_add_test(sampling_test)
+    neuralforge_add_test(generation_test)
     neuralforge_add_test(mse_loss_test)
     neuralforge_add_test(cross_entropy_loss_test)
     neuralforge_add_test(classification_metrics_test)
     neuralforge_add_test(parameter_test)
     neuralforge_add_test(sgd_test)
+    neuralforge_add_test(adamw_test)
     neuralforge_add_test(sequential_test)
     neuralforge_add_test(batch_test)
     neuralforge_add_test(tensor_dataset_test)
+    neuralforge_add_test(byte_tokenizer_test)
+    neuralforge_add_test(language_model_dataset_test)
+    neuralforge_add_test(text_test)
     neuralforge_add_test(mnist_test)
     neuralforge_add_test(shuffle_test)
     neuralforge_add_test(split_test)
@@ -172,6 +187,15 @@ if(neuralforge_build_tests)
         target_link_libraries(serialization_test PRIVATE neuralforge::safetensors)
         neuralforge_add_test(safetensors_test)
         target_link_libraries(safetensors_test PRIVATE neuralforge::safetensors)
+        foreach(test IN ITEMS gpt_safetensors_test gpt_checkpoint_test)
+            neuralforge_add_test(${test})
+            target_link_libraries(${test} PRIVATE neuralforge::safetensors)
+            if(NEURALFORGE_ENABLE_METAL)
+                target_link_libraries(${test} PRIVATE neuralforge::gpu)
+                add_test(NAME metal_${test} COMMAND ${test} --metal)
+                set_tests_properties(metal_${test} PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
+        endforeach()
     endif()
 
     if(NEURALFORGE_ENABLE_ONNX)
@@ -208,6 +232,59 @@ if(neuralforge_build_tests)
             set_tests_properties(${mnist_tests} PROPERTIES SKIP_REGULAR_EXPRESSION "No default Metal device is available")
         endif()
     endforeach()
+    # 137 bytes, 15 full training windows and one validation window at length 8.
+    string(REPEAT "abcdefgh" 17 gpt_fixture_text)
+    set(gpt_fixture "${CMAKE_CURRENT_BINARY_DIR}/gpt_fixture/input.txt")
+    file(GENERATE OUTPUT "${gpt_fixture}" CONTENT "${gpt_fixture_text}a")
+    set(gpt_args --data "${gpt_fixture}" --block-size 8 --batch-size 4 --layers 1 --heads 2 --embed-dim 16)
+    add_test(NAME gpt_training_cpu COMMAND gpt_training ${gpt_args} --threads 2 --epochs 2 --seed 0 --learning-rate 0.003)
+    set_tests_properties(gpt_training_cpu PROPERTIES PASS_REGULAR_EXPRESSION "epoch 2/2  step 8  train tokens 120  val tokens 8")
+    add_test(NAME gpt_generate_cpu COMMAND gpt_training ${gpt_args} --prompt abcdefghij --max-new-tokens 4
+        --temperature 0.8 --top-k 3 --sample-seed 42)
+    set_tests_properties(gpt_generate_cpu PROPERTIES PASS_REGULAR_EXPRESSION "generated 4 tokens  temperature 0.8  top_k 3  sample seed 42")
+    add_test(NAME gpt_prompt_inline COMMAND gpt_training "--prompt=-- comment=a" ${gpt_args} --max-new-tokens 0)
+    set_tests_properties(gpt_prompt_inline PROPERTIES PASS_REGULAR_EXPRESSION "\"-- comment=a\"")
+    add_test(NAME gpt_prompt_empty COMMAND gpt_training ${gpt_args} --prompt=)
+    add_test(NAME gpt_prompt_missing COMMAND gpt_training ${gpt_args} --prompt)
+    add_test(NAME gpt_prompt_duplicate COMMAND gpt_training ${gpt_args} --prompt abc --prompt=def)
+    set_tests_properties(gpt_prompt_empty gpt_prompt_missing gpt_prompt_duplicate PROPERTIES WILL_FAIL TRUE)
+    # Offset the seven-byte training windows against the eight-byte repeating pattern.
+    set(gpt_greedy --prompt abc --temperature 0 --max-new-tokens 24)
+    set(gpt_save_args "")
+    if(NEURALFORGE_ENABLE_SAFETENSORS)
+        set(gpt_weights "${CMAKE_CURRENT_BINARY_DIR}/gpt_fixture/greedy.safetensors")
+        set(gpt_save_args --save "${gpt_weights}")
+    endif()
+    add_test(NAME gpt_generate_greedy COMMAND gpt_training --data "${gpt_fixture}" --block-size 7 --batch-size 4
+        --layers 1 --heads 2 --embed-dim 16 --epochs 30 --learning-rate 0.01 ${gpt_greedy} ${gpt_save_args})
+    set_tests_properties(gpt_generate_greedy PROPERTIES PASS_REGULAR_EXPRESSION "abcdefghabcdefghabcdefghabc")
+    if(NEURALFORGE_ENABLE_SAFETENSORS)
+        set_tests_properties(gpt_generate_greedy PROPERTIES FIXTURES_SETUP gpt_weights)
+        add_test(NAME gpt_reload_greedy COMMAND gpt_training --load "${gpt_weights}" ${gpt_greedy})
+        set_tests_properties(gpt_reload_greedy PROPERTIES FIXTURES_REQUIRED gpt_weights
+            PASS_REGULAR_EXPRESSION "abcdefghabcdefghabcdefghabc" FAIL_REGULAR_EXPRESSION "epoch [0-9]+/")
+        add_test(NAME gpt_load_without_prompt COMMAND gpt_training --load "${gpt_weights}")
+        add_test(NAME gpt_load_with_training COMMAND gpt_training --load "${gpt_weights}" --epochs 1 ${gpt_greedy})
+        set_tests_properties(gpt_load_without_prompt gpt_load_with_training PROPERTIES FIXTURES_REQUIRED gpt_weights WILL_FAIL TRUE)
+        add_test(NAME gpt_remove_fixture COMMAND "${CMAKE_COMMAND}" -E rm -f "${gpt_weights}")
+        set_tests_properties(gpt_remove_fixture PROPERTIES FIXTURES_CLEANUP gpt_weights)
+        add_test(NAME gpt_resume_cpu COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:gpt_training>"
+            "-DCORPUS=${gpt_fixture}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpt_resume_test.cmake")
+    endif()
+    add_test(NAME gpt_generate_without_prompt COMMAND gpt_training ${gpt_args} --max-new-tokens 2)
+    add_test(NAME gpt_generate_bad_temperature COMMAND gpt_training ${gpt_args} --prompt a --temperature nan)
+    add_test(NAME gpt_generate_bad_top_k COMMAND gpt_training ${gpt_args} --prompt a --top-k 257)
+    set_tests_properties(gpt_generate_without_prompt gpt_generate_bad_temperature gpt_generate_bad_top_k PROPERTIES WILL_FAIL TRUE)
+    if(NEURALFORGE_ENABLE_METAL)
+        add_test(NAME gpt_training_metal COMMAND gpt_training ${gpt_args} --backend metal --prompt abc --temperature 0 --max-new-tokens 8)
+        set_tests_properties(gpt_training_metal PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_test(NAME gpt_training_bad_data COMMAND gpt_training --data "${gpt_fixture}" --block-size 14)
+    add_test(NAME gpt_training_bad_heads COMMAND gpt_training --data "${gpt_fixture}" --heads 3 --embed-dim 16)
+    add_test(NAME gpt_training_bad_rate COMMAND gpt_training ${gpt_args} --learning-rate nan)
+    add_test(NAME gpt_training_bad_batch COMMAND gpt_training --data "${gpt_fixture}" --batch-size 0)
+    set_tests_properties(gpt_training_bad_data gpt_training_bad_heads gpt_training_bad_rate gpt_training_bad_batch
+        PROPERTIES WILL_FAIL TRUE)
     add_test(NAME mse_regression COMMAND mse_regression)
     add_test(NAME mse_regression_split COMMAND mse_regression --split)
     add_test(NAME xor_training COMMAND xor_training)

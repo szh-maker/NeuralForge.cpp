@@ -2,10 +2,12 @@
 
 | 使用场景 | 接口 | 文件内容 |
 | --- | --- | --- |
-| 已创建网络，只恢复参数 | [`save_weights` 和 `load_weights`](../../include/neuralforge/io/safetensors.h) | Safetensors 命名张量 |
+| 已创建 Sequential，只恢复参数 | [`save_weights` 和 `load_weights`](../../include/neuralforge/io/safetensors.h) | Safetensors 命名张量 |
+| 从文件重建 GPT | [`save_gpt` 和 `load_gpt<T>`](../../include/neuralforge/io/gpt_safetensors.h) | Safetensors 命名张量和 GPT 结构配置 |
+| 从完整轮次恢复 GPT 训练 | [`save_gpt_checkpoint` 和 `load_gpt_checkpoint<T>`](../../include/neuralforge/io/gpt_checkpoint.h) | Safetensors 模型、AdamW 状态、训练进度和洗牌随机流 |
 | 从文件恢复顺序网络 | [`save_model` 和 `load_model<T>`](../../include/neuralforge/io/onnx.h) | ONNX 推理图和内嵌参数 |
 
-两种格式都支持 `f16`、`float`、`double`，要求读取类型与文件一致。文件不记录梯度、优化器状态、训练轮次和随机数状态。
+两种格式都支持 `f16`、`float`、`double`，要求读取类型与文件一致。只有训练断点记录优化器状态、训练轮次和洗牌随机流。所有接口均不保存累计梯度。
 
 ## 构建
 
@@ -19,8 +21,8 @@
 
 ```sh
 cmake -S . -B build -DBUILD_TESTING=ON -DNEURALFORGE_ENABLE_SAFETENSORS=ON -DNEURALFORGE_ENABLE_ONNX=ON
-cmake --build build --target xor_training safetensors_test serialization_test onnx_test
-ctest --test-dir build -R '^(safetensors|serialization|onnx)_test$' --output-on-failure
+cmake --build build --target xor_training safetensors_test gpt_safetensors_test serialization_test onnx_test
+ctest --test-dir build -R '^(safetensors|gpt_safetensors|serialization|onnx)_test$' --output-on-failure
 ```
 
 ## XOR 示例
@@ -76,6 +78,68 @@ neuralforge::IOResult<void> convert_xor(const neuralforge::CpuEngine& cpu) {
 
 保存通过引擎按逻辑顺序读取，支持非连续源。CPU 和 Metal 加载时都先解码到独立缓冲，再由 [`write_many`](tensor.md#公共引擎的宿主读写) 统一写回。失败时全部参数保持原值。目标须连续，重叠区域的值须逐位相同。已有模型副本及参数句柄可观察到新值，原有梯度保持不变。请在依赖旧权重的反向传播全部结束后加载。
 
+## GPT 模型文件
+
+[`save_gpt(engine, model, path)` 和 `load_gpt<T>(engine, path)`](../../include/neuralforge/io/gpt_safetensors.h) 使用 `.safetensors` 文件。调用方链接 `neuralforge::safetensors`。下面的函数将已有模型保存到磁盘，再在同一引擎上加载一份独立模型。
+
+```cpp
+#include <expected>
+#include <filesystem>
+
+#include <neuralforge/engine/cpu_engine.h>
+#include <neuralforge/io/gpt_safetensors.h>
+#include <neuralforge/io/io_result.h>
+#include <neuralforge/model/gpt.h>
+
+neuralforge::IOResult<neuralforge::GPT<float>> round_trip(const neuralforge::CpuEngine& cpu, const neuralforge::GPT<float>& model, const std::filesystem::path& path) {
+    if (auto saved = neuralforge::save_gpt(cpu, model, path); !saved) {
+        return std::unexpected(saved.error());
+    }
+    return neuralforge::load_gpt<float>(cpu, path);
+}
+```
+
+文件头 `__metadata__` 的值都是字符串。`neuralforge.model=gpt` 和 `neuralforge.version=1` 标识模型和布局版本。结构字段为 `vocab_size`、`block_size`、`num_layers`、`num_heads`、`embed_dim`、`hidden_dim` 和 `tie_weights`。尺寸用正十进制数，隐藏宽度保存展开后的实际值，权重共享标志为 `true` 或 `false`。
+
+下表用 V、S、C、D 分别表示词表大小、最大序列长度、嵌入宽度、前馈隐藏宽度。每块的键以 `transformer.h.<i>.` 开头，层号从 0 开始。
+
+| 范围 | 键前缀 | `.weight` 形状 | `.bias` 形状 |
+| --- | --- | --- | --- |
+| 整体 | `transformer.wte` 和 `transformer.wpe` | `[V,C]`、`[S,C]` | 无 |
+| 每块 | `ln_1` 和 `ln_2` | `[C]` | `[C]` |
+| 每块 | `attn.c_attn` | `[3C,C]` | `[3C]` |
+| 每块 | `attn.c_proj` | `[C,C]` | `[C]` |
+| 每块 | `mlp.c_fc` | `[D,C]` | `[D]` |
+| 每块 | `mlp.c_proj` | `[C,D]` | `[C]` |
+| 整体 | `transformer.ln_f` | `[C]` | `[C]` |
+| 独立投影 | `lm_head` | `[V,C]` | 无 |
+
+共享词表时只保存 `transformer.wte.weight`，加载时让输出投影重新引用这张表。线性权重按 `[out,in]` 排列。`attn.c_attn` 的行和偏置按头交错，每个头内依次为 Q、K、V。外部模型即使键名相同，也要核对投影方向、QKV 排列和结构元数据。分词规则由调用方提供，[命令行示例](gpt.md#保存模型与独立推理)固定使用字节词表。
+
+加载时先校验配置、键名、类型、形状和字节区间，再创建模型并批量写入参数。CPU 可读写 F16、F32 和 F64，Metal 使用 F32。[专项测试](../../tests/gpt_safetensors_test.cpp) 核对权重、输出以及共享关系，并在 Metal 可用时验证跨后端读写。
+
+## GPT 训练断点
+
+[`GPTCheckpoint<T>`](../../include/neuralforge/training/gpt_state.h) 持有模型、按模型参数顺序绑定的 AdamW 和 `GPTTrainingProgress`。在一轮结束后调用 `save_gpt_checkpoint(engine, checkpoint, path)`。调用 `load_gpt_checkpoint<T>(engine, path)` 可以在目标引擎上重建这些对象，接着用 `progress.shuffle` 生成下一轮样本顺序。参见[命令行示例](gpt.md#断点续训)。
+
+断点不含累计梯度。`load_gpt_checkpoint` 用 [`from_state_direct`](adamw.md#保存和恢复状态) 恢复优化器，续训时调用 `optimizer.step(engine, gradients)` 传入当批梯度。已有的版本 1 断点沿用相同格式。
+
+断点扩展了 GPT 模型文件，额外包含以下内容。
+
+| 字段或张量 | 含义 |
+| --- | --- |
+| `neuralforge.checkpoint` | 断点版本，当前为 `1`。推理和续训入口会拒绝彼此的文件 |
+| `epoch`、`batch_size`、`samples_per_epoch`、`adamw.step` | 已完成轮次、每批窗口数、每轮窗口数和更新步数。每批更新一次，包含尾批 |
+| `seed`、`shuffle_mt19937_64` | 初始种子和下一轮洗牌前的随机引擎状态。序列化采用当前 C++ 标准库的经典区域设置 |
+| `data_fingerprint` | 调用方提供的 64 位数据标识，训练示例对原始语料计算 FNV-1a。用于检测语料变化，不提供完整性认证 |
+| `adamw.learning_rate`、`adamw.beta1`、`adamw.beta2`、`adamw.epsilon`、`adamw.weight_decay`、`adamw.fuse_parameters` | AdamW 原始配置，浮点字段按可往返的十进制文本写入 |
+| `adamw.no_decay` | 按独立参数顺序排列的字符串，逐项用 `1` 表示免衰减、`0` 表示参与衰减 |
+| `adamw.exp_avg.<参数名>`、`adamw.exp_avg_sq.<参数名>` | 与对应参数同形的[一阶矩和二阶矩](adamw.md#保存和恢复状态)。F16 和 F32 模型使用 F32 矩，F64 模型使用 F64 矩 |
+
+保存和加载都会检查训练进度及洗牌状态。更新步数须等于已完成轮数乘每轮批次数，洗牌状态字不能全为零。若标准库另存游标，游标须在有效范围内。保存时先校验进度和洗牌状态，再读取模型和优化器数据。校验失败会返回 `invalid_argument`，保留上一个断点。
+
+加载时还会核对模型字段、两组矩和全部字节区间。断点拒绝非有限权重或矩。语料本身和文件路径不写入断点，继续训练前需由调用方验证数据指纹和训练窗口数。每次写入使用与模型导出相同的临时文件替换流程。
+
 ## ONNX 支持范围
 
 导出使用 IR 8、默认域 opset 17。外部张量按 `[batch, features]` 排列，批大小可变。内部模型继续按列存放样本。Linear 对应 [Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)，按 `X × Wᵀ + b` 执行，`transB=1`，偏置为一维。ReLU 对应 [Relu](https://onnx.ai/onnx/operators/onnx__Relu.html)。
@@ -89,7 +153,7 @@ neuralforge::IOResult<void> convert_xor(const neuralforge::CpuEngine& cpu) {
 
 ## 失败与验证
 
-`IOResult<T>` 沿用 `EngineResult<T>` 的错误通道，文件和格式错误使用 `io_error`、`invalid_format`、`unsupported_version`、`unsupported_model` 或 `unsupported_operator`。类型、形状、布局和上下文错误保留对应引擎错误码。两种保存接口都独占创建同目录的 `<目标>.tmp`，成功关闭后才替换目标，临时文件被占用时原文件保持不变。
+`IOResult<T>` 沿用 `EngineResult<T>` 的错误通道，文件和格式错误使用 `io_error`、`invalid_format`、`unsupported_version`、`unsupported_model` 或 `unsupported_operator`。类型、形状、布局和上下文错误保留对应引擎错误码。保存接口都独占创建同目录的 `<目标>.tmp`，成功关闭后才替换目标，临时文件被占用时原文件保持不变。
 
 [权重测试](../../tests/serialization_test.cpp)、[Safetensors 测试](../../tests/safetensors_test.cpp) 和 [ONNX 测试](../../tests/onnx_test.cpp) 默认使用本地 C++ 实现。另有[跨框架测试](../../tests/model_interop.py)使用 Python 的 `numpy`、`torch`、`safetensors`、`onnx`、`onnxruntime`。选择安装了这些包的解释器后运行以下命令。
 

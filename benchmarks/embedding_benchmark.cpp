@@ -1,4 +1,5 @@
 #include "benchmark_runner.h"
+#include "command_timing.h"
 #include "sequence_runner.h"
 
 #include <algorithm>
@@ -126,17 +127,17 @@ void measure_embedding(
     const Operation& compute, const Verify& verify, EmbeddingKernel requested = EmbeddingKernel::automatic
 ) {
     const auto backend = engine.device().backend;
-    std::vector<double> gpu_samples, wait_samples;
     std::optional<detail::metal::EmbeddingProbe> probe;
     if (backend == BackendKind::metal) {
-        gpu_samples.resize(samples.iterations);
-        wait_samples.resize(samples.iterations);
-        probe.emplace(samples.warmup, samples.operations, gpu_samples, wait_samples);
+        probe.emplace();
     }
-    const auto [stats, error] = benchmark::measure_tensor(engine, samples, compute, verify, "Embedding operation failed");
+    const auto [measurement, timing] = benchmark::measure_commands(backend, samples, [&] {
+        return benchmark::measure_tensor(engine, samples, compute, verify, "Embedding operation failed");
+    });
+    const auto& [stats, error] = measurement;
     const char* selected = "-";
     if (probe) {
-        check(probe->complete(), "Inconsistent Metal embedding samples");
+        check(probe->valid(), "Inconsistent Metal embedding kernels");
         const auto kernel = probe->selected();
         check(kernel.has_value() == (std::string_view{name} == "backward"), "Missing or unexpected Metal embedding kernel");
         if (kernel) {
@@ -147,20 +148,8 @@ void measure_embedding(
     }
     benchmark::print_sequence(backend, name, stats, error);
     std::printf(" %7s %7s", mode, selected);
-    if (!probe) {
-        std::printf(" %11s %11s %7s %5s\n", "-", "-", "-", "-");
-        return;
-    }
-    // GPU 执行与宿主等待可能重叠。两列分别按每个样本的操作数摊销，提交和等待次数保留整组计数。
-    const auto gpu = benchmark::summarize(gpu_samples, samples.operations);
-    const auto wait = benchmark::summarize(wait_samples, samples.operations);
-    check(wait.has_value(), "Invalid Metal wait samples");
-    if (gpu) {
-        std::printf(" %11.6f", gpu->median_ms);
-    } else {
-        std::printf(" %11s", "-");
-    }
-    std::printf(" %11.6f %7zu %5zu\n", wait->median_ms, probe->commits_per_sample(), probe->waits_per_sample());
+    benchmark::print_command_timing(timing);
+    std::putchar('\n');
 }
 
 template<typename Engine>

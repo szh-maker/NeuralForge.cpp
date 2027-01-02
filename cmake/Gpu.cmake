@@ -24,6 +24,7 @@ set(metal_common "${metal_dir}/metal_common.h")
 set(metal_kernels
     "${metal_dir}/matmul.metal"
     "${metal_dir}/matrix_ops.metal"
+    "${metal_dir}/adamw.metal"
     "${metal_dir}/gather.metal"
     "${metal_dir}/embedding.metal"
     "${metal_dir}/activation.metal"
@@ -56,7 +57,13 @@ endfunction()
 
 # Keep SIMD-group instructions out of the base library. Both LayerNorm variants
 # compile the same normalization, gradient and overflow handling code.
-neuralforge_embed_metal(neuralforge_matrix_source "" ${metal_kernels})
+set(matrix_preamble "")
+if(NEURALFORGE_BUILD_BENCHMARKS)
+    set(matrix_preamble "#define NEURALFORGE_ADAMW_BENCHMARK 1\n")
+endif()
+neuralforge_embed_metal(neuralforge_matrix_source "${matrix_preamble}" ${metal_kernels})
+# Tier 2 indirect pointers are compiled independently of the ordinary AdamW kernels.
+neuralforge_embed_metal(neuralforge_adamw_multi_source "#define NEURALFORGE_ADAMW_MULTI 1\n" "${metal_dir}/adamw.metal")
 neuralforge_embed_metal(neuralforge_simdgroup_source "#define NEURALFORGE_LAYER_NORM_SIMDGROUP 1\n"
     "${simdgroup_kernel}" "${metal_dir}/layer_norm.metal")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/metal/matrix_source.h" CONTENT [=[
@@ -76,6 +83,7 @@ consteval auto join_metal_sources(const char (&...parts)[N]) {
 }
 
 inline constexpr auto matrix_source = join_metal_sources(@neuralforge_matrix_source_parts@);
+inline constexpr auto adamw_multi_source = join_metal_sources(@neuralforge_adamw_multi_source_parts@);
 inline constexpr auto simdgroup_source = join_metal_sources(@neuralforge_simdgroup_source_parts@);
 }
 ]=] @ONLY)
@@ -84,9 +92,11 @@ if(neuralforge_build_tests)
     # Check each translation unit and the exact source sent to newLibraryWithSource.
     set(embedded_shader "${CMAKE_CURRENT_BINARY_DIR}/metal/embedded.metal")
     file(CONFIGURE OUTPUT "${embedded_shader}" CONTENT "@neuralforge_matrix_source@" @ONLY)
+    set(embedded_adamw_multi "${CMAKE_CURRENT_BINARY_DIR}/metal/embedded_adamw_multi.metal")
+    file(CONFIGURE OUTPUT "${embedded_adamw_multi}" CONTENT "@neuralforge_adamw_multi_source@" @ONLY)
     set(embedded_simdgroup "${CMAKE_CURRENT_BINARY_DIR}/metal/embedded_simdgroup.metal")
     file(CONFIGURE OUTPUT "${embedded_simdgroup}" CONTENT "@neuralforge_simdgroup_source@" @ONLY)
-    set(shader_checks ${metal_kernels} "${embedded_shader}" "${simdgroup_kernel}" "${embedded_simdgroup}")
+    set(shader_checks ${metal_kernels} "${embedded_shader}" "${simdgroup_kernel}" "${embedded_simdgroup}" "${embedded_adamw_multi}")
     set(NEURALFORGE_METAL_COMPILER "" CACHE FILEPATH "Optional path to metal for the shader syntax test")
     if(NEURALFORGE_METAL_COMPILER)
         set(metal_command "${NEURALFORGE_METAL_COMPILER}")

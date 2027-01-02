@@ -90,6 +90,10 @@ public:
     template<detail::BindsParameters<T> Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
+    // 与 make_parameters 顺序一致的共享值张量，不分配梯度。
+    template<detail::ChecksMatrix<T> Engine>
+    [[nodiscard]] EngineResult<std::array<Tensor<T>, 4>> parameter_values(const Engine& engine) const;
+
     template<detail::FeedForwardInference<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<T>& input) const;
 
@@ -191,6 +195,17 @@ auto FeedForward<T>::make_parameters(const Engine& engine) const -> EngineResult
         return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
     }
     return detail::projection_parameters(engine, projections_->up, projections_->down);
+}
+
+template<TrainingValue T>
+template<detail::ChecksMatrix<T> Engine>
+EngineResult<std::array<Tensor<T>, 4>> FeedForward<T>::parameter_values(const Engine& engine) const {
+    if (!projections_) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
+    const auto& up = projections_->up;
+    const auto& down = projections_->down;
+    return detail::parameter_values(engine, up.weight(), up.bias(), down.weight(), down.bias());
 }
 
 template<TrainingValue T>

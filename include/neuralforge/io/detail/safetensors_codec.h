@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -13,17 +15,15 @@
 #include <span>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include <neuralforge/core/f16.h>
+#include <neuralforge/core/precision.h>
 #include <neuralforge/engine/engine_result.h>
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/io/detail/weight_io.h>
-#include <neuralforge/model/sequential.h>
-#include <neuralforge/nn/linear.h>
 
 namespace neuralforge::detail::safetensors {
 
@@ -38,47 +38,94 @@ inline constexpr const char* dtype = std::same_as<T, f16> ? "F16" : std::same_as
     return std::unexpected(EngineError{code});
 }
 
-// PyTorch Sequential 的键使用实际层下标，跳过无参数的激活层时仍保留其位置。
+// 模型适配器提供内部矩阵形状。偏置和归一化向量在文件中只保留一个轴。
+struct TensorSpec {
+    std::string name;
+    std::size_t rows;
+    std::size_t cols;
+    bool vector = false;
+};
+
+[[nodiscard]] inline Json file_shape(const TensorSpec& spec) {
+    return spec.vector ? Json::array({spec.rows * spec.cols}) : Json::array({spec.rows, spec.cols});
+}
+
+// 同一类型的各个张量在宿主端拼成一个数组。先限制总元素数，再对单次文件读写的字节数做检查。
 template<WeightFileValue T>
-[[nodiscard]] std::vector<std::string> parameter_names(const Sequential<T>& model) {
-    std::vector<std::string> names;
-    const auto layers = model.layers();
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        if (std::holds_alternative<Linear<T>>(layers[i])) {
-            const auto prefix = std::to_string(i);
-            names.push_back(prefix + ".weight");
-            names.push_back(prefix + ".bias");
+[[nodiscard]] inline EngineResult<std::size_t> element_count(const TensorSpec& spec, std::size_t total) {
+    if (spec.rows != 0 && spec.cols > (std::vector<T>{}.max_size() - total) / spec.rows) {
+        return failure(Code::size_overflow);
+    }
+    const auto count = spec.rows * spec.cols;
+    if (!std::in_range<std::streamsize>(count * sizeof(T))) {
+        return failure(Code::size_overflow);
+    }
+    return count;
+}
+
+template<WeightFileValue T>
+[[nodiscard]] EngineResult<std::size_t> append_specs(Json& header, std::span<const TensorSpec> specs, std::uint64_t& offset) {
+    std::size_t total = 0;
+    for (const auto& spec : specs) {
+        if (header.contains(spec.name)) {
+            return failure();
         }
-    }
-    return names;
-}
-
-// 内部偏置是 [out, 1]，文件使用 nn.Linear 的一维 [out]。
-template<WeightFileValue T>
-[[nodiscard]] Json file_shape(const Tensor<T>& tensor, bool bias) {
-    const auto dims = tensor.layout().shape().dimensions();
-    return bias ? Json::array({dims[0]}) : Json::array({dims[0], dims[1]});
-}
-
-template<typename Engine, WeightFileValue T>
-[[nodiscard]] EngineResult<void> encode(std::ostream& out, const Engine& engine, const Sequential<T>& model, std::span<const Tensor<T>> tensors) try {
-    const auto names = parameter_names(model);
-    if (names.size() != tensors.size()) {
-        return failure(Code::element_count_mismatch);
-    }
-    Json header = {{"__metadata__", {{"format", "pt"}}}};
-    std::uint64_t offset = 0;
-    for (std::size_t i = 0; i < tensors.size(); ++i) {
-        const auto count = tensors[i].layout().shape().numel();
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T) ||
-            count > (std::numeric_limits<std::uint64_t>::max() - offset) / sizeof(T) ||
-            !std::in_range<std::streamsize>(count * sizeof(T))) {
+        const auto count = element_count<T>(spec, total);
+        if (!count || *count > (std::numeric_limits<std::uint64_t>::max() - offset) / sizeof(T)) {
             return failure(Code::size_overflow);
         }
-        const auto end = offset + count * sizeof(T);
-        header[names[i]] = {{"dtype", dtype<T>}, {"shape", file_shape(tensors[i], i % 2 != 0)},
-                            {"data_offsets", {offset, end}}};
+        const auto end = offset + *count * sizeof(T);
+        header[spec.name] = {{"dtype", dtype<T>}, {"shape", file_shape(spec)}, {"data_offsets", {offset, end}}};
         offset = end;
+        total += *count;
+    }
+    return total;
+}
+
+// 小端主机直接写出宿主数据。大端转换只复制当前张量，不修改借用的状态数组。
+template<WeightFileValue T>
+[[nodiscard]] bool write_values(std::ostream& out, std::span<const T> values) {
+    std::vector<T> converted;
+    if constexpr (std::endian::native == std::endian::big) {
+        converted.assign(values.begin(), values.end());
+        weights::convert_endian(std::span{converted});
+        values = converted;
+    }
+    return out.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size_bytes())).good();
+}
+
+template<WeightFileValue T>
+[[nodiscard]] bool finite_weights(std::span<const T> values) {
+    return std::ranges::all_of(values, [](T value) { return std::isfinite(static_cast<accumulator_t<T>>(value)); });
+}
+
+template<typename Engine, WeightFileValue T, WeightFileValue A>
+[[nodiscard]] EngineResult<void> encode_with_state(
+    std::ostream& out, const Engine& engine, std::span<const Tensor<T>> tensors,
+    std::span<const TensorSpec> specs, Json metadata, std::span<const A> state, std::span<const TensorSpec> state_specs
+) try {
+    if (specs.size() != tensors.size()) {
+        return failure(Code::element_count_mismatch);
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const auto& spec = specs[i];
+        const auto dims = tensors[i].layout().shape().dimensions();
+        if (dims.size() != 2 || dims[0] != spec.rows || dims[1] != spec.cols) {
+            return failure(Code::shape_mismatch);
+        }
+    }
+    Json header;
+    header["__metadata__"] = std::move(metadata);
+    std::uint64_t offset = 0;
+    if (auto count = append_specs<T>(header, specs, offset); !count) {
+        return std::unexpected(count.error());
+    }
+    const auto state_count = append_specs<A>(header, state_specs, offset);
+    if (!state_count) {
+        return std::unexpected(state_count.error());
+    }
+    if (*state_count != state.size()) {
+        return failure(Code::element_count_mismatch);
     }
     auto text = header.dump();
     if (text.size() > max_header_size) {
@@ -97,19 +144,42 @@ template<typename Engine, WeightFileValue T>
         if (auto status = engine.read(tensor, std::span{buffer}); !status) {
             return status;
         }
-        weights::convert_endian(std::span{buffer});
-        const auto bytes = static_cast<std::streamsize>(buffer.size() * sizeof(T));
-        if (!out.write(reinterpret_cast<const char*>(buffer.data()), bytes)) {
+        // 训练已出现非有限值时保留上一个断点。普通权重交换仍按原始位模式读写。
+        if (!state_specs.empty() && !finite_weights<T>(buffer)) {
+            return failure(Code::arithmetic_overflow);
+        }
+        if (!write_values<T>(out, buffer)) {
             return failure(Code::io_error);
         }
+    }
+    for (const auto& spec : state_specs) {
+        const auto count = spec.rows * spec.cols;
+        if (!write_values<A>(out, state.first(count))) {
+            return failure(Code::io_error);
+        }
+        state = state.subspan(count);
     }
     return {};
 } catch (const Json::exception&) {
     return failure();
 }
 
+template<typename Engine, WeightFileValue T>
+[[nodiscard]] EngineResult<void> encode(
+    std::ostream& out, const Engine& engine, std::span<const Tensor<T>> tensors,
+    std::span<const TensorSpec> specs, Json metadata = {{"format", "pt"}}
+) {
+    return encode_with_state(out, engine, tensors, specs, std::move(metadata), std::span<const T>{}, {});
+}
+
+struct Header {
+    Json tensors;
+    Json metadata;
+    std::uint64_t payload;
+};
+
 // 合法的对象只有文件头和其直接子对象。解析器会覆盖同名键，逐层核对键数可发现重复键。
-[[nodiscard]] inline EngineResult<Json> parse_header(const std::string& text) {
+[[nodiscard]] inline EngineResult<Header> parse_header(const std::string& text, std::uint64_t payload) {
     if (text.empty() || text.front() != '{' || text.find('\0') != std::string::npos) {
         return failure();
     }
@@ -134,24 +204,19 @@ template<typename Engine, WeightFileValue T>
     if (!valid || !header.is_object()) {
         return failure();
     }
+    Json metadata = Json::object();
     if (auto meta = header.find("__metadata__"); meta != header.end()) {
         if (!meta->is_object() || !std::ranges::all_of(*meta, [](const Json& value) { return value.is_string(); })) {
             return failure();
         }
+        metadata = std::move(*meta);
         header.erase(meta);
     }
-    return header;
+    return Header{std::move(header), std::move(metadata), payload};
 }
 
-// 文件中的区间按字节计，目标位置按模型参数顺序以元素计。
-struct Block {
-    std::uint64_t offset;
-    std::size_t destination;
-    std::size_t count;
-};
-
-template<WeightFileValue T>
-[[nodiscard]] EngineResult<std::vector<T>> decode(std::istream& in, const Sequential<T>& model, std::span<const Tensor<T>> tensors) try {
+// 先读文件头，允许模型适配器在创建参数前校验配置。成功时流停在数据区起点。
+[[nodiscard]] inline EngineResult<Header> read_header(std::istream& in) try {
     const auto malformed = [&] { return failure(in.bad() ? Code::io_error : Code::invalid_format); };
     in.seekg(0, std::ios::end);
     const std::streamoff size = in.tellg();
@@ -171,19 +236,24 @@ template<WeightFileValue T>
     if (!in.read(text.data(), static_cast<std::streamsize>(length))) {
         return malformed();
     }
-    const auto header = parse_header(text);
-    if (!header) {
-        return std::unexpected(header.error());
-    }
-    const auto names = parameter_names(model);
-    if (names.size() != tensors.size() || header->size() != names.size()) {
-        return failure(Code::element_count_mismatch);
-    }
-    std::vector<T> values;
-    std::vector<Block> blocks;
+    return parse_header(text, payload);
+} catch (const Json::exception&) {
+    return failure();
+}
+
+// 两组张量在文件中可以任意交错，统一用字节区间校验整个数据区。
+struct Block {
+    std::uint64_t offset;
+    std::size_t destination;
+    std::size_t bytes;
+    bool state;
+};
+
+template<WeightFileValue T>
+[[nodiscard]] EngineResult<std::size_t> append_blocks(const Header& header, std::span<const TensorSpec> specs, std::vector<Block>& blocks, bool state) {
     std::size_t total = 0;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        const Json& entry = header->at(names[i]);
+    for (const auto& spec : specs) {
+        const Json& entry = header.tensors.at(spec.name);
         const auto& shape = entry.at("shape");
         const auto& offsets = entry.at("data_offsets");
         const auto is_unsigned = [](const Json& n) { return n.is_number_unsigned(); };
@@ -195,22 +265,39 @@ template<WeightFileValue T>
         if (entry.at("dtype") != dtype<T>) {
             return failure(Code::type_mismatch);
         }
-        if (shape != file_shape(tensors[i], i % 2 != 0)) {
+        const auto count = element_count<T>(spec, total);
+        if (!count) {
+            return std::unexpected(count.error());
+        }
+        if (shape != file_shape(spec)) {
             return failure(Code::shape_mismatch);
         }
         const auto start = offsets[0].get<std::uint64_t>();
         const auto end = offsets[1].get<std::uint64_t>();
-        const auto count = tensors[i].layout().shape().numel();
-        if (count > values.max_size() - total || !std::in_range<std::streamsize>(count * sizeof(T))) {
-            return failure(Code::size_overflow);
-        }
-        if (start > end || end > payload || end - start != count * sizeof(T)) {
+        const auto bytes = *count * sizeof(T);
+        if (start > end || end > header.payload || end - start != bytes) {
             return failure();
         }
-        blocks.push_back({start, total, count});
-        total += count;
+        blocks.push_back({start, total * sizeof(T), bytes, state});
+        total += *count;
     }
+    return total;
+}
 
+template<WeightFileValue T, WeightFileValue A>
+[[nodiscard]] EngineResult<std::pair<std::vector<T>, std::vector<A>>> decode_with_state(std::istream& in, const Header& header, std::span<const TensorSpec> specs, std::span<const TensorSpec> state_specs) try {
+    if (specs.size() > header.tensors.size() || header.tensors.size() - specs.size() != state_specs.size()) {
+        return failure(Code::element_count_mismatch);
+    }
+    std::vector<Block> blocks;
+    const auto count = append_blocks<T>(header, specs, blocks, false);
+    if (!count) {
+        return std::unexpected(count.error());
+    }
+    const auto state_count = append_blocks<A>(header, state_specs, blocks, true);
+    if (!state_count) {
+        return std::unexpected(state_count.error());
+    }
     // 按物理顺序检查区间恰好覆盖数据区。验证完成后才按模型大小分配并顺序读取。
     std::ranges::sort(blocks, {}, &Block::offset);
     std::uint64_t cursor = 0;
@@ -218,22 +305,39 @@ template<WeightFileValue T>
         if (block.offset != cursor) {
             return failure();
         }
-        cursor += block.count * sizeof(T);
+        cursor += block.bytes;
     }
-    if (cursor != payload) {
+    if (cursor != header.payload) {
         return failure();
     }
-    values.resize(total);
+    std::pair<std::vector<T>, std::vector<A>> result;
+    result.first.resize(*count);
+    result.second.resize(*state_count);
+    const auto values = std::as_writable_bytes(std::span{result.first});
+    const auto state = std::as_writable_bytes(std::span{result.second});
     for (const auto& block : blocks) {
-        auto dst = std::span{values}.subspan(block.destination, block.count);
-        if (!in.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(dst.size_bytes()))) {
-            return malformed();
+        const auto dst = (block.state ? state : values).subspan(block.destination, block.bytes);
+        if (!in.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(dst.size()))) {
+            return failure(in.bad() ? Code::io_error : Code::invalid_format);
         }
-        weights::convert_endian(dst);
     }
-    return values;
+    weights::convert_endian(std::span{result.first});
+    weights::convert_endian(std::span{result.second});
+    if (!state_specs.empty() && !finite_weights<T>(result.first)) {
+        return failure();
+    }
+    return result;
 } catch (const Json::exception&) {
     return failure();
+}
+
+template<WeightFileValue T>
+[[nodiscard]] EngineResult<std::vector<T>> decode(std::istream& in, const Header& header, std::span<const TensorSpec> specs) {
+    auto result = decode_with_state<T, T>(in, header, specs, {});
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return std::move(result->first);
 }
 
 } // namespace neuralforge::detail::safetensors

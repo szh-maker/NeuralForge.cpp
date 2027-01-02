@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <expected>
 #include <limits>
@@ -16,6 +17,7 @@
 #include <neuralforge/engine/tensor.h>
 #include <neuralforge/model/gpt_config.h>
 #include <neuralforge/model/transformer_block.h>
+#include <neuralforge/nn/detail/sequence.h>
 #include <neuralforge/nn/embedding.h>
 #include <neuralforge/nn/initializer.h>
 #include <neuralforge/nn/layer_norm.h>
@@ -33,6 +35,12 @@ concept CreatesGPT = CreatesTransformer<E, T> && EmbeddingForward<E, T> && LMHea
 template<typename E, typename T>
 concept GPTForward = EmbeddingTrain<E, T> && ChecksMatrix<E, std::size_t> && GeneratesTensor<E, std::size_t> &&
     TransformerForward<E, T> && LMHeadProjection<E, T>;
+
+template<typename E, typename T>
+concept GPTLastForward = GPTForward<E, T> && requires(const E& engine, const Tensor<T>& hidden) {
+    { engine.slice_view(hidden, 1, 0, 1) } -> std::same_as<EngineResult<Tensor<T>>>;
+    { engine.clone(hidden) } -> std::same_as<EngineResult<Tensor<T>>>;
+};
 
 template<typename E, typename T>
 concept GPTBackward = LMHeadProjection<E, T> && TransformerBackward<E, T> && EmbeddingBackward<E, T>;
@@ -91,8 +99,16 @@ public:
     template<detail::BindsParameters<T> Engine>
     [[nodiscard]] EngineResult<Parameters> make_parameters(const Engine& engine) const;
 
+    // 按相同顺序返回共享存储的参数值，保留原布局，不分配梯度。绑定词表只返回一次。
+    template<detail::ChecksMatrix<T> Engine>
+    [[nodiscard]] EngineResult<std::vector<Tensor<T>>> parameter_values(const Engine& engine) const;
+
     template<detail::GPTForward<T> Engine>
     [[nodiscard]] EngineResult<Tensor<T>> forward(const Engine& engine, const Tensor<std::size_t>& ids) const;
+
+    // 输入约束和 forward 相同。只归一化并投影每行的最后一个位置，返回 [B,1,V]。
+    template<detail::GPTLastForward<T> Engine>
+    [[nodiscard]] EngineResult<Tensor<T>> forward_last(const Engine& engine, const Tensor<std::size_t>& ids) const;
 
     // 记录保留独立 ID 快照。可以复用 ids 或移走 output，反向完成前须保持参数不变。
     template<detail::GPTForward<T> Engine>
@@ -115,8 +131,14 @@ private:
 
     [[nodiscard]] static std::size_t parameter_groups(const GPTConfig& config) noexcept;
 
+    template<typename U, typename Collect>
+    [[nodiscard]] EngineResult<std::vector<U>> collect_parameters(Collect&& collect) const;
+
     template<typename Engine>
     [[nodiscard]] EngineResult<Ids> prepare_ids(const Engine& engine, const Tensor<std::size_t>& ids) const;
+
+    template<bool LastOnly, typename Engine>
+    [[nodiscard]] EngineResult<Tensor<T>> run_forward(const Engine& engine, const Tensor<std::size_t>& ids) const;
 
     template<typename Engine>
     [[nodiscard]] EngineResult<Gradients> propagate(const Engine& engine, const TrainingPass& pass, EngineResult<typename Head::Gradients> head) const;
@@ -219,11 +241,34 @@ std::size_t GPT<T>::parameter_count() const noexcept {
 template<TrainingValue T>
 template<detail::BindsParameters<T> Engine>
 auto GPT<T>::make_parameters(const Engine& engine) const -> EngineResult<Parameters> {
+    return collect_parameters<Parameter<T>>([&](const auto& layer) { return layer.make_parameters(engine); });
+}
+
+template<TrainingValue T>
+template<detail::ChecksMatrix<T> Engine>
+EngineResult<std::vector<Tensor<T>>> GPT<T>::parameter_values(const Engine& engine) const {
+    return collect_parameters<Tensor<T>>([&]<typename Layer>(const Layer& layer) {
+        if constexpr (std::same_as<Layer, Block>) {
+            return layer.parameter_values(engine);
+        } else if constexpr (std::same_as<Layer, Norm>) {
+            return detail::parameter_values(engine, layer.gamma(), layer.beta());
+        } else {
+            return detail::parameter_values(engine, layer.weight());
+        }
+    });
+}
+
+template<TrainingValue T>
+template<typename U, typename Collect>
+EngineResult<std::vector<U>> GPT<T>::collect_parameters(Collect&& collect) const {
+    if (token_embedding_.num_embeddings() == 0) {
+        return std::unexpected(EngineError{EngineErrorCode::invalid_argument});
+    }
     try {
-        Parameters params;
+        std::vector<U> params;
         params.reserve(parameter_groups(config_));
         const auto append = [&](const auto& layer) -> EngineResult<void> {
-            auto values = layer.make_parameters(engine);
+            auto values = collect(layer);
             if (!values) {
                 return std::unexpected(values.error());
             }
@@ -295,6 +340,18 @@ auto GPT<T>::prepare_ids(const Engine& engine, const Tensor<std::size_t>& ids) c
 template<TrainingValue T>
 template<detail::GPTForward<T> Engine>
 EngineResult<Tensor<T>> GPT<T>::forward(const Engine& engine, const Tensor<std::size_t>& ids) const {
+    return run_forward<false>(engine, ids);
+}
+
+template<TrainingValue T>
+template<detail::GPTLastForward<T> Engine>
+EngineResult<Tensor<T>> GPT<T>::forward_last(const Engine& engine, const Tensor<std::size_t>& ids) const {
+    return run_forward<true>(engine, ids);
+}
+
+template<TrainingValue T>
+template<bool LastOnly, typename Engine>
+EngineResult<Tensor<T>> GPT<T>::run_forward(const Engine& engine, const Tensor<std::size_t>& ids) const {
     const auto inputs = prepare_ids(engine, ids);
     if (!inputs) {
         return std::unexpected(inputs.error());
@@ -314,6 +371,18 @@ EngineResult<Tensor<T>> GPT<T>::forward(const Engine& engine, const Tensor<std::
     }
     for (const auto& block : blocks_) {
         hidden = block.forward(engine, *hidden);
+        if (!hidden) {
+            return hidden;
+        }
+    }
+    if constexpr (LastOnly) {
+        const auto length = ids.layout().shape().dimensions()[1];
+        auto last = engine.slice_view(*hidden, 1, length - 1, 1);
+        if (!last) {
+            return last;
+        }
+        // 单序列直接借用末行。多序列的末行之间可能有间隔，归一化前再整理为连续存储。
+        hidden = last->layout().is_contiguous() ? std::move(last) : engine.clone(*last);
         if (!hidden) {
             return hidden;
         }

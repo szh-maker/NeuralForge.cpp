@@ -48,7 +48,7 @@ cmake --build build-metal --target gpu_context_test gpu_engine_test gpu_adapter_
     metal_matmul_plan_test metal_buffer_cache_test metal_allocation_test metal_engine_test metal_activation_test \
     metal_batched_matmul_test metal_causal_softmax_test metal_attention_test metal_multi_head_attention_test \
     metal_layer_norm_test metal_gelu_test metal_feed_forward_test metal_transformer_block_test \
-    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test metal_lm_head_test metal_gpt_test
+    metal_cross_entropy_test metal_classification_test metal_gather_test metal_embedding_test metal_lm_head_test metal_gpt_test metal_adamw_test
 ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 ```
 
@@ -68,7 +68,7 @@ ctest --test-dir build-metal -R '^(gpu|metal)_' -V
 
 [metal_gather_test.cpp](../../tests/metal_gather_test.cpp) 检查按索引复制列时的元素位模式、视图布局和索引边界，并验证随机分批和数据集划分保留输入与标签的配对。
 
-没有默认设备时，依赖设备的 `metal_*` 单元测试返回 77，MNIST 的 Metal 训练和加载测试按程序输出的无设备提示跳过。CTest 将这些情况显示为 `Skipped`。命令队列、缓冲区、计算管线创建失败或计算出错都会导致测试失败。
+没有默认设备时，依赖设备的 `metal_*` 单元测试和 `gpt_training_metal` 返回 77，MNIST 的 Metal 训练和加载测试按程序输出的无设备提示跳过。CTest 将这些情况显示为 `Skipped`。命令队列、缓冲区、计算管线创建失败或计算出错都会导致测试失败。
 
 ## 组件验收
 
@@ -252,6 +252,8 @@ ctest --test-dir build-metal-release -R '^(metal_)?lm_head_' --output-on-failure
 
 ## GPT 基准
 
+要验证包含数据准备、交叉熵和 AdamW 更新的完整训练流程，可以运行[文本训练程序](../components/gpt.md#用文本文件训练)。CTest 在构建目录生成 137 字节的固定语料，按 123 和 14 字节切分。长度为 8 时，每轮有 15 个训练窗口和 1 个验证窗口。批大小为 4 时，训练的最后一批有 3 个窗口，两轮共更新 8 次。
+
 [`gpt_benchmark`](../../benchmarks/gpt_benchmark.cpp) 测量 [GPT](../components/gpt.md) 的完整前向和参数反向。`--batch BxH` 指定批次与头数，`--head-dim D` 决定每头宽度，特征数为 `C = H × D`。默认两层、隐藏宽度 `4C`、词表大小 4096，位置表长度等于 `--seq-len`。用 `--layers`、`--hidden-dim` 和 `--tie-weights on|off` 改变模型结构。
 
 ```sh
@@ -268,6 +270,151 @@ ctest --test-dir build-metal-release -R '^(metal_)?gpt_' --output-on-failure
 每个元素的允许误差为 `1e-5 + 1e-5 × abs(reference)`。特征很少时，部分 token 的特征方差很小，归一化和多层反向可能放大单精度舍入误差。例如 `--batch 2x1 --seq-len 64 --head-dim 4 --vocab-size 31` 在 CPU 上可能触发词表梯度校验失败。报错中的 `gradient[i]` 对应 [GPT 参数顺序](../components/gpt.md#前向和反向约定) 的第 i 项，从 0 开始。可对照 `abs_error` 和 `tolerance` 判断超限幅度。
 
 每组保留全部结果。单精度前向输出占 `4 × B × T × V × ops_per_sample` 字节，反向结果占 `4 × parameter_count × ops_per_sample` 字节。双精度参考值、逐层注意力缓存和临时张量另占内存。大模型可先使用 `--ops-per-sample 1`。
+
+## AdamW 基准
+
+[`adamw_benchmark`](../../benchmarks/adamw_benchmark.cpp) 测量 [AdamW](../components/adamw.md) 更新整组参数一次的耗时。默认使用一个连续 `[1,N]` 张量，`--elements 1048576` 与一张 `[4096,256]` 词表的元素数相同。以下命令使用已启用测试、基准和 Metal 的 Release 构建。
+
+```sh
+cmake --build build-metal-release --target adamw_test adamw_formula_test metal_adamw_test metal_adamw_probe_test metal_adamw_kernel_test metal_adamw_fusion_test adamw_benchmark benchmark_test metal_command_probe_test
+ctest --test-dir build-metal-release -R '^(benchmark_test$|metal_command_probe_test$|(metal_)?adamw_)' --output-on-failure
+./build-metal-release/benchmarks/adamw_benchmark --backend both --threads 8 --kernel all --elements 1048576 --warmup 20 --iterations 31 --ops-per-sample 8
+```
+
+- 默认每步直接传入一组预生成的梯度，按固定种子生成的顺序从两组梯度中选取。计时包含整组检查、偏差修正以及参数和两份矩的更新。数据生成、状态分配、最终读回和数值校验均在计时区间外。
+- 预热和计时共用同一份状态。上面的命令执行 `(20 + 31) × 8 = 408` 步，计时取后 31 组，每组 8 步。Metal 每组在 `with_command_batch` 结束时等待。输出的时间单位为毫秒每步。将 `--ops-per-sample` 设为 1 可测单步延迟。
+- `max_abs` 始终报告完整序列结束后全部参数的最大绝对误差。`original` 和 `precomputed` 的参考计算复用单精度超参数和衰减乘数，以双精度独立递推两个矩、偏差修正和参数值。输入每 257 个元素重复一次，其中一个梯度始终为零。基础容差为 `1e-5 + 1e-5 × abs(reference)`。`memory` 模式要求最终结果完全相同。
+- 总步数（含预热）超过 2048 时，基准在基础容差上加入每个权重的单精度舍入误差估计。每步将已有估计乘以衰减系数，再加上 `2⁻²⁴ × (|衰减后的权重| + |更新量| + |新权重|)`。这是针对乘法和减法的估计。所有参数仍须有限。
+- 长序列通过上述检查后，基准会恢复初始权重、清零矩和步数，用相同的内核与梯度序列独立重放 257 步，严格按基础容差校验。`replay_abs` 报告这一个梯度周期的最大绝对误差。重放不计入耗时、步数和 Metal 命令统计。`memory` 无需重放。
+
+### 对比 AdamW 多参数更新
+
+固定 `--elements` 总元素数，用 `--params P` 将它均分给 P 个独立分配的连续张量。每次 `step` 更新整组，步数只加一。输入按全局元素下标生成，切分前后权重和梯度逐项相同，读回校验覆盖每个张量。
+
+```sh
+./build-metal-release/benchmarks/adamw_benchmark --backend cpu --threads 8 --elements 1048576 --params all --gradients bound --fusion both --warmup 5 --iterations 31 --ops-per-sample 8
+./build-metal-release/benchmarks/adamw_benchmark --backend both --threads 8 --elements 1048576 --params all --gradients bound --kernel scalar --threadgroup 256 --fusion both --warmup 5 --iterations 31 --ops-per-sample 8
+```
+
+`--params all` 依次运行 1、16、64、256、1024 个张量。总元素数必须能被每一档整除。上述命令每组处理 8 个完整更新步。第一条只测 CPU。第二条在每个参数规模下先测 CPU，再测 Metal。
+
+`--fusion off` 是默认值。`on` 请求融合，`both` 分别测量逐张量与融合更新。末列 `fusion` 由实际执行路径决定。单参数只输出 `off`。融合基准使用 `--formula original`。仅测 CPU 时保留 `--kernel` 和 `--threadgroup` 的默认值。包含 Metal 时可使用 `--kernel auto` 或 `scalar`。
+
+[CPU 融合](../components/adamw.md#cpu-多参数融合)将这 1048576 个元素划分为 512 个任务，8 线程下每步只调度一次线程池。关闭融合时，64 个张量各有 16384 个元素，刚好达到并行阈值，每步需要调度 64 次。256 和 1024 个张量时，单个张量低于阈值，逐张量路径串行执行。可用 `--threads 1` 对照。
+
+下表为 Metal 每组预期的派发次数。每组只提交和等待各一次。设备缺少[融合能力](../components/adamw.md#metal-多参数融合)时，`both` 跳过 Metal 融合行并给出提示，`on` 返回 77。
+
+| `params` | `elems/param` | 逐张量每组 `dispatches` | 融合每组 `dispatches` |
+| ---: | ---: | ---: | ---: |
+| 1 | 1048576 | 8 | 跳过 |
+| 16 | 65536 | 128 | 8 |
+| 64 | 16384 | 512 | 8 |
+| 256 | 4096 | 2048 | 8 |
+| 1024 | 1024 | 8192 | 8 |
+
+两条路径独立初始化参数和矩，均在计时前创建执行计划。对照同一后端、相同张量数和梯度模式的两行，先核对 `max_abs`，再比较 `median_ms`。Metal 还可比较 `dispatches`、`gpu_ms` 和 `encode_ms`。直接传入梯度时，Metal 融合路径的端到端时间还包含每步构建梯度地址表的开销。
+
+选择梯度模式时请留意两种调用的校验成本。
+
+- `--gradients bound` 在计时前写入每个参数的梯度，之后用 `step(engine)` 重复读取。绑定时一次性检查存储重叠，适合观察多次调度的成本。固定梯度下更新方向常接近 ±1，因此基准使用学习率 `1/1024`，减少未融合乘加时逐步累积的舍入偏差。
+- `--gradients direct` 是默认模式，使用 `create_direct` 只绑定权重，准备两组梯度，学习率为 `0.001`。每步调用 `step(engine, gradients)`，对 P 个梯度分别查询[可写区间索引](../components/adamw.md#参数与梯度的重叠检查)，整组预检为 O(P log P)。这部分计入端到端时间。
+
+以下命令用于复测直接传入梯度的场景。比较不同版本时固定梯度模式和参数数量。`direct` 与 `bound` 还会影响梯度数据和 Metal 地址表的准备成本，两者的耗时差不能直接作为校验耗时。
+
+```sh
+./build-metal-release/benchmarks/adamw_benchmark --backend both --threads 8 --elements 1048576 --params all --gradients direct --kernel scalar --threadgroup 256 --fusion on --warmup 5 --iterations 31 --ops-per-sample 8
+```
+
+[CPU 测试](../../tests/adamw_test.cpp) 对照单线程和多线程的两条路径，覆盖跨张量分块、共享梯度、切片偏移、免衰减设置及无效梯度后的重试。
+
+### 对比 AdamW 公式和访存开销
+
+固定元素数、线程组尺寸和每组更新次数，再用 `--formula all` 比较三种计算。每行从相同的参数初值、零矩和步数 0 开始，使用同一梯度序列。以下命令中每行预热 160 步、计时 992 步。
+
+```sh
+./build-metal-release/benchmarks/adamw_benchmark --backend both --threads 8 --kernel scalar --threadgroup 256 --formula all --elements 1048576 --warmup 5 --iterations 31 --ops-per-sample 32
+```
+
+| `--formula` | `operation` | 每步执行的计算 |
+| --- | --- | --- |
+| `original` | `step` | 默认值。按训练公式分别修正两个矩 |
+| `precomputed` | `step` | 每个张量在宿主端预计算两个系数，逐元素更新由三次除法减为一次 |
+| `memory` | `memory` | 保持四读三写，对每个元素同时赋值 `(w, m, v) = (m, v, w + g)`，只保留一次加法 |
+
+设 `c1 = 1 - beta1^t`、`r = sqrt(1 - beta2^t)`，两个 AdamW 版本用相同方法更新一阶矩 `m` 和二阶矩 `v`。预计算将修正项移入学习率和 epsilon。
+
+```text
+alpha = learning_rate * r / c1
+scaled_epsilon = epsilon * r
+w = decay_factor * w - alpha * (m / (sqrt(v) + scaled_epsilon))
+```
+
+两个系数用双精度计算，再转为单精度。超出单精度正规数范围时退回原公式。基准会检查实际选择，出现回退时停止报告该组结果。两种公式均对照同一份双精度参考，舍入顺序不同可能导致 `max_abs` 略有变化。
+
+`memory` 只用于衡量相同读写量下的耗时。它复用分块、调度和命令提交逻辑，按单精度独立模拟三份状态轮换，要求最终参数完全一致。比较同一配置下的 `median_ms`，在 Metal 上再看 `gpu_ms`。若两种公式的耗时都接近 `memory`，说明在当前尺寸和调度下，减少除法的潜在收益有限。这个对照无法单独确定物理内存带宽上限。
+
+[CPU 测试](../../tests/adamw_formula_test.cpp) 和 [Metal 测试](../../tests/metal_adamw_kernel_test.cpp) 还核对权重、两个矩和只读梯度，覆盖分块尾部与系数回退。
+
+### 对比 AdamW 的 Metal 内核
+
+`--kernel` 控制基准的 Metal 路径。首行的 `kernel=` 和 `threadgroup=` 显示请求，表格的同名列显示实际执行的内核和每个线程组的线程数。CPU 行的这两列显示 `-`。仅使用 CPU 时保留默认选项。
+
+| 选项 | 行为 |
+| --- | --- |
+| `auto` | 默认值。当前与常规训练一样使用标量内核，等待不同设备和参数规模的对比数据 |
+| `scalar` | 每线程处理一个元素 |
+| `float4` | 每线程处理四个元素。最后不足四个元素的线程使用相同的标量公式处理余数 |
+| `all` | 每个参数数量、每种公式先测 `scalar`，再测 `float4`。单个张量不足四个元素时只测一次标量。选择 `--backend both` 时 CPU 每种公式每档只测一次 |
+
+逐张量更新时，两个内核使用相同的命令提交方式，每步每个参数派发一次。每次对比都从相同的参数初值、零矩和步数 0 开始。向量入口要求四个张量分别使用独立的缓冲区，起始偏移按 4 个 float 对齐，且至少有 4 个元素。条件不满足时回退到标量入口。基准创建的四个张量都从独立缓冲区的起点开始。
+
+可先比较 `gpu_ms`，再看 `median_ms` 的变化。以下命令用 32 步摊销一次提交和等待，第二组额外覆盖 3 个尾部元素。
+
+```sh
+./build-metal-release/benchmarks/adamw_benchmark --backend metal --kernel all --elements 1048576 --warmup 5 --iterations 31 --ops-per-sample 32
+./build-metal-release/benchmarks/adamw_benchmark --backend metal --kernel all --elements 1048579 --warmup 5 --iterations 31 --ops-per-sample 32
+```
+
+### 对比 AdamW 的线程组尺寸
+
+`--threadgroup auto` 在逐张量更新时使用管线的 `threadExecutionWidth`，融合时使用 256 与管线上限中的较小值。指定 `32`、`64`、`128`、`256` 或 `512` 可固定一维线程组的宽度。`--threads` 控制 CPU 工作线程数，两个选项相互独立。
+
+```sh
+./build-metal-release/benchmarks/adamw_benchmark --backend both --threads 8 --kernel all --threadgroup all --elements 1048576 --warmup 5 --iterations 31 --ops-per-sample 32
+./build-metal-release/benchmarks/adamw_benchmark --backend metal --kernel float4 --threadgroup 128 --elements 1048579 --warmup 5 --iterations 31 --ops-per-sample 32
+```
+
+第一条命令测一次 CPU，再分别对两个内核从小到大测试五档尺寸。每行使用相同的梯度序列，独立预热 160 步、计时 992 步。先在同一内核内比较 `gpu_ms` 和 `median_ms`，再用第二条命令的形式单独复测候选配置。可换用带余数的元素数量检查尾部处理。
+
+每个内核的上限取设备 X 维限制与该管线 `maxTotalThreadsPerThreadgroup` 的较小值。`all` 会跳过超限尺寸并在标准错误中提示。单独指定超限尺寸会在派发前报错。更改基准参数不会修改训练时的选择策略。
+
+[内核选择测试](../../tests/metal_adamw_probe_test.cpp) 在没有 GPU 的环境下也能检查线程组选择、上限和回退条件。[设备测试](../../tests/metal_adamw_kernel_test.cpp) 对照双精度递推，覆盖各档线程组边界、切片和尾部，核对连续四步的权重和两个矩，并检查超限时所有输入保持原值。
+
+### 如何判断 AdamW 的耗时来源
+
+每步读取参数、梯度、一阶矩和二阶矩，写回参数和两份矩。单精度的逻辑读写量为 `7 × 4 × N` 字节，默认形状每步 28 MiB。等效带宽使用十进制 GB/s，按 `28 × N / (耗时毫秒 × 10⁶)` 计算。缓存命中也计入逻辑读写量，实际内存总线流量需要硬件计数器测量。
+
+| 列 | 含义 |
+| --- | --- |
+| `GB/s` | CPU 和 Metal 使用端到端的每步中位时间 `median_ms` 计算的等效带宽 |
+| `gpu_ms` | Metal 命令缓冲区从 GPU 开始到完成的时间，包含组内各次派发及其间隔 |
+| `wait_ms` | 宿主在 `waitUntilCompleted()` 内等待的时间，可能与 GPU 执行重叠 |
+| `encode_ms` | 宿主从按需创建命令缓冲区到 `endEncoding` 的耗时，包含资源绑定和派发编码，不含管线查找、提交和等待 |
+| `dispatches` | 每组实际派发的计算内核数。逐张量更新每步派发 P 次，融合更新每步派发一次，基准逐组核对计数 |
+| `commits`、`waits` | 每组实际提交和等待次数。当前合并提交时预期各为 1 |
+| `gpu_GB/s` | 使用 `gpu_ms` 计算的设备端等效带宽 |
+
+编码、GPU 执行和宿主等待分别按组累计，除以每组完整优化步数，再取中位数。计数列保留每组的实际次数。等待时间与 GPU 时间存在重叠，不能直接相加。计时组缺少有效 GPU 时间戳时，`gpu_ms` 和 `gpu_GB/s` 显示 `-`，其余列仍可用。CPU 行的 Metal 专属列显示 `-`。
+
+可在相同参数量下比较不同的提交粒度。以下三次运行均预热 160 步、计时 992 步，使用同一梯度序列。
+
+```sh
+for n in 1 8 32; do ./build-metal-release/benchmarks/adamw_benchmark --backend metal --elements 1048576 --warmup $((160/n)) --iterations $((992/n)) --ops-per-sample "$n"; done
+```
+
+若增大每组步数后 `median_ms` 明显下降而 `gpu_ms` 变化较小，可优先检查提交和同步开销。若两者接近且都趋于稳定，可继续对比内核的访存方式和线程组尺寸。单凭 `wait_ms` 较高无法判断瓶颈。
+
+[共享测试](../../tests/adamw_checks.h) 根据完整的历史梯度计算加权平均，并验证整组预检、免衰减参数和梯度保留。[集成测试](../../tests/adamw_integration_checks.h) 使用两层 GPT 训练 10 步，核对步数与下一词交叉熵。[Metal 测试](../../tests/metal_adamw_test.cpp) 还覆盖同一命令批次内的连续更新，以及延迟校验出错后的重试。[融合测试](../../tests/metal_adamw_fusion_test.cpp) 逐项对照两条路径的结果，检查异形参数、共享梯度、切片偏移和每步派发次数。
 
 ## TransformerBlock 基准
 
